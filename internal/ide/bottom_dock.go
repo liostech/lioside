@@ -78,6 +78,9 @@ func (a *App) renderBottomDock(c *ui.Context) {
 						})
 						if el.Clicked() {
 							a.BottomTab = dt.id
+							if dt.id == BottomSimulator && a.Sim != nil && a.Sim.Layout != SimLayoutDock {
+								a.Sim.Layout = SimLayoutDock
+							}
 						}
 					}
 
@@ -102,11 +105,16 @@ func (a *App) renderBottomDock(c *ui.Context) {
 								a.OutputLines = nil
 							}
 						case BottomSerial:
+							if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select Serial Port or Simulator (Lioslab)").Changed() {
+								if a.SerialConnected {
+									a.ConnectSerial()
+								}
+							}
 							if a.SerialConnected {
 								if zedGhostBtn(c, icStop, "Disconnect", true).Tooltip("Disconnect Serial Port (⌘⇧M)").Clicked() {
 									a.ToggleSerial()
 								}
-								if zedGhostBtn(c, icRefresh, "Reset", false).Tooltip("Hardware Reset Board via RTS/DTR").Clicked() {
+								if zedGhostBtn(c, icRefresh, "Reset", false).Tooltip("Reset Board / Simulated MCU").Clicked() {
 									a.ResetBoard()
 								}
 							} else {

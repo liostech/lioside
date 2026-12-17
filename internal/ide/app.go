@@ -132,20 +132,54 @@ func (a *App) renderZedToasts(c *ui.Context) {
 }
 
 func (a *App) renderMainColumn(c *ui.Context) {
-	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
-		if a.ShowBottom {
-			ui.SplitVertical(c, &a.BottomHeight,
-				func() { a.renderEditorPane(c) },
-				func() { a.renderBottomDock(c) },
-			).SplitSecond().SplitReset(215).SplitLimits(ui.SplitLimits{
-				FirstMin:  180,
-				SecondMin: 120,
-				SecondMax: 520,
-			}).Fill()
-		} else {
-			a.renderEditorPane(c)
+	// Full-page dedicated 2D Simulator Workbench mode
+	if a.Sim != nil && a.Sim.Layout == SimLayoutFull {
+		ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
+			a.renderSimulatorTab(c)
+		})
+		return
+	}
+
+	renderEditorAndDock := func() {
+		ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
+			if a.ShowBottom {
+				ui.SplitVertical(c, &a.BottomHeight,
+					func() { a.renderEditorPane(c) },
+					func() { a.renderBottomDock(c) },
+				).SplitSecond().SplitReset(215).SplitLimits(ui.SplitLimits{
+					FirstMin:  180,
+					SecondMin: 120,
+					SecondMax: 520,
+				}).Fill()
+			} else {
+				a.renderEditorPane(c)
+			}
+		})
+	}
+
+	// Side-by-Side mode: Code Editor (+ Serial/Output Dock) on Left | 2D Simulator Workbench on Right
+	if a.Sim != nil && a.Sim.Layout == SimLayoutSide {
+		if a.Sim.SplitWidth < 260 {
+			a.Sim.SplitWidth = 520
 		}
-	})
+		ui.Split(c, &a.Sim.SplitWidth,
+			renderEditorAndDock,
+			func() {
+				ui.Column(c).Fill().MinWidth(0).MinHeight(0).
+					BorderWidth(0, 0, 0, 1).BorderColor(Colors.Border).
+					Children(func() {
+						a.renderSimulatorTab(c)
+					})
+			},
+		).SplitReset(520).SplitLimits(ui.SplitLimits{
+			FirstMin:  260,
+			SecondMin: 340,
+		}).Fill()
+		return
+	}
+
+	// Default Dock mode
+	renderEditorAndDock()
 }
 
 func (a *App) handleShortcuts(c *ui.Context) {
@@ -319,8 +353,11 @@ func (a *App) renderTitleBar(c *ui.Context) {
 				}
 			}
 
-			if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select USB / Serial Port").Changed() {
+			if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select USB Port or Simulator (Lioslab)").Changed() {
 				a.Registry.Events().Emit(ext.EventPortChanged, map[string]any{"port": a.SelectedPort})
+				if a.SerialConnected {
+					a.ConnectSerial()
+				}
 			}
 
 			if zedSelect(c, &a.SelectedBaud, a.BaudOptions, nil, "Select Serial Monitor Baud Speed").Changed() {
@@ -376,14 +413,18 @@ func (a *App) renderTitleBar(c *ui.Context) {
 					if zedGhostBtn(c, icFlask, "Test", false).Label("Run Unit Tests").Tooltip(a.TipWithShortcut("Run PlatformIO Unit Tests", "pio.test")).Clicked() {
 						a.RunTests("")
 					}
-					// Subtle tinted Zed primary action for Upload
+					// Subtle tinted Zed primary action for Upload (Hardware or Simulator)
+					uploadTip := a.TipWithShortcut("Build & Upload Firmware to Board", "pio.upload")
+					if a.IsSimulatorPort() {
+						uploadTip = a.TipWithShortcut("Build & Flash Firmware to Lioslab Simulator", "pio.upload")
+					}
 					upBtn := ui.ButtonBase(c).
 						Height(24).Padding(0, 8).Gap(5).Radius(4).
 						Background(Colors.AccentBg).
 						AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).
 						Label("Upload Firmware").
-						Tooltip(a.TipWithShortcut("Build & Upload Firmware to Board", "pio.upload"))
+						Tooltip(uploadTip)
 					if upBtn.Hovered() {
 						upBtn.Background(ui.RGBA(97, 175, 239, 0.25))
 					}

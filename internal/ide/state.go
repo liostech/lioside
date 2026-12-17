@@ -183,6 +183,7 @@ type App struct {
 	BaudOptions      []string
 	SelectedBaud     string
 	SerialConnected  bool
+	SerialSimMode    bool
 	SerialStatus     string
 	SerialLines      []serial.Line
 	SerialInput      string
@@ -309,7 +310,7 @@ func NewApp() *App {
 		LSPStatus:        "LSP: idle",
 		ExpandedDirs:     map[string]bool{"src": true, "include": true, "lib": true},
 		SelectedPort:     prefs.LastPort,
-		PortOptions:      []string{"auto"},
+		PortOptions:      []string{"auto", SimPortLabel},
 		BaudOptions:      baudOpts,
 		SelectedBaud:     prefs.LastBaud,
 		SerialStatus:     "Disconnected",
@@ -1059,6 +1060,27 @@ func (a *App) saveActiveFile(autoSyncINI bool) {
 	a.queueToast("Saved", tab.RelPath, false)
 }
 
+// SaveAllDirtyFiles flushes all unsaved open editor tabs to disk before building or simulating.
+func (a *App) SaveAllDirtyFiles() int {
+	saved := 0
+	for _, tab := range a.Tabs {
+		if tab == nil || tab.Editor == nil || tab.Editor.Buffer == nil || !tab.Editor.Buffer.Modified() {
+			continue
+		}
+		content := tab.Editor.Buffer.String()
+		if err := os.WriteFile(tab.Path, []byte(content), 0o644); err != nil {
+			continue
+		}
+		tab.Editor.Buffer.MarkSaved()
+		tab.Original.Reset(content)
+		if lang.IsCCPP(tab.Path) {
+			a.LSP.DidSave(tab.Path, content)
+		}
+		saved++
+	}
+	return saved
+}
+
 func iniDepsSignature(cfg *pio.ProjectConfig, envName string) string {
 	if cfg == nil {
 		return ""
@@ -1715,14 +1737,68 @@ func (a *App) RunBuild() {
 	})
 }
 
-// RunUpload flashes the board on the selected serial port (temporarily disconnecting Serial Monitor if open).
+// RunUpload flashes the board on the selected serial port (or builds & flashes the Lioslab 2D Simulator when Simulator port is selected).
 func (a *App) RunUpload() {
+	a.SaveAllDirtyFiles()
 	env := a.ActiveEnv
 	dir := a.ProjectDir
 	port := a.SelectedPort
+
+	// Virtual Simulator Upload: compile fresh firmware with `pio run`, then flash & boot directly in Lioslab WASM Simulator!
+	if a.IsSimulatorPort() {
+		a.clearSourceDiagnostics("compiler")
+		a.Registry.Events().Emit(ext.EventUploadStarted, map[string]any{"dir": dir, "env": env, "port": port})
+		title := fmt.Sprintf("Build & Flash Simulator (%s)", env)
+		if env == "" {
+			title = "Build & Flash Simulator"
+		}
+		a.startPIOTask("upload", env, title, "Compiling firmware for Lioslab Simulator…", true, func(ctx context.Context) (string, error) {
+			_ = a.Registry.RunHook(ctx, ext.HookPreBuild)
+			a.ensureLVGLIfNeeded(ctx, dir, env)
+			args := []string{"run"}
+			if env != "" {
+				args = append(args, "-e", env)
+			}
+			return a.PIO.RunStreamingProgress(ctx, dir, args, a.handleStreamLine, a.handleStreamPartial)
+		}, func(out string, err error) {
+			diags := pio.ParseCompilerDiagnostics(dir, out)
+			byFile := map[string][]ext.Diagnostic{}
+			for _, d := range diags {
+				byFile[d.File] = append(byFile[d.File], d)
+			}
+			for f, list := range byFile {
+				a.PublishDiagnostics("compiler", f, list)
+			}
+			_ = a.Registry.RunHook(context.Background(), ext.HookPostUpload)
+			a.Registry.Events().Emit(ext.EventUploadFinished, map[string]any{
+				"dir":     dir,
+				"env":     env,
+				"port":    port,
+				"success": err == nil,
+				"output":  out,
+			})
+			if err != nil {
+				a.queueToast("Simulator Build Failed", fmt.Sprintf("%d compiler diagnostic(s)", len(diags)), true)
+				return
+			}
+			a.updateUI(func() {
+				a.queueToast("Flashed to Simulator", fmt.Sprintf("%s → %s", env, SimPortLabel), false)
+				a.OpenSimulator()
+				a.FlashAndRunSimulator()
+				// Connect virtual UART0 automatically so Serial output streams cleanly
+				a.Serial.Disconnect()
+				a.SerialSimMode = true
+				a.SerialConnected = true
+				a.SerialStatus = "Connected · Simulator UART0"
+			})
+		})
+		return
+	}
+
 	wasMonitoring := a.SerialConnected
 	if wasMonitoring {
 		a.Serial.Disconnect()
+		a.SerialSimMode = false
 		a.SerialConnected = false
 		a.SerialStatus = "Paused for upload"
 	}
@@ -1938,14 +2014,14 @@ func (a *App) restartLSPAndSync(dir string) {
 
 // --- Serial Monitor ---
 
-// RefreshPorts rescans USB/UART devices natively and via PlatformIO CLI.
+// RefreshPorts rescans USB/UART devices natively and via PlatformIO CLI, always keeping Simulator (Lioslab) available.
 func (a *App) RefreshPorts() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		ports := serial.DiscoverPorts(ctx, a.PIO)
-		opts := make([]string, 0, len(ports)+1)
-		opts = append(opts, "auto")
+		opts := make([]string, 0, len(ports)+2)
+		opts = append(opts, "auto", SimPortLabel)
 		devs := make([]pio.DeviceInfo, 0, len(ports))
 		for _, p := range ports {
 			opts = append(opts, p.Path)
@@ -1962,10 +2038,13 @@ func (a *App) RefreshPorts() {
 	}()
 }
 
-// ToggleSerial connects or disconnects the Serial Monitor.
+// ToggleSerial connects or disconnects the Serial Monitor (hardware USB or Lioslab Simulator virtual UART0).
 func (a *App) ToggleSerial() {
 	if a.SerialConnected {
-		a.Serial.Disconnect()
+		if !a.SerialSimMode {
+			a.Serial.Disconnect()
+		}
+		a.SerialSimMode = false
 		a.SerialConnected = false
 		a.SerialStatus = "Disconnected"
 		return
@@ -1973,13 +2052,31 @@ func (a *App) ToggleSerial() {
 	a.ConnectSerial()
 }
 
-// ConnectSerial opens the selected port at the selected baud speed.
+// ConnectSerial opens the selected port at the selected baud speed (or attaches to Lioslab Simulator virtual UART0).
 func (a *App) ConnectSerial() {
 	a.ShowBottom = true
 	a.BottomTab = BottomSerial
 	port := a.SelectedPort
 	baud := a.ActiveBaud()
 
+	if a.IsSimulatorPort() {
+		a.Serial.Disconnect()
+		a.SerialSimMode = true
+		a.SerialConnected = true
+		a.SerialStatus = "Connected · Simulator UART0"
+		a.SerialLines = append(a.SerialLines, serial.Line{
+			Timestamp: time.Now(),
+			Text:      "--- Connected to Lioslab Simulator virtual UART0 ---",
+			Direction: "sys",
+		})
+		a.SerialScroll.Y = math.MaxFloat32
+		if a.Sim != nil && !a.Sim.Running && !a.Sim.Loading {
+			a.StartSimulation()
+		}
+		return
+	}
+
+	a.SerialSimMode = false
 	err := a.Serial.Connect(port, baud,
 		func(line serial.Line) {
 			a.updateUI(func() {
@@ -2018,8 +2115,8 @@ func (a *App) SendSerial() {
 	case "None":
 		ending = ""
 	}
-	// If hardware serial is disconnected but the 2D Lioslab simulator is running, pipe straight to virtual UART0!
-	if !a.SerialConnected && a.Sim != nil && a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
+	// Route directly to virtual UART0 when Simulator port is selected or simulator engine is active without hardware serial.
+	if (a.SerialSimMode || a.IsSimulatorPort() || !a.SerialConnected) && a.Sim != nil && a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
 		payload := []byte(txt + ending)
 		ctx := context.Background()
 		for _, ch := range payload {
@@ -2030,6 +2127,7 @@ func (a *App) SendSerial() {
 			Text:      "[sim] > " + txt,
 			Direction: "tx",
 		})
+		a.SerialScroll.Y = math.MaxFloat32
 		a.SerialInput = ""
 		return
 	}
@@ -2042,11 +2140,22 @@ func (a *App) SendSerial() {
 		Text:      "> " + txt,
 		Direction: "tx",
 	})
+	a.SerialScroll.Y = math.MaxFloat32
 	a.SerialInput = ""
 }
 
-// ResetBoard pulses hardware DTR/RTS to reboot the microcontroller.
+// ResetBoard pulses hardware DTR/RTS (or resets the simulated MCU when in Simulator mode).
 func (a *App) ResetBoard() {
+	if a.SerialSimMode || a.IsSimulatorPort() {
+		a.ResetSimulation()
+		a.SerialLines = append(a.SerialLines, serial.Line{
+			Timestamp: time.Now(),
+			Text:      "--- Reset Lioslab Simulator MCU ---",
+			Direction: "sys",
+		})
+		a.SerialScroll.Y = math.MaxFloat32
+		return
+	}
 	if err := a.Serial.ResetBoard(); err != nil {
 		a.queueToast("Reset Board", err.Error(), true)
 		return
@@ -2060,8 +2169,19 @@ func (a *App) ResetBoard() {
 
 // --- Debug Runner ---
 
-// ToggleDebug starts or stops a PlatformIO GDB hardware debug session.
+// ToggleDebug starts or stops a PlatformIO GDB hardware debug session (or opens Simulator DWARF CPU debug mode).
 func (a *App) ToggleDebug() {
+	if a.IsSimulatorPort() && a.Sim != nil {
+		a.OpenSimulator()
+		a.Sim.InspectorTab = 1
+		a.SyncSimBreakpoints()
+		if a.Sim.Running {
+			a.PauseSimulation()
+		} else {
+			a.StartSimulation()
+		}
+		return
+	}
 	if a.DebugRunning {
 		a.Debug.Stop()
 		a.DebugRunning = false

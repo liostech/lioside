@@ -460,6 +460,20 @@ func (e *Engine) MemorySize() uint32 {
 	return e.mem.Size()
 }
 
+// SetFlashSize resizes emulated SPI flash (1/2/4/8/16 MB) on ESP32 family engines.
+func (e *Engine) SetFlashSize(ctx context.Context, bytes uint32) uint32 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.fnSetFlashSz == nil || bytes == 0 {
+		return 0
+	}
+	res, err := e.fnSetFlashSz.Call(ctx, uint64(bytes))
+	if err != nil || len(res) == 0 {
+		return 0
+	}
+	return uint32(res[0])
+}
+
 // CaptureInto records a sparse 16 KB copy-on-write snapshot directly from WASM linear memory (zero full copy).
 func (e *Engine) CaptureInto(store *SnapshotStore) {
 	e.mu.Lock()

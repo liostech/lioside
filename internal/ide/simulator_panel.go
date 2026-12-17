@@ -18,6 +18,21 @@ import (
 	"github.com/liostech/lioside/internal/sim"
 )
 
+// SimPortLabel is the virtual port name exposed in the IDE Port & Serial Monitor dropdowns.
+const SimPortLabel = "Simulator (Lioslab)"
+
+// Simulator layout modes (switchable in 1 click from the Simulator toolbar).
+const (
+	SimLayoutDock = iota // Bottom dock tab below code editor
+	SimLayoutSide        // Side-by-Side: Code Editor (+ Serial/Output) on left | 2D Simulator on right
+	SimLayoutFull        // Dedicated full-workspace 2D Simulator page
+)
+
+// IsSimulatorPort reports whether the user selected the virtual Lioslab Simulator port.
+func (a *App) IsSimulatorPort() bool {
+	return a.SelectedPort == SimPortLabel
+}
+
 // SimState manages the Lioslab Rust->WASM 2D Workbench Simulator inside lioside.
 type SimState struct {
 	mu            sync.Mutex
@@ -27,12 +42,21 @@ type SimState struct {
 	Loading       bool
 	Status        string
 	FirmwarePath  string
+	FirmwareMtime time.Time
 	SpeedLabel    string // "0.5x", "1x", "2x", "Max"
 	VirtualTimeUs float64
 	SelectedPart  string
 	AddModalOpen  bool
 	PartSearch    string
 	InspectorTab  int // 0 = Components & Wiring, 1 = CPU Registers & Breakpoints
+
+	// Layout & 2D Viewport Zoom/Pan state
+	Layout     int     // SimLayoutDock, SimLayoutSide, SimLayoutFull
+	SplitWidth float32 // Editor pane width in SimLayoutSide
+	Zoom       float32 // 0.5 .. 2.0 (default 1.0)
+	PanX       float32
+	PanY       float32
+	Panning    bool
 
 	// Direct 2D canvas interaction state (drag-and-drop & click pin-to-pin wiring)
 	HoverTerminal string
@@ -78,6 +102,9 @@ func newSimState() *SimState {
 		SelectedPart: sel,
 		SelectedWire: -1,
 		HoverWire:    -1,
+		Layout:       SimLayoutDock,
+		SplitWidth:   540,
+		Zoom:         1.0,
 	}
 }
 
@@ -108,16 +135,75 @@ func (a *App) SyncSimDiagramForWorkspace() {
 	a.Sim.Status = "Ready · " + a.Sim.Bench.Board.SummaryLabel()
 }
 
-// OpenSimulator opens the bottom dock on the 2D Simulator Workbench tab (expanding height for comfort).
+// OpenSimulator makes the 2D Simulator Workbench visible in its current layout (Dock, Split, or Full).
 func (a *App) OpenSimulator() {
-	a.ShowBottom = true
-	a.BottomTab = BottomSimulator
-	if a.BottomHeight < 340 {
-		a.BottomHeight = 380
+	if a.Sim == nil {
+		return
 	}
 	if a.Sim.Bench == nil {
 		a.SyncSimDiagramForWorkspace()
 	}
+	if a.Sim.Layout == SimLayoutDock {
+		a.ShowBottom = true
+		a.BottomTab = BottomSimulator
+		if a.BottomHeight < 340 {
+			a.BottomHeight = 380
+		}
+	}
+}
+
+// SetSimLayout switches between Dock (bottom), Split (side-by-side with code), and Full (dedicated page).
+func (a *App) SetSimLayout(layout int) {
+	if a.Sim == nil {
+		return
+	}
+	a.Sim.Layout = layout
+	switch layout {
+	case SimLayoutDock:
+		a.ShowBottom = true
+		a.BottomTab = BottomSimulator
+		if a.BottomHeight < 340 {
+			a.BottomHeight = 380
+		}
+	case SimLayoutSide:
+		// If bottom dock was showing Simulator, switch it to Serial Monitor so user sees Code + Serial + Simulator together!
+		if a.BottomTab == BottomSimulator {
+			a.BottomTab = BottomSerial
+		}
+	case SimLayoutFull:
+		// Dedicated full-workspace view
+	}
+}
+
+// ZoomSim adjusts the 2D canvas zoom level clamped cleanly between 0.5x and 2.0x.
+func (a *App) ZoomSim(delta float32) {
+	if a.Sim == nil {
+		return
+	}
+	z := a.Sim.Zoom + delta
+	if z < 0.5 {
+		z = 0.5
+	}
+	if z > 2.0 {
+		z = 2.0
+	}
+	a.Sim.Zoom = float32(math.Round(float64(z)*20.0) / 20.0)
+}
+
+// ResetSimView resets 2D canvas zoom to 100% and clears pan offset.
+func (a *App) ResetSimView() {
+	if a.Sim == nil {
+		return
+	}
+	a.Sim.Zoom = 1.0
+	a.Sim.PanX = 0
+	a.Sim.PanY = 0
+}
+
+// FlashAndRunSimulator stops any active engine, reloads the freshly built firmware binary, and boots immediately.
+func (a *App) FlashAndRunSimulator() {
+	a.StopSimulation()
+	a.StartSimulation()
 }
 
 // ToggleSimulate opens the Simulator panel and starts/pauses the Lioslab WASM simulation.
@@ -207,15 +293,26 @@ func (a *App) ExportSimVCD() {
 	a.queueToast("VCD Exported", shortRelPath(a.ProjectDir, outPath), false)
 }
 
-// StartSimulation downloads/caches the target Lioslab WASM engine on demand, loads built firmware, and runs at 60Hz.
+// StartSimulation downloads/caches the target Lioslab WASM engine on demand, loads built firmware, and runs smoothly at 30 FPS.
 func (a *App) StartSimulation() {
 	if a.Sim.Loading {
 		return
 	}
-	// If already loaded and merely paused, resume loop immediately
+	// Check if existing loaded firmware is still up to date; if a newer build exists on disk, reload fresh!
 	if a.Sim.Bench != nil && a.Sim.Bench.Engine != nil && !a.Sim.Running {
-		a.launchSimLoop()
-		return
+		fresh := false
+		if fwPath, err := sim.FindPlatformIOFirmware(a.ProjectDir, a.ActiveEnv); err == nil {
+			if st, serr := os.Stat(fwPath); serr == nil {
+				if fwPath != a.Sim.FirmwarePath || st.ModTime().After(a.Sim.FirmwareMtime) {
+					fresh = true
+				}
+			}
+		}
+		if !fresh {
+			a.launchSimLoop()
+			return
+		}
+		a.StopSimulation()
 	}
 
 	board := a.Sim.Bench.Board
@@ -231,6 +328,7 @@ func (a *App) StartSimulation() {
 		if fwErr != nil && a.ProjectDir != "" && a.PIOAvailable {
 			// Auto-build firmware first if none exists yet!
 			a.updateUI(func() {
+				a.SaveAllDirtyFiles()
 				a.Sim.Status = "Building firmware before simulating…"
 			})
 			args := []string{"run"}
@@ -242,6 +340,36 @@ func (a *App) StartSimulation() {
 			})
 			if buildErr == nil {
 				fwPath, fwErr = sim.FindPlatformIOFirmware(a.ProjectDir, a.ActiveEnv)
+			}
+		}
+
+		// Auto-match ESP32 board chip ID from firmware.bin header so mismatched lioslab.json never prints "invalid header"!
+		if fwErr == nil && fwPath != "" {
+			if detectedID := sim.DetectFirmwareBoardID(fwPath); detectedID != "" && detectedID != board.ID {
+				matched := sim.BoardByID(detectedID)
+				if matched != nil && matched.ID == detectedID {
+					prevName := board.Name
+					board = matched
+					a.updateUI(func() {
+						d := a.Sim.Bench.Diagram
+						if d == nil {
+							d = sim.DefaultDiagram(matched.ID)
+						} else {
+							d.Board = matched.ID
+						}
+						a.Sim.Bench = sim.NewBench(d)
+						a.Sim.Bench.OnUARTByte = a.handleSimUARTByte
+						_ = sim.SaveDiagram(a.ProjectDir, d)
+						a.queueToast("Board Auto-Matched", fmt.Sprintf("Switched simulator %s → %s to match firmware", prevName, matched.Name), false)
+					})
+				}
+			}
+		}
+
+		var fwMtime time.Time
+		if fwErr == nil && fwPath != "" {
+			if st, serr := os.Stat(fwPath); serr == nil {
+				fwMtime = st.ModTime()
 			}
 		}
 
@@ -296,6 +424,7 @@ func (a *App) StartSimulation() {
 			a.Sim.Bench.AttachEngine(eng)
 			a.Sim.Bench.CaptureSnapshot()
 			a.Sim.FirmwarePath = fwPath
+			a.Sim.FirmwareMtime = fwMtime
 			a.Sim.Loading = false
 
 			// Load DWARF debug info from sibling firmware.elf if present for source-line breakpoints
@@ -328,7 +457,7 @@ func (a *App) launchSimLoop() {
 	a.Sim.Running = true
 
 	go func() {
-		ticker := time.NewTicker(33 * time.Millisecond) // ~30 FPS (smooth UI, half the CPU/GPU churn)
+		ticker := time.NewTicker(33 * time.Millisecond) // ~30 FPS (smooth UI, low CPU/GPU churn)
 		defer ticker.Stop()
 		snapCounter := 0
 		for {
@@ -353,11 +482,31 @@ func (a *App) launchSimLoop() {
 				case "Max":
 					mult = 4.0
 				}
-				slice := (hz / 30.0) * mult
-				if slice > 1_500_000 {
-					slice = 1_500_000 * mult
+				// Adaptive real-time slice: execute target cycles in chunks up to a 20ms wall-clock budget
+				// so ESP32-S3 (240 MHz) boots in ~0.1s and runs near 1x real-time without stalling the UI!
+				target := (hz / 30.0) * mult
+				chunk := 1_000_000.0
+				if target < chunk {
+					chunk = target
 				}
-				stopCode, err := a.Sim.Bench.SyncStep(ctx, slice)
+				tickStart := time.Now()
+				remaining := target
+				var stopCode uint32
+				var err error
+				for remaining > 0 {
+					step := chunk
+					if step > remaining {
+						step = remaining
+					}
+					stopCode, err = a.Sim.Bench.SyncStep(ctx, step)
+					if err != nil || stopCode == sim.StopBreakpoint || stopCode == sim.StopBkpt {
+						break
+					}
+					remaining -= step
+					if time.Since(tickStart) >= 20*time.Millisecond {
+						break
+					}
+				}
 				if err != nil {
 					a.updateUI(func() {
 						a.Sim.Running = false
@@ -499,6 +648,9 @@ func (a *App) handleSimUARTByte(_ uint32, b byte) {
 		a.Sim.uartBuf.Reset()
 		a.Sim.mu.Unlock()
 		a.updateUI(func() {
+			if a.SerialPaused {
+				return
+			}
 			a.SerialLines = append(a.SerialLines, serial.Line{
 				Timestamp: time.Now(),
 				Text:      "[sim] " + line,
@@ -507,6 +659,7 @@ func (a *App) handleSimUARTByte(_ uint32, b byte) {
 			if len(a.SerialLines) > 1500 {
 				a.SerialLines = a.SerialLines[len(a.SerialLines)-1200:]
 			}
+			a.SerialScroll.Y = math.MaxFloat32
 		})
 		return
 	}
@@ -523,96 +676,166 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 	b := a.Sim.Bench
 	d := b.Diagram
 
-	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Background(Colors.Dock).Children(func() {
-		// 1. Compact Workbench Transport & Board Controls
-		ui.Row(c).
-			FillWidth().Height(32).Padding(0, 10).Gap(6).
-			AlignItems(ui.Center).
-			Background(Colors.Chrome).
-			BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
-			Shrink(0).
+	isSide := a.Sim.Layout == SimLayoutSide
+
+	renderTransportControls := func() {
+		if a.Sim.Loading {
+			ui.Spinner(c).FontSize(11).TextColor(Colors.Accent).Label("Loading WASM engine")
+		} else if a.Sim.Running {
+			if zedGhostBtn(c, icStop, "Pause", true).Tooltip("Pause Simulation").Clicked() {
+				a.PauseSimulation()
+			}
+		} else {
+			runBtn := ui.ButtonBase(c).
+				Height(22).Padding(0, 9).Gap(5).Radius(4).
+				Background(Colors.SuccessBg).Border(1, Colors.Success).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).
+				Tooltip(a.TipWithShortcut("Run Firmware in Lioslab WASM Simulator", "pio.simulate"))
+			runBtn.Children(func() {
+				ui.Icon(c, icPlay).FontSize(11).TextColor(Colors.Success)
+				ui.Text(c, "Run").FontSize(11).FontWeight(600).TextColor(Colors.Success)
+			})
+			if runBtn.Clicked() {
+				a.StartSimulation()
+			}
+		}
+
+		if zedGhostBtn(c, nil, "Step", false).Tooltip("Step 1 ms of virtual time").Clicked() {
+			a.StepSimulation()
+		}
+		if zedGhostBtn(c, nil, "Rewind", false).Tooltip("Time-travel rewind to previous snapshot").Clicked() {
+			a.RewindSimulation()
+		}
+		if zedIconBtn(c, icRefresh, "Reset Simulated MCU", false).Clicked() {
+			a.ResetSimulation()
+		}
+
+		// Speed selector
+		speedOpts := []string{"0.5x", "1x", "2x", "Max"}
+		zedSelect(c, &a.Sim.SpeedLabel, speedOpts, nil, "Simulation Speed")
+
+		// Board selector (all Lioslab boards)
+		boards := sim.BoardCatalog()
+		boardNames := make([]string, 0, len(boards))
+		nameToID := make(map[string]string, len(boards))
+		curBoardName := b.Board.Name
+		for _, bd := range boards {
+			boardNames = append(boardNames, bd.Name)
+			nameToID[bd.Name] = bd.ID
+		}
+		if zedSelect(c, &curBoardName, boardNames, icCpu, "Change Simulated Board").Changed() {
+			if id, ok := nameToID[curBoardName]; ok {
+				a.SwitchSimBoard(id)
+			}
+		}
+	}
+
+	renderZoomAndLayoutControls := func() {
+		// + Add Component button
+		if zedGhostBtn(c, icPlus, "Part", a.Sim.AddModalOpen).Tooltip("Add 2D Component (LED, Button, Pot, OLED, TFT, Sensor…)").Clicked() {
+			a.Sim.AddModalOpen = true
+		}
+
+		// 2D Canvas Zoom Controls (- / 100% / +)
+		ui.Row(c).Gap(1).AlignItems(ui.Center).
+			Background(Colors.Surface).Radius(4).Padding(1, 2).
+			Border(1, Colors.BorderSub).Shrink(0).
 			Children(func() {
-				if a.Sim.Loading {
-					ui.Spinner(c).FontSize(11).TextColor(Colors.Accent).Label("Loading WASM engine")
-				} else if a.Sim.Running {
-					if zedGhostBtn(c, icStop, "Pause", true).Tooltip("Pause Simulation").Clicked() {
-						a.PauseSimulation()
-					}
-				} else {
-					runBtn := ui.ButtonBase(c).
-						Height(22).Padding(0, 9).Gap(5).Radius(4).
-						Background(Colors.SuccessBg).Border(1, Colors.Success).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer).
-						Tooltip(a.TipWithShortcut("Run Firmware in Lioslab WASM Simulator", "pio.simulate"))
-					runBtn.Children(func() {
-						ui.Icon(c, icPlay).FontSize(11).TextColor(Colors.Success)
-						ui.Text(c, "Run").FontSize(11).FontWeight(600).TextColor(Colors.Success)
-					})
-					if runBtn.Clicked() {
-						a.StartSimulation()
-					}
+				if zedGhostBtn(c, nil, "−", false).Tooltip("Zoom Out Simulator Canvas").Clicked() {
+					a.ZoomSim(-0.15)
 				}
-
-				if zedGhostBtn(c, nil, "Step", false).Tooltip("Step 1 ms of virtual time").Clicked() {
-					a.StepSimulation()
+				zPct := fmt.Sprintf("%d%%", int(math.Round(float64(a.Sim.Zoom)*100)))
+				if zedGhostBtn(c, nil, zPct, a.Sim.Zoom != 1.0 || a.Sim.PanX != 0 || a.Sim.PanY != 0).Tooltip("Reset Zoom & Pan to 100%").Clicked() {
+					a.ResetSimView()
 				}
-				if zedGhostBtn(c, nil, "Rewind", false).Tooltip("Time-travel rewind to previous snapshot").Clicked() {
-					a.RewindSimulation()
-				}
-				if zedIconBtn(c, icRefresh, "Reset Simulated MCU", false).Clicked() {
-					a.ResetSimulation()
-				}
-
-				// Speed selector
-				speedOpts := []string{"0.5x", "1x", "2x", "Max"}
-				zedSelect(c, &a.Sim.SpeedLabel, speedOpts, nil, "Simulation Speed")
-
-				// Board selector (all Lioslab boards)
-				boards := sim.BoardCatalog()
-				boardNames := make([]string, 0, len(boards))
-				nameToID := make(map[string]string, len(boards))
-				curBoardName := b.Board.Name
-				for _, bd := range boards {
-					boardNames = append(boardNames, bd.Name)
-					nameToID[bd.Name] = bd.ID
-				}
-				if zedSelect(c, &curBoardName, boardNames, icCpu, "Change Simulated Board").Changed() {
-					if id, ok := nameToID[curBoardName]; ok {
-						a.SwitchSimBoard(id)
-					}
-				}
-
-				// + Add Component button
-				if zedGhostBtn(c, icPlus, "Component", a.Sim.AddModalOpen).Tooltip("Add 2D Component (LED, Button, Pot, OLED, TFT, Sensor…)").Clicked() {
-					a.Sim.AddModalOpen = true
-				}
-
-				ui.Box(c).Grow(1)
-
-				// Status & virtual time telemetry
-				ui.Text(c, fmt.Sprintf("%.1f ms", a.Sim.VirtualTimeUs/1000.0)).
-					Font("monospace").FontSize(11).TextColor(Colors.Accent).NoWrap()
-				ui.Text(c, a.Sim.Status).FontSize(10.5).TextColor(Colors.TextMuted).NoWrap()
-
-				if zedGhostBtn(c, nil, "Save", false).Tooltip("Save board, parts & wires to lioslab.json").Clicked() {
-					a.SaveSimDiagram()
-				}
-				if zedGhostBtn(c, nil, "VCD", false).Tooltip("Export Logic Analyzer waveform as sim_trace.vcd").Clicked() {
-					a.ExportSimVCD()
+				if zedGhostBtn(c, nil, "+", false).Tooltip("Zoom In Simulator Canvas").Clicked() {
+					a.ZoomSim(0.15)
 				}
 			})
 
-		// 2. Main Split: 2D Visual Bench + Logic Analyzer (left) | Component & Pin Wiring Inspector (right)
-		ui.Row(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-			// Left: 2D Interactive Bench + Logic Analyzer strip
-			ui.Column(c).Grow(1).FillHeight().MinWidth(0).Children(func() {
+		ui.Box(c).Grow(1)
+
+		// Status & virtual time telemetry
+		ui.Text(c, fmt.Sprintf("%.1f ms", a.Sim.VirtualTimeUs/1000.0)).
+			Font("monospace").FontSize(11).TextColor(Colors.Accent).NoWrap()
+		if !isSide {
+			ui.Text(c, a.Sim.Status).FontSize(10.5).TextColor(Colors.TextMuted).NoWrap()
+		}
+
+		if zedGhostBtn(c, nil, "Save", false).Tooltip("Save board, parts & wires to lioslab.json").Clicked() {
+			a.SaveSimDiagram()
+		}
+		if zedGhostBtn(c, nil, "VCD", false).Tooltip("Export Logic Analyzer waveform as sim_trace.vcd").Clicked() {
+			a.ExportSimVCD()
+		}
+
+		// 3-Way Simulator Layout Switcher: Dock (Bottom) | Split (Side-by-Side with Code) | Full (Dedicated Page)
+		ui.Row(c).Gap(1).AlignItems(ui.Center).
+			Background(Colors.Surface).Radius(4).Padding(1, 2).
+			Border(1, Colors.BorderSub).Shrink(0).
+			Children(func() {
+				if zedGhostBtn(c, nil, "Dock", a.Sim.Layout == SimLayoutDock).Tooltip("Dock Simulator in Bottom Panel").Clicked() {
+					a.SetSimLayout(SimLayoutDock)
+				}
+				if zedGhostBtn(c, nil, "Split", a.Sim.Layout == SimLayoutSide).Tooltip("Side-by-Side: Code Editor on Left | Simulator on Right").Clicked() {
+					a.SetSimLayout(SimLayoutSide)
+				}
+				if zedGhostBtn(c, nil, "Full", a.Sim.Layout == SimLayoutFull).Tooltip("Full-Page Simulator Workbench").Clicked() {
+					a.SetSimLayout(SimLayoutFull)
+				}
+			})
+	}
+
+	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Background(Colors.Dock).Children(func() {
+		// 1. Compact Workbench Transport, Zoom & Layout Controls (2 clean rows in Split mode, 1 row in Dock/Full)
+		if isSide {
+			ui.Row(c).
+				FillWidth().Height(30).Padding(0, 8).Gap(5).
+				AlignItems(ui.Center).
+				Background(Colors.Chrome).
+				BorderWidth(0, 0, 1, 0).BorderColor(Colors.BorderSub).
+				Shrink(0).
+				Children(func() {
+					renderTransportControls()
+					ui.Box(c).Grow(1)
+					ui.Text(c, a.Sim.Status).FontSize(10).TextColor(Colors.TextMuted).NoWrap()
+				})
+			ui.Row(c).
+				FillWidth().Height(30).Padding(0, 8).Gap(5).
+				AlignItems(ui.Center).
+				Background(Colors.TabBar).
+				BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+				Shrink(0).
+				Children(renderZoomAndLayoutControls)
+		} else {
+			ui.Row(c).
+				FillWidth().Height(32).Padding(0, 10).Gap(6).
+				AlignItems(ui.Center).
+				Background(Colors.Chrome).
+				BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+				Shrink(0).
+				Children(func() {
+					renderTransportControls()
+					renderZoomAndLayoutControls()
+				})
+		}
+
+		// 2. Main Split: vertical stack in Side-by-Side mode so canvas stays wide; horizontal in Dock & Full modes
+		if isSide {
+			ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
 				a.renderSimBenchCanvas(c, b, d)
 				a.renderSimLogicStrip(c, b)
+				a.renderSimInspector(c, b, d, true)
 			})
-
-			// Right: Component & Pin Assignment Inspector
-			a.renderSimInspector(c, b, d)
-		})
+		} else {
+			ui.Row(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+				ui.Column(c).Grow(1).FillHeight().MinWidth(0).Children(func() {
+					a.renderSimBenchCanvas(c, b, d)
+					a.renderSimLogicStrip(c, b)
+				})
+				a.renderSimInspector(c, b, d, false)
+			})
+		}
 	})
 }
 
@@ -637,6 +860,16 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 
 	const padX float32 = 22
 	const padY float32 = 20
+	z := a.Sim.Zoom
+	if z < 0.5 || z > 2.0 {
+		z = 1.0
+		a.Sim.Zoom = 1.0
+	}
+	ox := padX + a.Sim.PanX
+	oy := padY + a.Sim.PanY
+	toWorld := func(cx, cy float32) (float32, float32) {
+		return (cx - ox) / z, (cy - oy) / z
+	}
 
 	// Escape cancels active pin-to-pin wiring or wire selection; Backspace/Delete deletes selected wire
 	if c.KeyDown(ui.KeyEscape) {
@@ -649,19 +882,19 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		_ = sim.SaveDiagram(a.ProjectDir, d)
 	}
 
-	// Build obstacle rects & terminal lookup in canvas-local coordinates (for both hit-test & Lioslab wire routing)
+	// Build obstacle rects & terminal lookup in pure WORLD coordinates (board origin at 0,0) so zoom/pan are invariant!
 	bd := b.Board
 	obstacles := make([]sim.Rect, 0, len(d.Parts)+1)
-	obstacles = append(obstacles, sim.Rect{X: padX + 4, Y: padY + 4, W: bd.Width - 8, H: bd.Height - 8})
+	obstacles = append(obstacles, sim.Rect{X: 4, Y: 4, W: bd.Width - 8, H: bd.Height - 8})
 	for _, inst := range d.Parts {
 		if spec, ok := sim.PartSpecByType(inst.Type); ok {
-			obstacles = append(obstacles, sim.Rect{X: padX + inst.X + 3, Y: padY + inst.Y + 3, W: spec.Width - 6, H: spec.Height - 6})
+			obstacles = append(obstacles, sim.Rect{X: inst.X + 3, Y: inst.Y + 3, W: spec.Width - 6, H: spec.Height - 6})
 		}
 	}
-	localTerm := func(term string) (sim.Pt, string, bool) {
+	worldTerm := func(term string) (sim.Pt, string, bool) {
 		if strings.HasPrefix(term, "board.") {
 			if bp, ok := bd.FindPin(strings.TrimPrefix(term, "board.")); ok {
-				return sim.Pt{X: padX + bp.X, Y: padY + bp.Y}, bp.Side, true
+				return sim.Pt{X: bp.X, Y: bp.Y}, bp.Side, true
 			}
 			return sim.Pt{}, "", false
 		}
@@ -680,7 +913,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 							} else if pp.X >= spec.Width-12 {
 								side = "right"
 							}
-							return sim.Pt{X: padX + inst.X + pp.X, Y: padY + inst.Y + pp.Y}, side, true
+							return sim.Pt{X: inst.X + pp.X, Y: inst.Y + pp.Y}, side, true
 						}
 					}
 				}
@@ -689,12 +922,12 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		return sim.Pt{}, "", false
 	}
 
-	// Route every wire using Lioslab's obstacle-avoiding orthogonal Manhattan lane router
+	// Route every wire using Lioslab's obstacle-avoiding orthogonal Manhattan lane router (in world space)
 	routedWires := make([][]sim.Pt, len(d.Wires))
 	var occupied []sim.WireSegment
 	for i, w := range d.Wires {
-		p0, s0, ok0 := localTerm(w.From)
-		p1, s1, ok1 := localTerm(w.To)
+		p0, s0, ok0 := worldTerm(w.From)
+		p1, s1, ok1 := worldTerm(w.To)
 		if !ok0 || !ok1 {
 			continue
 		}
@@ -708,13 +941,19 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		Background(ui.RGB(28, 31, 38)).
 		Cursor(ui.CursorPointer)
 
-	// Direct interactive hit-testing: pin -> wire -> component
+	// Direct interactive hit-testing in world coordinates: pin -> component -> wire -> pan background
 	mx, my, over := canvas.PointerPosition()
-	a.Sim.MouseX, a.Sim.MouseY, a.Sim.MouseInside = mx, my, over
+	wmx, wmy := toWorld(mx, my)
+	a.Sim.MouseX, a.Sim.MouseY, a.Sim.MouseInside = wmx, wmy, over
+	hitR := float32(10.0) / z
+	if hitR < 7 {
+		hitR = 7
+	} else if hitR > 16 {
+		hitR = 16
+	}
 	hitTerminal := func(x, y float32) string {
-		const hitR float32 = 10
 		for _, bp := range bd.Pins {
-			dx, dy := x-(padX+bp.X), y-(padY+bp.Y)
+			dx, dy := x-bp.X, y-bp.Y
 			if dx*dx+dy*dy <= hitR*hitR {
 				return "board." + bp.Name
 			}
@@ -726,7 +965,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				continue
 			}
 			for _, pp := range spec.Pins {
-				dx, dy := x-(padX+inst.X+pp.X), y-(padY+inst.Y+pp.Y)
+				dx, dy := x-(inst.X+pp.X), y-(inst.Y+pp.Y)
 				if dx*dx+dy*dy <= hitR*hitR {
 					return inst.ID + "." + pp.Name
 				}
@@ -735,8 +974,12 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		return ""
 	}
 	hitWire := func(x, y float32) int {
+		tol := float32(6.5) / z
+		if tol < 4.5 {
+			tol = 4.5
+		}
 		for i := len(routedWires) - 1; i >= 0; i-- {
-			if len(routedWires[i]) >= 2 && sim.HitTestWire(x, y, routedWires[i], 6.5) {
+			if len(routedWires[i]) >= 2 && sim.HitTestWire(x, y, routedWires[i], tol) {
 				return i
 			}
 		}
@@ -749,8 +992,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			if !ok {
 				continue
 			}
-			px, py := padX+inst.X, padY+inst.Y
-			if x >= px && x <= px+spec.Width && y >= py && y <= py+spec.Height {
+			if x >= inst.X && x <= inst.X+spec.Width && y >= inst.Y && y <= inst.Y+spec.Height {
 				return inst
 			}
 		}
@@ -758,9 +1000,9 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 	}
 
 	if over {
-		a.Sim.HoverTerminal = hitTerminal(mx, my)
+		a.Sim.HoverTerminal = hitTerminal(wmx, wmy)
 		if a.Sim.HoverTerminal == "" {
-			a.Sim.HoverWire = hitWire(mx, my)
+			a.Sim.HoverWire = hitWire(wmx, wmy)
 		} else {
 			a.Sim.HoverWire = -1
 		}
@@ -769,11 +1011,12 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		a.Sim.HoverWire = -1
 	}
 
-	// Start press: pin (click-to-wire) -> component (select/drag/toggle) -> wire (select to recolor/delete)
+	// Start press: pin (click-to-wire) -> component (select/drag/toggle) -> wire (select) -> empty background (pan!)
 	pressed := canvas.Pressed()
 	if pressed && !a.Sim.WasPressed && over {
-		if term := hitTerminal(mx, my); term != "" {
+		if term := hitTerminal(wmx, wmy); term != "" {
 			a.Sim.SelectedWire = -1
+			a.Sim.Panning = false
 			if a.Sim.WiringFrom == "" {
 				a.Sim.WiringFrom = term
 			} else if a.Sim.WiringFrom == term {
@@ -786,68 +1029,94 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				}
 				a.Sim.WiringFrom = ""
 			}
-		} else if inst := hitPart(mx, my); inst != nil {
+		} else if inst := hitPart(wmx, wmy); inst != nil {
 			a.Sim.WiringFrom = ""
 			a.Sim.SelectedWire = -1
 			a.Sim.SelectedPart = inst.ID
 			a.Sim.DraggingPart = inst.ID
 			a.Sim.DragMoved = false
-		} else if wi := hitWire(mx, my); wi >= 0 {
+			a.Sim.Panning = false
+		} else if wi := hitWire(wmx, wmy); wi >= 0 {
 			a.Sim.WiringFrom = ""
 			a.Sim.SelectedWire = wi
+			a.Sim.Panning = false
 		} else {
 			a.Sim.WiringFrom = ""
 			a.Sim.SelectedWire = -1
+			a.Sim.Panning = true
 		}
 	}
 
-	if dx, dy, dragging := canvas.Dragged(); dragging && a.Sim.DraggingPart != "" {
-		if math.Abs(float64(dx)) > 0.2 || math.Abs(float64(dy)) > 0.2 {
-			a.Sim.DragMoved = true
-		}
-		for _, inst := range d.Parts {
-			if inst.ID == a.Sim.DraggingPart {
-				inst.X = max(0, inst.X+dx)
-				inst.Y = max(0, inst.Y+dy)
-				break
+	if dx, dy, dragging := canvas.Dragged(); dragging {
+		if a.Sim.DraggingPart != "" {
+			if math.Abs(float64(dx)) > 0.2 || math.Abs(float64(dy)) > 0.2 {
+				a.Sim.DragMoved = true
 			}
-		}
-	}
-
-	if !pressed && a.Sim.WasPressed && a.Sim.DraggingPart != "" {
-		for _, inst := range d.Parts {
-			if inst.ID == a.Sim.DraggingPart {
-				if a.Sim.DragMoved {
-					inst.X = float32(math.Round(float64(inst.X)/10.0) * 10.0)
-					inst.Y = float32(math.Round(float64(inst.Y)/10.0) * 10.0)
-					_ = sim.SaveDiagram(a.ProjectDir, d)
-				} else if inst.Type == "button" || inst.Type == "switch" || inst.Type == "slide-switch" {
-					inst.Pressed = !inst.Pressed
+			for _, inst := range d.Parts {
+				if inst.ID == a.Sim.DraggingPart {
+					inst.X = max(-100, inst.X+dx/z)
+					inst.Y = max(-100, inst.Y+dy/z)
+					break
 				}
-				break
 			}
+		} else if a.Sim.Panning {
+			a.Sim.PanX += dx
+			a.Sim.PanY += dy
 		}
-		a.Sim.DraggingPart = ""
-		a.Sim.DragMoved = false
+	}
+
+	if !pressed && a.Sim.WasPressed {
+		if a.Sim.DraggingPart != "" {
+			for _, inst := range d.Parts {
+				if inst.ID == a.Sim.DraggingPart {
+					if a.Sim.DragMoved {
+						inst.X = float32(math.Round(float64(inst.X)/10.0) * 10.0)
+						inst.Y = float32(math.Round(float64(inst.Y)/10.0) * 10.0)
+						_ = sim.SaveDiagram(a.ProjectDir, d)
+					} else if inst.Type == "button" || inst.Type == "switch" || inst.Type == "slide-switch" {
+						inst.Pressed = !inst.Pressed
+					}
+					break
+				}
+			}
+			a.Sim.DraggingPart = ""
+			a.Sim.DragMoved = false
+		}
+		a.Sim.Panning = false
 	}
 	a.Sim.WasPressed = pressed
 
 	boardSVG := sim.BoardSVG(bd)
 
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
-		// 1. Subtle 20px engineering dot grid
+		sx := func(wx float32) float32 { return r.X + ox + wx*z }
+		sy := func(wy float32) float32 { return r.Y + oy + wy*z }
+
+		// 1. Subtle zoomable/pannable engineering dot grid
 		dotCol := ui.RGBA(255, 255, 255, 0.08)
-		for gx := r.X + 16; gx < r.X+r.W; gx += 20 {
-			for gy := r.Y + 16; gy < r.Y+r.H; gy += 20 {
+		step := 20 * z
+		if step < 10 {
+			step = 10
+		}
+		startX := float32(math.Mod(float64(ox), float64(step)))
+		if startX < 0 {
+			startX += step
+		}
+		startY := float32(math.Mod(float64(oy), float64(step)))
+		if startY < 0 {
+			startY += step
+		}
+		for gx := r.X + startX; gx < r.X+r.W; gx += step {
+			for gy := r.Y + startY; gy < r.Y+r.H; gy += step {
 				p.Fill(ui.Rect{X: gx, Y: gy, W: 1.5, H: 1.5}, dotCol, 1)
 			}
 		}
 
-		bx := r.X + padX
-		by := r.Y + padY
+		bx := sx(0)
+		by := sy(0)
 
-		// 2. Render Exact Official Lioslab Vector PCB SVG (includes real silkscreen, USB, RF shield, antenna, pads!)
-		pcbRect := ui.Rect{X: bx, Y: by, W: bd.Width, H: bd.Height}
+		// 2. Render Exact Official Lioslab Vector PCB SVG (scaled cleanly by Zoom)
+		pcbRect := ui.Rect{X: bx, Y: by, W: bd.Width * z, H: bd.Height * z}
 		if boardSVG != nil {
 			p.Image(boardSVG, pcbRect, ui.Contain)
 		}
@@ -855,22 +1124,22 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		// Onboard LED_BUILTIN dynamic glow overlay
 		ledLit := b.BuiltInLEDBrightness()
 		if ledLit > 0.05 {
-			ledX := bx + bd.Width - 28
-			ledY := by + 26
-			p.Fill(ui.Rect{X: ledX - 6, Y: ledY - 6, W: 18, H: 18}, ui.RGBA(246, 229, 155, 0.45*ledLit), 9)
-			p.Fill(ui.Rect{X: ledX, Y: ledY, W: 6, H: 6}, ui.RGB(246, 229, 155), 3)
+			ledX := sx(bd.Width - 28)
+			ledY := sy(26)
+			p.Fill(ui.Rect{X: ledX - 6*z, Y: ledY - 6*z, W: 18 * z, H: 18 * z}, ui.RGBA(246, 229, 155, 0.45*ledLit), 9*z)
+			p.Fill(ui.Rect{X: ledX, Y: ledY, W: 6 * z, H: 6 * z}, ui.RGB(246, 229, 155), 3*z)
 		}
 
 		// 3. Live logic rings & interactive pin hover highlights over exact Lioslab SVG pads
 		for _, bp := range bd.Pins {
-			px, py := bx+bp.X, by+bp.Y
+			px, py := sx(bp.X), sy(bp.Y)
 			termID := "board." + bp.Name
 			hovered := a.Sim.HoverTerminal == termID || a.Sim.WiringFrom == termID
 			if hovered {
-				p.Fill(ui.Rect{X: px - 6, Y: py - 6, W: 12, H: 12}, ui.RGBA(97, 175, 239, 0.35), 6)
-				p.Stroke(ui.Rect{X: px - 5.5, Y: py - 5.5, W: 11, H: 11}, Colors.Accent, 5.5, 1.5)
+				p.Fill(ui.Rect{X: px - 6*z, Y: py - 6*z, W: 12 * z, H: 12 * z}, ui.RGBA(97, 175, 239, 0.35), 6*z)
+				p.Stroke(ui.Rect{X: px - 5.5*z, Y: py - 5.5*z, W: 11 * z, H: 11 * z}, Colors.Accent, 5.5*z, 1.5)
 			} else if bp.Pad >= 0 && bp.Pad < len(b.PinSnap) && b.PinSnap[bp.Pad].Level == sim.LevelHigh {
-				p.Stroke(ui.Rect{X: px - 5.5, Y: py - 5.5, W: 11, H: 11}, Colors.Success, 5.5, 1.4)
+				p.Stroke(ui.Rect{X: px - 5.5*z, Y: py - 5.5*z, W: 11 * z, H: 11 * z}, Colors.Success, 5.5*z, 1.4)
 			}
 		}
 
@@ -889,20 +1158,19 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 					glow = ui.RGBA(255, 255, 255, 0.25)
 				}
 				for i := 0; i < len(pts)-1; i++ {
-					p.Line(r.X+pts[i].X, r.Y+pts[i].Y, r.X+pts[i+1].X, r.Y+pts[i+1].Y, 6.0, glow)
+					p.Line(sx(pts[i].X), sy(pts[i].Y), sx(pts[i+1].X), sy(pts[i+1].Y), 6.0*z, glow)
 				}
 			}
-			// Dark wire outline for realistic contrast over PCB/grid (just like Lioslab)
 			for i := 0; i < len(pts)-1; i++ {
-				p.Line(r.X+pts[i].X, r.Y+pts[i].Y, r.X+pts[i+1].X, r.Y+pts[i+1].Y, 3.6, ui.RGBA(12, 15, 20, 0.7))
+				p.Line(sx(pts[i].X), sy(pts[i].Y), sx(pts[i+1].X), sy(pts[i+1].Y), 3.6*z, ui.RGBA(12, 15, 20, 0.7))
 			}
 			for i := 0; i < len(pts)-1; i++ {
-				p.Line(r.X+pts[i].X, r.Y+pts[i].Y, r.X+pts[i+1].X, r.Y+pts[i+1].Y, 2.2, wc)
+				p.Line(sx(pts[i].X), sy(pts[i].Y), sx(pts[i+1].X), sy(pts[i+1].Y), 2.2*z, wc)
 			}
-			// Wire endpoint solder dots
 			p0, pn := pts[0], pts[len(pts)-1]
-			p.Fill(ui.Rect{X: r.X + p0.X - 3, Y: r.Y + p0.Y - 3, W: 6, H: 6}, wc, 3)
-			p.Fill(ui.Rect{X: r.X + pn.X - 3, Y: r.Y + pn.Y - 3, W: 6, H: 6}, wc, 3)
+			dotR := 3 * z
+			p.Fill(ui.Rect{X: sx(p0.X) - dotR, Y: sy(p0.Y) - dotR, W: dotR * 2, H: dotR * 2}, wc, dotR)
+			p.Fill(ui.Rect{X: sx(pn.X) - dotR, Y: sy(pn.Y) - dotR, W: dotR * 2, H: dotR * 2}, wc, dotR)
 		}
 
 		// 5. Render Placed 2D Components using Real Lioslab Vector SVGs + Live Overlays!
@@ -911,7 +1179,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			if !ok {
 				continue
 			}
-			cr := ui.Rect{X: bx + inst.X, Y: by + inst.Y, W: spec.Width, H: spec.Height}
+			cr := ui.Rect{X: sx(inst.X), Y: sy(inst.Y), W: spec.Width * z, H: spec.Height * z}
 			partSVG := sim.PartSVG(inst.Type, inst.Props["color"])
 			p.Image(partSVG, cr, ui.Contain)
 
@@ -920,91 +1188,91 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			} else if inst.Warning != "" {
 				p.Stroke(ui.Rect{X: cr.X - 2, Y: cr.Y - 2, W: cr.W + 4, H: cr.H + 4}, Colors.Danger, 7, 1.5)
 			}
-			p.Text(cr.X+2, cr.Y-11, inst.ID, 9, Colors.TextMuted)
+			p.Text(cr.X+2, cr.Y-11*z, inst.ID, max(7.5, 9*z), Colors.TextMuted)
 
-			// Dynamic simulation state overlays on top of real vector SVG
+			// Dynamic simulation state overlays on top of real vector SVG (scaled by z)
 			switch inst.Type {
 			case "led", "rgb-led":
 				if inst.Brightness > 0.04 {
 					ledCol := ledColorForProp(inst.Props["color"])
-					cx, cy := cr.X+cr.W/2, cr.Y+24
-					p.Fill(ui.Rect{X: cx - 18, Y: cy - 18, W: 36, H: 36}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.35*inst.Brightness), 18)
-					p.Fill(ui.Rect{X: cx - 10, Y: cy - 10, W: 20, H: 20}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.85*inst.Brightness), 10)
+					cx, cy := cr.X+cr.W/2, cr.Y+24*z
+					p.Fill(ui.Rect{X: cx - 18*z, Y: cy - 18*z, W: 36 * z, H: 36 * z}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.35*inst.Brightness), 18*z)
+					p.Fill(ui.Rect{X: cx - 10*z, Y: cy - 10*z, W: 20 * z, H: 20 * z}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.85*inst.Brightness), 10*z)
 				}
 			case "button":
 				if inst.Pressed {
-					p.Fill(ui.Rect{X: cr.X + 23, Y: cr.Y + 19, W: 18, H: 18}, Colors.Warning, 9)
+					p.Fill(ui.Rect{X: cr.X + 23*z, Y: cr.Y + 19*z, W: 18 * z, H: 18 * z}, Colors.Warning, 9*z)
 				}
 			case "slide-switch", "switch":
-				knobX := cr.X + 18
+				knobX := cr.X + 18*z
 				knobCol := Colors.TextMuted
 				if inst.Pressed {
-					knobX = cr.X + 36
+					knobX = cr.X + 36*z
 					knobCol = Colors.Success
 				}
-				p.Fill(ui.Rect{X: knobX, Y: cr.Y + 20, W: 14, H: 10}, knobCol, 2)
+				p.Fill(ui.Rect{X: knobX, Y: cr.Y + 20*z, W: 14 * z, H: 10 * z}, knobCol, 2*z)
 			case "potentiometer":
-				cx, cy := cr.X+37, cr.Y+31
+				cx, cy := cr.X+37*z, cr.Y+31*z
 				ang := (-2.3 + float64(inst.Value)/100.0*4.6)
-				p.Line(cx, cy, cx+float32(math.Sin(ang)*11), cy-float32(math.Cos(ang)*11), 2.2, Colors.Warning)
+				p.Line(cx, cy, cx+float32(math.Sin(ang)*11)*z, cy-float32(math.Cos(ang)*11)*z, 2.2*z, Colors.Warning)
 			case "ssd1306":
 				if a.Sim.oledBmp != nil {
-					p.Image(a.Sim.oledBmp, ui.Rect{X: cr.X + 12, Y: cr.Y + 18, W: 128, H: 64}, ui.Contain)
+					p.Image(a.Sim.oledBmp, ui.Rect{X: cr.X + 12*z, Y: cr.Y + 18*z, W: 128 * z, H: 64 * z}, ui.Contain)
 				}
 			case "st7789":
 				if a.Sim.tftBmp != nil {
-					p.Image(a.Sim.tftBmp, ui.Rect{X: cr.X + 10, Y: cr.Y + 18, W: 140, H: 140}, ui.Contain)
+					p.Image(a.Sim.tftBmp, ui.Rect{X: cr.X + 10*z, Y: cr.Y + 18*z, W: 140 * z, H: 140 * z}, ui.Contain)
 				}
 			case "servo":
-				cx, cy := cr.X+41, cr.Y+31
+				cx, cy := cr.X+41*z, cr.Y+31*z
 				ang := (float64(inst.Value) - 90.0) * math.Pi / 180.0
-				p.Line(cx, cy, cx+float32(math.Sin(ang)*20), cy-float32(math.Cos(ang)*20), 4, ui.RGB(235, 240, 248))
+				p.Line(cx, cy, cx+float32(math.Sin(ang)*20)*z, cy-float32(math.Cos(ang)*20)*z, 4*z, ui.RGB(235, 240, 248))
 			case "buzzer":
 				if inst.ActiveHz > 0 {
-					p.Stroke(ui.Rect{X: cr.X + 6, Y: cr.Y + 2, W: 52, H: 52}, Colors.Warning, 26, 1.8)
+					p.Stroke(ui.Rect{X: cr.X + 6*z, Y: cr.Y + 2*z, W: 52 * z, H: 52 * z}, Colors.Warning, 26*z, 1.8)
 				}
 			case "hc-sr04", "hcsr04":
-				p.Text(cr.X+28, cr.Y+42, fmt.Sprintf("%.0fcm", inst.Value), 9, Colors.Warning)
+				p.Text(cr.X+28*z, cr.Y+42*z, fmt.Sprintf("%.0fcm", inst.Value), max(7.5, 9*z), Colors.Warning)
 			case "dht22":
-				p.Text(cr.X+16, cr.Y+42, fmt.Sprintf("%.1f°C", inst.Value), 9, ui.RGB(28, 34, 44))
+				p.Text(cr.X+16*z, cr.Y+42*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), ui.RGB(28, 34, 44))
 			case "bme280":
-				p.Text(cr.X+10, cr.Y+42, fmt.Sprintf("%.1f°C", inst.Value), 9, Colors.Warning)
+				p.Text(cr.X+10*z, cr.Y+42*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), Colors.Warning)
 			case "lcd1602":
-				p.Text(cr.X+18, cr.Y+23, inst.Props["line1"], 9.5, ui.RGB(18, 36, 16))
-				p.Text(cr.X+18, cr.Y+37, inst.Props["line2"], 9.5, ui.RGB(18, 36, 16))
+				p.Text(cr.X+18*z, cr.Y+23*z, inst.Props["line1"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
+				p.Text(cr.X+18*z, cr.Y+37*z, inst.Props["line2"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
 			case "ws2812", "neopixel":
 				if inst.Brightness > 0.05 {
 					palette := []ui.Color{Colors.Danger, Colors.Warning, Colors.Success, Colors.Accent, Colors.Purple}
 					for i := 0; i < 8; i++ {
-						p.Fill(ui.Rect{X: cr.X + 12 + float32(i)*16, Y: cr.Y + 20, W: 9, H: 9}, palette[i%len(palette)], 4.5)
+						p.Fill(ui.Rect{X: cr.X + (12+float32(i)*16)*z, Y: cr.Y + 20*z, W: 9 * z, H: 9 * z}, palette[i%len(palette)], 4.5*z)
 					}
 				}
 			}
 
 			// Component pin hover highlights
 			for _, pp := range spec.Pins {
-				px, py := cr.X+pp.X, cr.Y+pp.Y
+				px, py := sx(inst.X+pp.X), sy(inst.Y+pp.Y)
 				termID := inst.ID + "." + pp.Name
 				if a.Sim.HoverTerminal == termID || a.Sim.WiringFrom == termID {
-					p.Fill(ui.Rect{X: px - 6, Y: py - 6, W: 12, H: 12}, ui.RGBA(97, 175, 239, 0.35), 6)
-					p.Stroke(ui.Rect{X: px - 5.5, Y: py - 5.5, W: 11, H: 11}, Colors.Accent, 5.5, 1.5)
+					p.Fill(ui.Rect{X: px - 6*z, Y: py - 6*z, W: 12 * z, H: 12 * z}, ui.RGBA(97, 175, 239, 0.35), 6*z)
+					p.Stroke(ui.Rect{X: px - 5.5*z, Y: py - 5.5*z, W: 11 * z, H: 11 * z}, Colors.Accent, 5.5*z, 1.5)
 				}
-				p.Text(px-6, py-14, pp.Name, 8, ui.RGBA(230, 236, 244, 0.85))
+				p.Text(px-6*z, py-14*z, pp.Name, max(7, 8*z), ui.RGBA(230, 236, 244, 0.85))
 			}
 		}
 
 		// 6. Live routed rubber-band wire preview while wiring pin-to-pin!
 		if a.Sim.WiringFrom != "" {
-			if sp, sSide, ok := localTerm(a.Sim.WiringFrom); ok && a.Sim.MouseInside {
+			if sp, sSide, ok := worldTerm(a.Sim.WiringFrom); ok && a.Sim.MouseInside {
 				previewPts := sim.RouteWire(sp, sSide, sim.Pt{X: a.Sim.MouseX, Y: a.Sim.MouseY}, "left", nil, nil)
 				pCol := Colors.Accent
 				if a.Sim.WireColor != "" {
 					pCol = parseHexColor(a.Sim.WireColor, Colors.Accent)
 				}
 				for i := 0; i < len(previewPts)-1; i++ {
-					p.Line(r.X+previewPts[i].X, r.Y+previewPts[i].Y, r.X+previewPts[i+1].X, r.Y+previewPts[i+1].Y, 2.4, pCol)
+					p.Line(sx(previewPts[i].X), sy(previewPts[i].Y), sx(previewPts[i+1].X), sy(previewPts[i+1].Y), 2.4*z, pCol)
 				}
-				p.Fill(ui.Rect{X: r.X + sp.X - 5, Y: r.Y + sp.Y - 5, W: 10, H: 10}, pCol, 5)
+				p.Fill(ui.Rect{X: sx(sp.X) - 5*z, Y: sy(sp.Y) - 5*z, W: 10 * z, H: 10 * z}, pCol, 5*z)
 			}
 			p.Text(r.X+10, r.Y+r.H-16, "Wiring from "+a.Sim.WiringFrom+" — click destination pin (Esc to cancel)", 10, Colors.Accent)
 		} else if a.Sim.HoverTerminal != "" {
@@ -1013,7 +1281,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			hw := d.Wires[a.Sim.HoverWire]
 			p.Text(r.X+10, r.Y+r.H-16, "Wire: "+hw.From+" ↔ "+hw.To+" — click to recolor or delete", 10, Colors.Accent)
 		} else {
-			p.Text(r.X+10, r.Y+r.H-16, "Drag parts · Click 2 pins to route wire · Click wire to recolor/delete · Click button to toggle", 9.5, Colors.TextDim)
+			p.Text(r.X+10, r.Y+r.H-16, "Drag parts · Drag background to pan · −/+ to zoom · Click 2 pins to wire · Click wire to recolor/delete", 9.5, Colors.TextDim)
 		}
 	})
 
@@ -1112,203 +1380,207 @@ func (a *App) renderSimLogicStrip(c *ui.Context, b *sim.Bench) {
 		})
 }
 
-func (a *App) renderSimInspector(c *ui.Context, b *sim.Bench, d *sim.Diagram) {
-	ui.Column(c).
-		Width(268).FillHeight().Shrink(0).
-		Background(Colors.PanelBgCompat()).
-		BorderWidth(0, 0, 0, 1).BorderColor(Colors.Border).
-		Children(func() {
-			// Inspector Tabs: Components & Wiring | CPU Registers & DWARF Breakpoints
-			ui.Row(c).FillWidth().Height(26).Padding(0, 6).Gap(4).AlignItems(ui.Center).
-				Background(Colors.TabBar).BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
-				Children(func() {
-					if zedGhostBtn(c, nil, fmt.Sprintf("Parts (%d)", len(d.Parts)), a.Sim.InspectorTab == 0).Clicked() {
-						a.Sim.InspectorTab = 0
+func (a *App) renderSimInspector(c *ui.Context, b *sim.Bench, d *sim.Diagram, stacked bool) {
+	col := ui.Column(c).
+		Shrink(0).
+		Background(Colors.PanelBgCompat())
+	if stacked {
+		col.FillWidth().Height(205).BorderWidth(1, 0, 0, 0).BorderColor(Colors.Border)
+	} else {
+		col.Width(268).FillHeight().BorderWidth(0, 0, 0, 1).BorderColor(Colors.Border)
+	}
+	col.Children(func() {
+		// Inspector Tabs: Components & Wiring | CPU Registers & DWARF Breakpoints
+		ui.Row(c).FillWidth().Height(26).Padding(0, 6).Gap(4).AlignItems(ui.Center).
+			Background(Colors.TabBar).BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+			Children(func() {
+				if zedGhostBtn(c, nil, fmt.Sprintf("Parts (%d)", len(d.Parts)), a.Sim.InspectorTab == 0).Clicked() {
+					a.Sim.InspectorTab = 0
+				}
+				bpLbl := "CPU"
+				if a.Sim.SyncedBPs > 0 {
+					bpLbl = fmt.Sprintf("CPU (%d BP)", a.Sim.SyncedBPs)
+				}
+				if zedGhostBtn(c, nil, bpLbl, a.Sim.InspectorTab == 1).Tooltip("Live CPU Registers & DWARF Source Breakpoints").Clicked() {
+					a.Sim.InspectorTab = 1
+					if b.Engine != nil {
+						a.Sim.Registers = sim.ReadRegisters(context.Background(), b.Engine, b.Board)
 					}
-					bpLbl := "CPU"
-					if a.Sim.SyncedBPs > 0 {
-						bpLbl = fmt.Sprintf("CPU (%d BP)", a.Sim.SyncedBPs)
-					}
-					if zedGhostBtn(c, nil, bpLbl, a.Sim.InspectorTab == 1).Tooltip("Live CPU Registers & DWARF Source Breakpoints").Clicked() {
-						a.Sim.InspectorTab = 1
-						if b.Engine != nil {
-							a.Sim.Registers = sim.ReadRegisters(context.Background(), b.Engine, b.Board)
-						}
-					}
-					ui.Box(c).Grow(1)
-					if zedIconBtn(c, icPlus, "Add Component to 2D Bench", false).Clicked() {
-						a.Sim.AddModalOpen = true
-					}
-				})
+				}
+				ui.Box(c).Grow(1)
+				if zedIconBtn(c, icPlus, "Add Component to 2D Bench", false).Clicked() {
+					a.Sim.AddModalOpen = true
+				}
+			})
 
-			if a.Sim.InspectorTab == 1 {
-				ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Padding(8).Children(func() {
-					ui.Column(c).FillWidth().Gap(6).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-							ui.Text(c, "CPU REGISTERS").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).Grow(1)
-							if zedGhostBtn(c, icRefresh, "Sync BPs", false).Tooltip("Sync editor gutter breakpoints via DWARF").Clicked() {
-								a.SyncSimBreakpoints()
-								if b.Engine != nil {
-									a.Sim.Registers = sim.ReadRegisters(context.Background(), b.Engine, b.Board)
-								}
-							}
-						})
-						if len(a.Sim.Registers) == 0 {
-							ui.Text(c, "Run or Step the simulator to inspect live CPU registers.").FontSize(11).TextColor(Colors.TextDim)
-						} else {
-							for _, rv := range a.Sim.Registers {
-								ui.Row(c).FillWidth().Padding(3, 6).Radius(4).Background(Colors.Surface).AlignItems(ui.Center).Children(func() {
-									ui.Text(c, rv.Name).Font("monospace").FontSize(11).FontWeight(600).TextColor(Colors.Accent).Width(56)
-									ui.Text(c, fmt.Sprintf("0x%08X", rv.Value)).Font("monospace").FontSize(11).TextColor(Colors.Text)
-								})
-							}
-						}
-						ui.Text(c, "DWARF BREAKPOINTS").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).PaddingTop(6)
-						if a.Sim.LineMap == nil {
-							ui.Text(c, "Click any editor line gutter to set breakpoints. Build firmware.elf with debug info to auto-sync.").FontSize(10.5).TextColor(Colors.TextDim)
-						} else {
-							ui.Text(c, fmt.Sprintf("Loaded %d DWARF line entries · %d active BP(s).", len(a.Sim.LineMap.Entries), a.Sim.SyncedBPs)).FontSize(10.5).TextColor(Colors.Success)
-						}
-					})
-				})
-				return
-			}
-
+		if a.Sim.InspectorTab == 1 {
 			ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Padding(8).Children(func() {
-				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					// Component pills
-					ui.Row(c).FillWidth().Gap(4).Wrap().Children(func() {
-						for _, p := range d.Parts {
-							part := p
-							active := part.ID == a.Sim.SelectedPart
-							if zedGhostBtn(c, nil, part.ID, active).Tooltip(part.Label).Clicked() {
-								a.Sim.SelectedPart = part.ID
+				ui.Column(c).FillWidth().Gap(6).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "CPU REGISTERS").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).Grow(1)
+						if zedGhostBtn(c, icRefresh, "Sync BPs", false).Tooltip("Sync editor gutter breakpoints via DWARF").Clicked() {
+							a.SyncSimBreakpoints()
+							if b.Engine != nil {
+								a.Sim.Registers = sim.ReadRegisters(context.Background(), b.Engine, b.Board)
 							}
 						}
 					})
-
-					// Selected component details & Pin Wiring Assignment
-					var sel *sim.PartInstance
-					for _, p := range d.Parts {
-						if p.ID == a.Sim.SelectedPart {
-							sel = p
-							break
+					if len(a.Sim.Registers) == 0 {
+						ui.Text(c, "Run or Step the simulator to inspect live CPU registers.").FontSize(11).TextColor(Colors.TextDim)
+					} else {
+						for _, rv := range a.Sim.Registers {
+							ui.Row(c).FillWidth().Padding(3, 6).Radius(4).Background(Colors.Surface).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, rv.Name).Font("monospace").FontSize(11).FontWeight(600).TextColor(Colors.Accent).Width(56)
+								ui.Text(c, fmt.Sprintf("0x%08X", rv.Value)).Font("monospace").FontSize(11).TextColor(Colors.Text)
+							})
 						}
 					}
-					if sel == nil {
-						ui.Text(c, "Click + Component to add LEDs, buttons, potentiometers, OLED/TFT displays, or sensors.").FontSize(11).TextColor(Colors.TextDim)
-						return
-					}
-					spec, ok := sim.PartSpecByType(sel.Type)
-					if !ok {
-						return
-					}
-
-					// Header & Remove
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Text(c, spec.Name).FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
-						if zedIconBtn(c, icTrash, "Remove Component & Wires", false).Clicked() {
-							a.RemoveSimComponent(sel.ID)
-							return
-						}
-					})
-
-					// Position nudge controls on 2D bench
-					ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "Position").FontSize(10.5).TextColor(Colors.TextMuted).Grow(1)
-						if zedGhostBtn(c, nil, "←", false).Clicked() {
-							sel.X = max(0, sel.X-20)
-						}
-						if zedGhostBtn(c, nil, "→", false).Clicked() {
-							sel.X += 20
-						}
-						if zedGhostBtn(c, nil, "↑", false).Clicked() {
-							sel.Y = max(0, sel.Y-20)
-						}
-						if zedGhostBtn(c, nil, "↓", false).Clicked() {
-							sel.Y += 20
-						}
-					})
-
-					// Interactive controls by part type
-					switch sel.Type {
-					case "button", "slide-switch", "switch":
-						lbl := "Press / Latch ON"
-						if sel.Pressed {
-							lbl = "Release (Active ON)"
-						}
-						if zedGhostBtn(c, nil, lbl, sel.Pressed).Clicked() {
-							sel.Pressed = !sel.Pressed
-						}
-					case "potentiometer":
-						val := float64(sel.Value)
-						ui.Text(c, fmt.Sprintf("Knob: %.0f%% (%.2fV)", sel.Value, float64(b.Board.VCCmV)/1000.0*val/100.0)).FontSize(11).TextColor(Colors.TextMuted)
-						if ui.Slider(c, &val, 0, 100).FillWidth().Changed() {
-							sel.Value = float32(val)
-						}
-					case "hc-sr04", "hcsr04":
-						val := float64(sel.Value)
-						ui.Text(c, fmt.Sprintf("Distance: %.0f cm", sel.Value)).FontSize(11).TextColor(Colors.TextMuted)
-						if ui.Slider(c, &val, 2, 400).FillWidth().Changed() {
-							sel.Value = float32(val)
-						}
-					case "dht22":
-						val := float64(sel.Value)
-						ui.Text(c, fmt.Sprintf("Temperature: %.1f °C", sel.Value)).FontSize(11).TextColor(Colors.TextMuted)
-						if ui.Slider(c, &val, 0, 50).FillWidth().Changed() {
-							sel.Value = float32(val)
-						}
-					case "led":
-						if sel.Props == nil {
-							sel.Props = map[string]string{}
-						}
-						ui.Row(c).FillWidth().Gap(4).Wrap().Children(func() {
-							for _, col := range []string{"green", "red", "blue", "yellow", "white"} {
-								if zedGhostBtn(c, nil, col, sel.Props["color"] == col).Clicked() {
-									sel.Props["color"] = col
-								}
-							}
-						})
-					}
-
-					// Pin Wiring Assignment dropdowns (supports board pins AND any other component's pins!)
-					ui.Text(c, "PIN WIRING").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).PaddingTop(4)
-					targetPinOpts := make([]string, 0, len(b.Board.Pins)+len(d.Parts)*4+1)
-					targetPinOpts = append(targetPinOpts, "Unwired")
-					for _, bp := range b.Board.Pins {
-						targetPinOpts = append(targetPinOpts, "board."+bp.Name)
-					}
-					for _, other := range d.Parts {
-						if other.ID == sel.ID {
-							continue
-						}
-						if oSpec, ok := sim.PartSpecByType(other.Type); ok {
-							for _, op := range oSpec.Pins {
-								targetPinOpts = append(targetPinOpts, other.ID+"."+op.Name)
-							}
-						}
-					}
-					for _, pp := range spec.Pins {
-						partTerm := sel.ID + "." + pp.Name
-						cur := d.ConnectedBoardPin(partTerm)
-						if cur == "" {
-							cur = "Unwired"
-						}
-						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, pp.Name).Font("monospace").FontSize(11).TextColor(Colors.Text).Width(42)
-							if zedSelect(c, &cur, targetPinOpts, nil, "Assign wire for "+partTerm+" (board or component pin)").Changed() {
-								if cur == "Unwired" {
-									d.SetWire(partTerm, "", "")
-								} else {
-									d.SetWire(partTerm, cur, "")
-								}
-								_ = sim.SaveDiagram(a.ProjectDir, d)
-							}
-						})
+					ui.Text(c, "DWARF BREAKPOINTS").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).PaddingTop(6)
+					if a.Sim.LineMap == nil {
+						ui.Text(c, "Click any editor line gutter to set breakpoints. Build firmware.elf with debug info to auto-sync.").FontSize(10.5).TextColor(Colors.TextDim)
+					} else {
+						ui.Text(c, fmt.Sprintf("Loaded %d DWARF line entries · %d active BP(s).", len(a.Sim.LineMap.Entries), a.Sim.SyncedBPs)).FontSize(10.5).TextColor(Colors.Success)
 					}
 				})
 			})
+			return
+		}
+
+		ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Padding(8).Children(func() {
+			ui.Column(c).FillWidth().Gap(8).Children(func() {
+				// Component pills
+				ui.Row(c).FillWidth().Gap(4).Wrap().Children(func() {
+					for _, p := range d.Parts {
+						part := p
+						active := part.ID == a.Sim.SelectedPart
+						if zedGhostBtn(c, nil, part.ID, active).Tooltip(part.Label).Clicked() {
+							a.Sim.SelectedPart = part.ID
+						}
+					}
+				})
+
+				// Selected component details & Pin Wiring Assignment
+				var sel *sim.PartInstance
+				for _, p := range d.Parts {
+					if p.ID == a.Sim.SelectedPart {
+						sel = p
+						break
+					}
+				}
+				if sel == nil {
+					ui.Text(c, "Click + Component to add LEDs, buttons, potentiometers, OLED/TFT displays, or sensors.").FontSize(11).TextColor(Colors.TextDim)
+					return
+				}
+				spec, ok := sim.PartSpecByType(sel.Type)
+				if !ok {
+					return
+				}
+
+				// Header & Remove
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Text(c, spec.Name).FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					if zedIconBtn(c, icTrash, "Remove Component & Wires", false).Clicked() {
+						a.RemoveSimComponent(sel.ID)
+						return
+					}
+				})
+
+				// Position nudge controls on 2D bench
+				ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "Position").FontSize(10.5).TextColor(Colors.TextMuted).Grow(1)
+					if zedGhostBtn(c, nil, "←", false).Clicked() {
+						sel.X = max(0, sel.X-20)
+					}
+					if zedGhostBtn(c, nil, "→", false).Clicked() {
+						sel.X += 20
+					}
+					if zedGhostBtn(c, nil, "↑", false).Clicked() {
+						sel.Y = max(0, sel.Y-20)
+					}
+					if zedGhostBtn(c, nil, "↓", false).Clicked() {
+						sel.Y += 20
+					}
+				})
+
+				// Interactive controls by part type
+				switch sel.Type {
+				case "button", "slide-switch", "switch":
+					lbl := "Press / Latch ON"
+					if sel.Pressed {
+						lbl = "Release (Active ON)"
+					}
+					if zedGhostBtn(c, nil, lbl, sel.Pressed).Clicked() {
+						sel.Pressed = !sel.Pressed
+					}
+				case "potentiometer":
+					val := float64(sel.Value)
+					ui.Text(c, fmt.Sprintf("Knob: %.0f%% (%.2fV)", sel.Value, float64(b.Board.VCCmV)/1000.0*val/100.0)).FontSize(11).TextColor(Colors.TextMuted)
+					if ui.Slider(c, &val, 0, 100).FillWidth().Changed() {
+						sel.Value = float32(val)
+					}
+				case "hc-sr04", "hcsr04":
+					val := float64(sel.Value)
+					ui.Text(c, fmt.Sprintf("Distance: %.0f cm", sel.Value)).FontSize(11).TextColor(Colors.TextMuted)
+					if ui.Slider(c, &val, 2, 400).FillWidth().Changed() {
+						sel.Value = float32(val)
+					}
+				case "dht22":
+					val := float64(sel.Value)
+					ui.Text(c, fmt.Sprintf("Temperature: %.1f °C", sel.Value)).FontSize(11).TextColor(Colors.TextMuted)
+					if ui.Slider(c, &val, 0, 50).FillWidth().Changed() {
+						sel.Value = float32(val)
+					}
+				case "led":
+					if sel.Props == nil {
+						sel.Props = map[string]string{}
+					}
+					ui.Row(c).FillWidth().Gap(4).Wrap().Children(func() {
+						for _, col := range []string{"green", "red", "blue", "yellow", "white"} {
+							if zedGhostBtn(c, nil, col, sel.Props["color"] == col).Clicked() {
+								sel.Props["color"] = col
+							}
+						}
+					})
+				}
+
+				// Pin Wiring Assignment dropdowns (supports board pins AND any other component's pins!)
+				ui.Text(c, "PIN WIRING").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).PaddingTop(4)
+				targetPinOpts := make([]string, 0, len(b.Board.Pins)+len(d.Parts)*4+1)
+				targetPinOpts = append(targetPinOpts, "Unwired")
+				for _, bp := range b.Board.Pins {
+					targetPinOpts = append(targetPinOpts, "board."+bp.Name)
+				}
+				for _, other := range d.Parts {
+					if other.ID == sel.ID {
+						continue
+					}
+					if oSpec, ok := sim.PartSpecByType(other.Type); ok {
+						for _, op := range oSpec.Pins {
+							targetPinOpts = append(targetPinOpts, other.ID+"."+op.Name)
+						}
+					}
+				}
+				for _, pp := range spec.Pins {
+					partTerm := sel.ID + "." + pp.Name
+					cur := d.ConnectedBoardPin(partTerm)
+					if cur == "" {
+						cur = "Unwired"
+					}
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, pp.Name).Font("monospace").FontSize(11).TextColor(Colors.Text).Width(42)
+						if zedSelect(c, &cur, targetPinOpts, nil, "Assign wire for "+partTerm+" (board or component pin)").Changed() {
+							if cur == "Unwired" {
+								d.SetWire(partTerm, "", "")
+							} else {
+								d.SetWire(partTerm, cur, "")
+							}
+							_ = sim.SaveDiagram(a.ProjectDir, d)
+						}
+					})
+				}
+			})
 		})
+	})
 }
 
 // renderAddSimComponentDialog lets the user add any 2D component to the simulator workbench.

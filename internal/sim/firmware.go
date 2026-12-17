@@ -44,6 +44,43 @@ func FindPlatformIOFirmware(projectDir, envName string) (string, error) {
 	return "", fmt.Errorf("no built firmware found in %s — run Build first", buildDir)
 }
 
+// DetectFirmwareBoardID inspects a built firmware binary header (e.g. ESP32 image chip_id)
+// and returns the corresponding Lioslab board ID if unambiguous, or "" otherwise.
+func DetectFirmwareBoardID(fwPath string) string {
+	if fwPath == "" || strings.ToLower(filepath.Ext(fwPath)) != ".bin" {
+		return ""
+	}
+	f, err := os.Open(fwPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var hdr [24]byte
+	n, err := f.Read(hdr[:])
+	if err != nil || n < 14 || hdr[0] != 0xE9 {
+		return ""
+	}
+	chipID := binary.LittleEndian.Uint16(hdr[12:14])
+	switch chipID {
+	case 0x0000:
+		return "esp32"
+	case 0x0002:
+		return "esp32s2"
+	case 0x0005:
+		return "esp32c3"
+	case 0x0009:
+		return "esp32s3"
+	case 0x000C:
+		return "esp32c2"
+	case 0x000D:
+		return "esp32c6"
+	case 0x0010:
+		return "esp32h2"
+	default:
+		return ""
+	}
+}
+
 // LoadFirmware loads a firmware file (.hex, .elf, .uf2, or .bin) plus optional ROM/boot images into Engine.
 func LoadFirmware(ctx context.Context, eng *Engine, board *BoardDef, fwPath string, romBytes, bootBytes []byte) error {
 	if len(romBytes) > 0 {
@@ -106,14 +143,37 @@ func LoadFirmware(ctx context.Context, eng *Engine, board *BoardDef, fwPath stri
 			}
 		}
 	default:
-		// Raw .bin image (e.g. ESP32 app at 0x10000 or merged image if bootloader already present)
-		off := board.BinOffset
-		// If ESP32 merged binary starts with magic 0xE9 at 0x1000 or 0x0, honor raw offset 0 when large
-		if board.Family == "esp" && len(bootBytes) == 0 {
-			off = 0
-		}
-		if err := eng.WriteRegion(ctx, RegionFlash, off, raw); err != nil {
-			return err
+		// Raw .bin image: follow Lioslab's exact ESP32 app vs merged flash image rules!
+		if board.Family == "esp" && len(raw) > 24 && raw[0] == 0xE9 {
+			// Detect required SPI flash size from ESP image header (byte 3 high nibble)
+			flashSizes := [5]uint32{1 << 20, 2 << 20, 4 << 20, 8 << 20, 16 << 20}
+			if code := (raw[3] >> 4) & 0x0F; int(code) < len(flashSizes) {
+				eng.SetFlashSize(ctx, flashSizes[code])
+				if len(bootBytes) > 0 {
+					_ = eng.WriteRegion(ctx, RegionFlash, 0, bootBytes)
+				}
+			}
+			// Merged image with partition table magic 0xAA 0x50 at 0x8000 (or 0x7000 on ESP32)
+			if len(raw) > 0x8002 && raw[0x8000] == 0xAA && raw[0x8001] == 0x50 {
+				if err := eng.WriteRegion(ctx, RegionFlash, 0, raw); err != nil {
+					return err
+				}
+			} else if board.ID == "esp32" && len(raw) > 0x7002 && raw[0x7000] == 0xAA && raw[0x7001] == 0x50 {
+				if err := eng.WriteRegion(ctx, RegionFlash, 0x1000, raw); err != nil {
+					return err
+				}
+			} else {
+				// Standard PlatformIO ESP app binary -> write at 0x10000 (preserving boot+partitions at 0x0..0xFFFF)!
+				// If PlatformIO also built partitions.bin alongside firmware.bin, keep Lioslab's compatible bootloader at 0x0
+				if err := eng.WriteRegion(ctx, RegionFlash, 0x10000, raw); err != nil {
+					return err
+				}
+			}
+		} else {
+			off := board.BinOffset
+			if err := eng.WriteRegion(ctx, RegionFlash, off, raw); err != nil {
+				return err
+			}
 		}
 	}
 	return eng.Reset(ctx)

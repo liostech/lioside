@@ -299,3 +299,84 @@ func TestSeriesLEDResistorNetlistAndComponentWiring(t *testing.T) {
 		t.Fatalf("expected duplicate reverse wire to be rejected")
 	}
 }
+
+func TestLiveSimpleESP32S3Boot(t *testing.T) {
+	fwPath := "/Users/hanif/Documents/lioside/SimpleEsp/.pio/build/esp32-s3-devkitc-1/firmware.bin"
+	if _, err := os.Stat(fwPath); err != nil {
+		t.Skipf("SimpleEsp firmware not present: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cache := DefaultCache()
+	board := BoardByID("esp32s3")
+	wasmBytes, romBytes, bootBytes, err := cache.EnsureBoardAssets(ctx, board, nil)
+	if err != nil {
+		t.Skipf("esp.wasm assets unavailable: %v", err)
+	}
+
+	var uartBuf strings.Builder
+	bench := NewBench(DefaultDiagram("esp32s3"))
+	bench.OnUARTByte = func(port uint32, b byte) {
+		if port == 0 {
+			uartBuf.WriteByte(b)
+		}
+	}
+	eng, err := NewEngine(ctx, wasmBytes, board.Variant, bench.EngineHooks())
+	if err != nil {
+		t.Fatalf("NewEngine(esp32s3) failed: %v", err)
+	}
+	defer eng.Close(ctx)
+	bench.AttachEngine(eng)
+
+	if err := LoadFirmware(ctx, eng, board, fwPath, romBytes, bootBytes); err != nil {
+		t.Fatalf("LoadFirmware failed: %v", err)
+	}
+
+	start := time.Now()
+	// Run virtual cycles until we see firmware output or 6s wall-clock elapsed
+	var totalCycles uint64
+	for time.Since(start) < 6*time.Second {
+		if _, err := bench.SyncStep(ctx, 2_000_000); err != nil {
+			t.Fatalf("SyncStep failed: %v", err)
+		}
+		totalCycles = eng.Cycles(ctx)
+		if strings.Contains(uartBuf.String(), "lioside firmware ready") || strings.Contains(uartBuf.String(), "[tick") {
+			break
+		}
+	}
+	elapsed := time.Since(start)
+	out := uartBuf.String()
+	t.Logf("Ran %d virtual cycles (%.1f ms sim time) in %v (%.1f Mcycles/sec)\nUART0 output (%d bytes):\n%s",
+		totalCycles, float64(totalCycles)/float64(eng.ClockHz())*1000, elapsed,
+		float64(totalCycles)/elapsed.Seconds()/1e6, len(out), out)
+	if !strings.Contains(out, "lioside firmware ready") {
+		t.Fatalf("expected SimpleEsp firmware UART0 output, got:\n%s", out)
+	}
+}
+
+func TestDetectFirmwareBoardID(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name   string
+		chipID uint16
+		want   string
+	}{
+		{"esp32.bin", 0x0000, "esp32"},
+		{"esp32c3.bin", 0x0005, "esp32c3"},
+		{"esp32s3.bin", 0x0009, "esp32s3"},
+		{"esp32c6.bin", 0x000D, "esp32c6"},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(dir, tc.name)
+		hdr := make([]byte, 24)
+		hdr[0] = 0xE9
+		binary.LittleEndian.PutUint16(hdr[12:14], tc.chipID)
+		if err := os.WriteFile(p, hdr, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := DetectFirmwareBoardID(p); got != tc.want {
+			t.Fatalf("DetectFirmwareBoardID(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
