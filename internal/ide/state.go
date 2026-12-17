@@ -327,7 +327,7 @@ func NewApp() *App {
 		SidebarWidth:     prefs.SidebarWidth,
 		ShowBottom:       prefs.ShowBottom,
 		BottomHeight:     prefs.BottomHeight,
-		BottomTab:        BottomOutput,
+		BottomTab:        prefs.BottomTab,
 		ShowAgentPanel:   prefs.ShowAgentPanel,
 		AgentPanelWidth:  prefs.AgentPanelWidth,
 		SoftWrap:         prefs.SoftWrap,
@@ -356,6 +356,12 @@ func NewApp() *App {
 		GatewayTopUpURL: prefs.GatewayTopUpURL,
 	}, prefs.ActiveAgentID)
 	a.Sim = newSimState()
+	a.Sim.Layout = prefs.SimLayout
+	a.Sim.SplitWidth = prefs.SimSplitWidth
+	a.Sim.Zoom = prefs.SimZoom
+	if prefs.SimSpeed != "" {
+		a.Sim.SpeedLabel = prefs.SimSpeed
+	}
 
 	a.Serial = serial.NewMonitor(pioClient)
 	a.Debug = debug.NewSession(pioClient)
@@ -439,8 +445,15 @@ func (a *App) SaveAppState() {
 	a.Prefs.SidebarWidth = a.SidebarWidth
 	a.Prefs.ShowBottom = a.ShowBottom
 	a.Prefs.BottomHeight = a.BottomHeight
+	a.Prefs.BottomTab = a.BottomTab
 	a.Prefs.ShowAgentPanel = a.ShowAgentPanel
 	a.Prefs.AgentPanelWidth = a.AgentPanelWidth
+	if a.Sim != nil {
+		a.Prefs.SimLayout = a.Sim.Layout
+		a.Prefs.SimSplitWidth = a.Sim.SplitWidth
+		a.Prefs.SimZoom = a.Sim.Zoom
+		a.Prefs.SimSpeed = a.Sim.SpeedLabel
+	}
 	if a.Agent != nil && a.Agent.ActiveID != "" {
 		a.Prefs.ActiveAgentID = a.Agent.ActiveID
 	}
@@ -528,8 +541,9 @@ func (a *App) RestoreLastSession() {
 	savedEnv := a.Prefs.LastEnv
 
 	a.OpenProject(a.Prefs.LastProject)
-	if savedEnv != "" && slices.Contains(a.EnvNames, savedEnv) {
+	if savedEnv != "" && slices.Contains(a.EnvNames, savedEnv) && a.ActiveEnv != savedEnv {
 		a.ActiveEnv = savedEnv
+		a.SyncSimDiagramForWorkspace()
 	}
 	if len(savedTabs) > 0 {
 		openedAny := false

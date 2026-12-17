@@ -40,11 +40,17 @@ type PartInstance struct {
 	Y     float32           `json:"y"`
 	Props map[string]string `json:"props,omitempty"`
 	// Live interactive state (not persisted)
-	Pressed    bool    `json:"-"` // button / switch
-	Value      float32 `json:"-"` // 0..100 for pot, cm for hcsr04, temp for dht22, angle for servo
+	Pressed    bool    `json:"-"` // button / switch / relay energized / transistor conducting / digital sensor triggered
+	Value      float32 `json:"-"` // 0..100 for pot/sensors, cm for hcsr04, temp for dht22, angle 0..360 for servo/motor/stepper
 	Brightness float32 `json:"-"` // 0..1 computed LED brightness
+	R, G, B    float32 `json:"-"` // independent color channels (RGB LED: R/G/B; Traffic Light: R/G/Yellow)
+	SegMask    uint16  `json:"-"` // 7-segment (bits 0..7 = A..G,DP) or LED bar graph (bits 0..9)
+	Speed      float32 `json:"-"` // DC motor speed (-1..+1, sign = direction)
 	ActiveHz   float32 `json:"-"` // buzzer tone estimate
+	ProbeLevel uint8   `json:"-"` // logic-probe / multimeter live level
+	ProbeMV    uint16  `json:"-"` // logic-probe / multimeter live millivolts
 	Warning    string  `json:"-"` // overcurrent / contention alert
+	stepPhase  int     `json:"-"` // last stepper 4-phase excitation index (-1 = unknown)
 }
 
 // Wire connects two terminals formatted as "<owner>.<pin>" (e.g. "board.GPIO2" -> "led1.A").
@@ -533,18 +539,49 @@ func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 					eng.SetPinExt(ctx, pad, ExtNone, 0)
 				}
 			}
-		case "potentiometer":
-			wiperPads, _, _ := b.netTargets(p.ID+".W", p.ID+".SIG")
+		case "potentiometer", "photoresistor", "thermistor", "tmp36", "soil", "mq2", "flame", "sound", "microphone", "rain", "hall", "joystick":
+			wiperPads, _, _ := b.netTargets(p.ID+".W", p.ID+".AO", p.ID+".OUT", p.ID+".VRX", p.ID+".SIG")
 			mv := uint16(float32(vcc) * (p.Value / 100.0))
 			for _, pad := range wiperPads {
 				eng.SetPinExt(ctx, pad, ExtAnalog, mv)
+			}
+			// Digital threshold output (DO) for sensor modules when Value >= 50
+			doPads, _, _ := b.netTargets(p.ID + ".DO")
+			for _, pad := range doPads {
+				if p.Value >= 50 {
+					eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+				} else {
+					eng.SetPinExt(ctx, pad, ExtLow, 0)
+				}
+			}
+		case "pir", "touch", "obstacle", "tilt":
+			outPads, _, _ := b.netTargets(p.ID+".OUT", p.ID+".IO", p.ID+".2")
+			for _, pad := range outPads {
+				if p.Pressed {
+					eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+				} else {
+					eng.SetPinExt(ctx, pad, ExtLow, 0)
+				}
+			}
+		case "hc-sr04", "hcsr04":
+			// Mirror echo pulse HIGH when TRIG is driven HIGH or distance is configured
+			b.mu.Lock()
+			trigLvl, _, _, _, trigOk := b.resolveTerminalLevelLocked(p.ID + ".TRIG")
+			b.mu.Unlock()
+			echoPads, _, _ := b.netTargets(p.ID + ".ECHO")
+			for _, pad := range echoPads {
+				if trigOk && trigLvl == LevelHigh {
+					eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+				} else {
+					eng.SetPinExt(ctx, pad, ExtLow, 0)
+				}
 			}
 		}
 	}
 }
 
-// netNeighbors returns all terminals electrically connected to term via wires, resistors,
-// closed buttons/switches, or breadboard rows (matching Lioslab's circuit net semantics).
+// netNeighborsLocked returns all terminals electrically connected to term via wires, resistors,
+// diodes, inductors, closed buttons/switches, relays, conducting transistors/MOSFETs, or breadboard strips.
 func (b *Bench) netNeighborsLocked(term string, traversePassives bool) []string {
 	var out []string
 	for _, w := range b.Diagram.Wires {
@@ -564,12 +601,20 @@ func (b *Bench) netNeighborsLocked(term string, traversePassives bool) []string 
 			continue
 		}
 		switch p.Type {
-		case "resistor":
+		case "resistor", "inductor", "photoresistor", "thermistor":
 			if traversePassives {
 				if pin == "1" {
 					out = append(out, pid+".2")
 				} else if pin == "2" {
 					out = append(out, pid+".1")
+				}
+			}
+		case "diode", "zener":
+			if traversePassives {
+				if pin == "A" {
+					out = append(out, pid+".K")
+				} else if pin == "K" {
+					out = append(out, pid+".A")
 				}
 			}
 		case "button":
@@ -607,22 +652,73 @@ func (b *Bench) netNeighborsLocked(term string, traversePassives bool) []string 
 					}
 				}
 			}
+		case "relay":
+			// Energized coil bridges COM<->NO; de-energized bridges COM<->NC
+			if traversePassives {
+				if p.Pressed {
+					if pin == "COM" {
+						out = append(out, pid+".NO")
+					} else if pin == "NO" {
+						out = append(out, pid+".COM")
+					}
+				} else {
+					if pin == "COM" {
+						out = append(out, pid+".NC")
+					} else if pin == "NC" {
+						out = append(out, pid+".COM")
+					}
+				}
+			}
+		case "transistor":
+			if traversePassives && p.Pressed {
+				if pin == "C" {
+					out = append(out, pid+".E")
+				} else if pin == "E" {
+					out = append(out, pid+".C")
+				}
+			}
+		case "mosfet":
+			if traversePassives && p.Pressed {
+				if pin == "D" {
+					out = append(out, pid+".S")
+				} else if pin == "S" {
+					out = append(out, pid+".D")
+				}
+			}
+		case "tilt", "dip-switch":
+			if traversePassives && p.Pressed {
+				if pin == "1" {
+					out = append(out, pid+".2")
+				} else if pin == "2" {
+					out = append(out, pid+".1")
+				} else if strings.HasSuffix(pin, "a") {
+					out = append(out, pid+"."+strings.TrimSuffix(pin, "a")+"b")
+				} else if strings.HasSuffix(pin, "b") {
+					out = append(out, pid+"."+strings.TrimSuffix(pin, "b")+"a")
+				}
+			}
 		case "breadboard":
-			// Standard breadboard internal connections: aN..eN, fN..jN, and power rails
-			if len(pin) >= 2 {
-				col := pin[0]
-				row := pin[1:]
-				if col >= 'a' && col <= 'e' {
-					for c := byte('a'); c <= 'e'; c++ {
-						if c != col {
-							out = append(out, fmt.Sprintf("%s.%c%s", pid, c, row))
+			// Exact Lioslab breadboard internal connectivity:
+			// - Top strips: t<col>a..t<col>e (cols 1..30)
+			// - Bottom strips: b<col>a..b<col>e (cols 1..30)
+			// - Power rails: n1..n25, p1..p25, m1..m25, q1..q25
+			if len(pin) >= 3 && (pin[0] == 't' || pin[0] == 'b') {
+				half := pin[0]
+				row := pin[len(pin)-1]
+				colStr := pin[1 : len(pin)-1]
+				if row >= 'a' && row <= 'e' {
+					for r := byte('a'); r <= 'e'; r++ {
+						if r != row {
+							out = append(out, fmt.Sprintf("%s.%c%s%c", pid, half, colStr, r))
 						}
 					}
-				} else if col >= 'f' && col <= 'j' {
-					for c := byte('f'); c <= 'j'; c++ {
-						if c != col {
-							out = append(out, fmt.Sprintf("%s.%c%s", pid, c, row))
-						}
+				}
+			} else if len(pin) >= 2 && (pin[0] == 'n' || pin[0] == 'p' || pin[0] == 'm' || pin[0] == 'q') {
+				rail := pin[0]
+				for i := 1; i <= 25; i++ {
+					cand := fmt.Sprintf("%c%d", rail, i)
+					if cand != pin {
+						out = append(out, pid+"."+cand)
 					}
 				}
 			}
@@ -630,6 +726,29 @@ func (b *Bench) netNeighborsLocked(term string, traversePassives bool) []string 
 		break
 	}
 	return out
+}
+
+// externalPowerRail checks if cur is a power source terminal on a placed supply or battery part.
+func (b *Bench) externalPowerRailLocked(cur string) (railMV int, isPower bool) {
+	parts := strings.SplitN(cur, ".", 2)
+	if len(parts) != 2 || parts[0] == "board" {
+		return 0, false
+	}
+	for _, p := range b.Diagram.Parts {
+		if p.ID == parts[0] && (p.Type == "supply" || p.Type == "battery") {
+			if parts[1] == "+" {
+				mv := int(b.Board.VCCmV)
+				if mv <= 0 {
+					mv = 5000
+				}
+				return mv, true
+			}
+			if parts[1] == "-" {
+				return 0, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // netTargets walks direct wires + breadboard strips (without traversing across active switches)
@@ -661,6 +780,11 @@ func (b *Bench) netTargets(starts ...string) (pads []int, railMV int, hasRail bo
 			}
 			continue
 		}
+		if mv, isPwr := b.externalPowerRailLocked(cur); isPwr {
+			hasRail = true
+			railMV = mv
+			continue
+		}
 		for _, nxt := range b.netNeighborsLocked(cur, false) {
 			if !visited[nxt] {
 				visited[nxt] = true
@@ -672,7 +796,7 @@ func (b *Bench) netTargets(starts ...string) (pads []int, railMV int, hasRail bo
 }
 
 // resolveTerminalLevelLocked traces the electrical net from startTerm (through wires, resistors,
-// breadboard strips, and closed buttons/switches) to find its driving voltage/logic level.
+// breadboard strips, relays, transistors, and closed buttons/switches) to find its driving voltage/logic level.
 func (b *Bench) resolveTerminalLevelLocked(startTerm string) (level uint8, duty uint8, mv uint16, fault uint8, ok bool) {
 	if startTerm == "" {
 		return LevelZ, 0, 0, FaultNone, false
@@ -703,6 +827,12 @@ func (b *Bench) resolveTerminalLevelLocked(startTerm string) (level uint8, duty 
 			}
 			continue
 		}
+		if pwrMV, isPwr := b.externalPowerRailLocked(cur); isPwr {
+			if pwrMV > 0 {
+				return LevelHigh, 255, uint16(pwrMV), FaultNone, true
+			}
+			return LevelLow, 0, 0, FaultNone, true
+		}
 		for _, nxt := range b.netNeighborsLocked(cur, true) {
 			if !visited[nxt] {
 				visited[nxt] = true
@@ -714,12 +844,27 @@ func (b *Bench) resolveTerminalLevelLocked(startTerm string) (level uint8, duty 
 }
 
 func (b *Bench) evaluatePartsLocked() {
+	// Pass 1: evaluate active switching elements (relays, transistors, MOSFETs) so downstream loads see updated contacts immediately!
+	for _, p := range b.Diagram.Parts {
+		switch p.Type {
+		case "relay":
+			inLvl, _, _, _, inOk := b.resolveTerminalLevelLocked(p.ID + ".IN")
+			p.Pressed = inOk && inLvl == LevelHigh
+		case "transistor":
+			bLvl, _, _, _, bOk := b.resolveTerminalLevelLocked(p.ID + ".B")
+			p.Pressed = bOk && bLvl == LevelHigh
+		case "mosfet":
+			gLvl, _, _, _, gOk := b.resolveTerminalLevelLocked(p.ID + ".G")
+			p.Pressed = gOk && gLvl == LevelHigh
+		}
+	}
+
+	// Pass 2: evaluate all visual output & measurement components
 	for _, p := range b.Diagram.Parts {
 		p.Warning = ""
 		switch p.Type {
 		case "led":
 			aLvl, aDuty, _, aFault, aOk := b.resolveTerminalLevelLocked(p.ID + ".A")
-			// Lioslab LED uses K for cathode; also accept C for backward compatibility
 			cLvl, _, _, cFault, cOk := b.resolveTerminalLevelLocked(p.ID + ".K")
 			if !cOk {
 				cLvl, _, _, cFault, cOk = b.resolveTerminalLevelLocked(p.ID + ".C")
@@ -736,18 +881,151 @@ func (b *Bench) evaluatePartsLocked() {
 				p.Brightness = 0
 			}
 		case "rgb-led":
-			var sum float32
-			for _, ch := range []string{"R", "G", "B"} {
-				lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + "." + ch)
+			kLvl, _, _, _, kOk := b.resolveTerminalLevelLocked(p.ID + ".K")
+			commonAnode := kOk && kLvl == LevelHigh
+			evalCh := func(pin string) float32 {
+				lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + "." + pin)
+				if !ok {
+					return 0
+				}
+				if commonAnode {
+					if lvl == LevelLow {
+						return 1.0
+					}
+					return 0
+				}
+				if kOk && kLvl != LevelLow {
+					return 0
+				}
+				if lvl == LevelHigh {
+					if duty > 0 {
+						return float32(duty) / 255.0
+					}
+					return 1.0
+				}
+				return 0
+			}
+			p.R = evalCh("R")
+			p.G = evalCh("G")
+			p.B = evalCh("B")
+			p.Brightness = max(p.R, max(p.G, p.B))
+		case "traffic-light":
+			gndLvl, _, _, _, gndOk := b.resolveTerminalLevelLocked(p.ID + ".GND")
+			if gndOk && gndLvl != LevelLow {
+				p.R, p.G, p.B, p.Brightness = 0, 0, 0, 0
+				break
+			}
+			isHigh := func(pin string) float32 {
+				lvl, _, _, _, ok := b.resolveTerminalLevelLocked(p.ID + "." + pin)
 				if ok && lvl == LevelHigh {
-					sum += float32(max(int(duty), 128)) / 255.0
+					return 1.0
+				}
+				return 0
+			}
+			p.R = isHigh("R")
+			p.B = isHigh("Y") // Yellow channel stored in B
+			p.G = isHigh("G")
+			p.Brightness = max(p.R, max(p.G, p.B))
+		case "led-bar":
+			var mask uint16
+			for i := 1; i <= 10; i++ {
+				aLvl, _, _, _, aOk := b.resolveTerminalLevelLocked(fmt.Sprintf("%s.A%d", p.ID, i))
+				kLvl, _, _, _, kOk := b.resolveTerminalLevelLocked(fmt.Sprintf("%s.K%d", p.ID, i))
+				if aOk && aLvl == LevelHigh && (!kOk || kLvl == LevelLow) {
+					mask |= 1 << uint(i-1)
 				}
 			}
-			if sum > 1 {
-				sum = 1
+			p.SegMask = mask
+			if mask != 0 {
+				p.Brightness = 1
+			} else {
+				p.Brightness = 0
 			}
-			p.Brightness = sum
-		case "ws2812", "neopixel":
+		case "seven-segment":
+			comLvl, _, _, _, comOk := b.resolveTerminalLevelLocked(p.ID + ".COM")
+			if !comOk {
+				comLvl, _, _, _, comOk = b.resolveTerminalLevelLocked(p.ID + ".COM2")
+			}
+			commonAnode := comOk && comLvl == LevelHigh
+			segs := []string{"A", "B", "C", "D", "E", "F", "G", "DP"}
+			var mask uint16
+			for i, s := range segs {
+				lvl, _, _, _, ok := b.resolveTerminalLevelLocked(p.ID + "." + s)
+				if !ok {
+					continue
+				}
+				if (commonAnode && lvl == LevelLow) || (!commonAnode && lvl == LevelHigh && (!comOk || comLvl == LevelLow)) {
+					mask |= 1 << uint(i)
+				}
+			}
+			p.SegMask = mask
+		case "motor":
+			// DC Motor / Dinamo: + HIGH & - LOW -> CW; + LOW & - HIGH -> CCW
+			pLvl, pDuty, _, _, pOk := b.resolveTerminalLevelLocked(p.ID + ".+")
+			mLvl, mDuty, _, _, mOk := b.resolveTerminalLevelLocked(p.ID + ".-")
+			if pOk && mOk && pLvl == LevelHigh && mLvl == LevelLow {
+				spd := float32(pDuty) / 255.0
+				if spd < 0.2 {
+					spd = 1.0
+				}
+				p.Speed = spd
+				p.Brightness = spd
+				p.Value = p.Value + 24.0*spd
+				for p.Value >= 360 {
+					p.Value -= 360
+				}
+			} else if pOk && mOk && pLvl == LevelLow && mLvl == LevelHigh {
+				spd := float32(mDuty) / 255.0
+				if spd < 0.2 {
+					spd = 1.0
+				}
+				p.Speed = -spd
+				p.Brightness = spd
+				p.Value = p.Value - 24.0*spd
+				for p.Value < 0 {
+					p.Value += 360
+				}
+			} else {
+				p.Speed = 0
+				p.Brightness = 0
+			}
+		case "stepper":
+			var bits int
+			for i, pin := range []string{"IN1", "IN2", "IN3", "IN4"} {
+				lvl, _, _, _, ok := b.resolveTerminalLevelLocked(p.ID + "." + pin)
+				if ok && lvl == LevelHigh {
+					bits |= 1 << uint(i)
+				}
+			}
+			phase := -1
+			switch bits {
+			case 0b0001, 0b0011:
+				phase = 0
+			case 0b0010, 0b0110:
+				phase = 1
+			case 0b0100, 0b1100:
+				phase = 2
+			case 0b1000, 0b1001:
+				phase = 3
+			}
+			if phase >= 0 {
+				if p.stepPhase >= 0 && p.stepPhase != phase {
+					diff := (phase - p.stepPhase + 4) % 4
+					if diff == 1 {
+						p.Value += 15
+					} else if diff == 3 {
+						p.Value -= 15
+					}
+					for p.Value >= 360 {
+						p.Value -= 360
+					}
+					for p.Value < 0 {
+						p.Value += 360
+					}
+				}
+				p.stepPhase = phase
+			}
+		case "ws2812", "neopixel", "neoring", "neomatrix":
 			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + ".DIN")
 			if ok && (lvl == LevelHigh || duty > 0) {
 				p.Brightness = 0.85
@@ -756,15 +1034,36 @@ func (b *Bench) evaluatePartsLocked() {
 			}
 		case "buzzer":
 			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + ".+")
-			if ok && (lvl == LevelHigh || duty > 0) {
+			mLvl, _, _, _, mOk := b.resolveTerminalLevelLocked(p.ID + ".-")
+			if ok && (lvl == LevelHigh || duty > 0) && (!mOk || mLvl == LevelLow) {
 				p.ActiveHz = 440 + float32(duty)*4
 			} else {
 				p.ActiveHz = 0
 			}
 		case "servo":
-			_, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + ".PWM")
+			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + ".PWM")
 			if ok && duty > 0 {
 				p.Value = float32(duty) / 255.0 * 180.0
+			} else if ok && lvl == LevelHigh {
+				p.Value = 180
+			}
+		case "logic-probe":
+			lvl, _, mv, _, ok := b.resolveTerminalLevelLocked(p.ID + ".+")
+			if ok {
+				p.ProbeLevel = lvl
+				p.ProbeMV = mv
+			} else {
+				p.ProbeLevel = LevelZ
+				p.ProbeMV = 0
+			}
+		case "multimeter":
+			lvl, _, mv, _, ok := b.resolveTerminalLevelLocked(p.ID + ".V")
+			if ok {
+				p.ProbeLevel = lvl
+				p.ProbeMV = mv
+			} else {
+				p.ProbeLevel = LevelZ
+				p.ProbeMV = 0
 			}
 		}
 	}

@@ -113,12 +113,41 @@ func newSimState() *SimState {
 	}
 }
 
+// resetSimTransientState clears interactive hover/wire/drag/debug/display caches when switching projects or boards.
+func (a *App) resetSimTransientState() {
+	if a.Sim == nil {
+		return
+	}
+	a.Sim.VirtualTimeUs = 0
+	a.Sim.FirmwarePath = ""
+	a.Sim.FirmwareMtime = time.Time{}
+	a.Sim.HoverTerminal = ""
+	a.Sim.WiringFrom = ""
+	a.Sim.DraggingPart = ""
+	a.Sim.DragMoved = false
+	a.Sim.Panning = false
+	a.Sim.SelectedWire = -1
+	a.Sim.HoverWire = -1
+	a.Sim.BoardPickerOpen = false
+	a.Sim.LineMap = nil
+	a.Sim.Registers = nil
+	a.Sim.SyncedBPs = 0
+	a.Sim.oledRGBA = nil
+	a.Sim.oledBmp = nil
+	a.Sim.tftBmp = nil
+	a.Sim.mu.Lock()
+	a.Sim.uartBuf.Reset()
+	a.Sim.mu.Unlock()
+	a.Sim.uartPartial = false
+}
+
 // SyncSimDiagramForWorkspace loads <project>/lioslab.json or auto-selects the matching Lioslab board from platformio.ini.
 func (a *App) SyncSimDiagramForWorkspace() {
 	if a.Sim == nil {
 		return
 	}
 	a.StopSimulation()
+	a.resetSimTransientState()
 	fallback := "uno"
 	if a.Config != nil {
 		for _, e := range a.Config.Envs {
@@ -136,7 +165,6 @@ func (a *App) SyncSimDiagramForWorkspace() {
 	} else {
 		a.Sim.SelectedPart = ""
 	}
-	a.Sim.VirtualTimeUs = 0
 	a.Sim.Status = "Ready · " + a.Sim.Bench.Board.SummaryLabel()
 }
 
@@ -178,6 +206,7 @@ func (a *App) SetSimLayout(layout int) {
 	case SimLayoutFull:
 		// Dedicated full-workspace view
 	}
+	a.SaveAppState()
 }
 
 // ZoomSim adjusts the 2D canvas zoom level clamped cleanly between 0.5x and 2.0x.
@@ -193,6 +222,7 @@ func (a *App) ZoomSim(delta float32) {
 		z = 2.0
 	}
 	a.Sim.Zoom = float32(math.Round(float64(z)*20.0) / 20.0)
+	a.SaveAppState()
 }
 
 // ResetSimView resets 2D canvas zoom to 100% and clears pan offset.
@@ -203,6 +233,7 @@ func (a *App) ResetSimView() {
 	a.Sim.Zoom = 1.0
 	a.Sim.PanX = 0
 	a.Sim.PanY = 0
+	a.SaveAppState()
 }
 
 // FlashAndRunSimulator stops any active engine, reloads the freshly built firmware binary, and boots immediately.
@@ -224,6 +255,7 @@ func (a *App) ToggleSimulate() {
 // SwitchSimBoard changes the simulated board on the 2D workbench and saves lioslab.json.
 func (a *App) SwitchSimBoard(boardID string) {
 	a.StopSimulation()
+	a.resetSimTransientState()
 	b := sim.BoardByID(boardID)
 	d := a.Sim.Bench.Diagram
 	if d == nil {
@@ -233,7 +265,6 @@ func (a *App) SwitchSimBoard(boardID string) {
 	}
 	a.Sim.Bench = sim.NewBench(d)
 	a.Sim.Bench.OnUARTByte = a.handleSimUARTByte
-	a.Sim.VirtualTimeUs = 0
 	a.Sim.Status = "Switched to " + b.Name
 	_ = sim.SaveDiagram(a.ProjectDir, d)
 }
@@ -772,7 +803,9 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 
 		// Speed selector
 		speedOpts := []string{"0.5x", "1x", "2x", "Max"}
-		zedSelect(c, &a.Sim.SpeedLabel, speedOpts, nil, "Simulation Speed")
+		if zedSelect(c, &a.Sim.SpeedLabel, speedOpts, nil, "Simulation Speed").Changed() {
+			a.SaveAppState()
+		}
 
 		// Searchable Fixed-Height Board Selector Dropdown (30 official Lioslab boards)
 		a.renderSimBoardPicker(c, b)
@@ -1229,7 +1262,8 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 						inst.X = float32(math.Round(float64(inst.X)/10.0) * 10.0)
 						inst.Y = float32(math.Round(float64(inst.Y)/10.0) * 10.0)
 						_ = sim.SaveDiagram(a.ProjectDir, d)
-					} else if inst.Type == "button" || inst.Type == "switch" || inst.Type == "slide-switch" {
+					} else if inst.Type == "button" || inst.Type == "switch" || inst.Type == "slide-switch" ||
+						inst.Type == "pir" || inst.Type == "touch" || inst.Type == "obstacle" || inst.Type == "tilt" || inst.Type == "dip-switch" {
 						inst.Pressed = !inst.Pressed
 					}
 					break
@@ -1348,59 +1382,177 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 
 			// Dynamic simulation state overlays on top of real vector SVG (scaled by z)
 			switch inst.Type {
-			case "led", "rgb-led":
+			case "led":
 				if inst.Brightness > 0.04 {
 					ledCol := ledColorForProp(inst.Props["color"])
 					cx, cy := cr.X+cr.W/2, cr.Y+24*z
 					p.Fill(ui.Rect{X: cx - 18*z, Y: cy - 18*z, W: 36 * z, H: 36 * z}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.35*inst.Brightness), 18*z)
 					p.Fill(ui.Rect{X: cx - 10*z, Y: cy - 10*z, W: 20 * z, H: 20 * z}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.85*inst.Brightness), 10*z)
 				}
+			case "rgb-led":
+				if inst.Brightness > 0.04 {
+					rCol := uint8(min(255, int(inst.R*255)))
+					gCol := uint8(min(255, int(inst.G*255)))
+					bCol := uint8(min(255, int(inst.B*255)))
+					cx, cy := cr.X+cr.W/2, cr.Y+24*z
+					p.Fill(ui.Rect{X: cx - 20*z, Y: cy - 20*z, W: 40 * z, H: 40 * z}, ui.RGBA(rCol, gCol, bCol, 0.38*inst.Brightness), 20*z)
+					p.Fill(ui.Rect{X: cx - 11*z, Y: cy - 11*z, W: 22 * z, H: 22 * z}, ui.RGBA(rCol, gCol, bCol, 0.88*inst.Brightness), 11*z)
+				}
+			case "traffic-light":
+				cx := cr.X + cr.W/2
+				lamps := []struct {
+					y   float32
+					val float32
+					col ui.Color
+				}{
+					{cr.Y + 46*z, inst.R, ui.RGB(239, 68, 68)},
+					{cr.Y + 104*z, inst.B, ui.RGB(250, 204, 21)},
+					{cr.Y + 162*z, inst.G, ui.RGB(34, 197, 94)},
+				}
+				for _, lm := range lamps {
+					if lm.val > 0.05 {
+						p.Fill(ui.Rect{X: cx - 22*z, Y: lm.y - 22*z, W: 44 * z, H: 44 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.38), 22*z)
+						p.Fill(ui.Rect{X: cx - 14*z, Y: lm.y - 14*z, W: 28 * z, H: 28 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.90), 14*z)
+					}
+				}
+			case "led-bar":
+				for i := 0; i < 10; i++ {
+					if (inst.SegMask & (1 << uint(i))) != 0 {
+						bx := cr.X + (6+float32(i)*10)*z
+						col := Colors.Success
+						if i >= 8 {
+							col = Colors.Danger
+						} else if i >= 6 {
+							col = Colors.Warning
+						}
+						p.Fill(ui.Rect{X: bx, Y: cr.Y + 9*z, W: 7 * z, H: 22 * z}, col, 1.5*z)
+					}
+				}
+			case "seven-segment":
+				// Draw glowing red 7-segment bars (A..G + DP) cleanly over the SVG body
+				segCol := ui.RGB(248, 68, 68)
+				sx0, sy0 := cr.X+14*z, cr.Y+14*z
+				sw, sh, st := 30*z, 24*z, 4*z
+				if (inst.SegMask & (1 << 0)) != 0 { // A (top)
+					p.Fill(ui.Rect{X: sx0 + st, Y: sy0, W: sw - 2*st, H: st}, segCol, 1.5*z)
+				}
+				if (inst.SegMask & (1 << 1)) != 0 { // B (top-right)
+					p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + st, W: st, H: sh - st}, segCol, 1.5*z)
+				}
+				if (inst.SegMask & (1 << 2)) != 0 { // C (bot-right)
+					p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + sh + st, W: st, H: sh - st}, segCol, 1.5*z)
+				}
+				if (inst.SegMask & (1 << 3)) != 0 { // D (bottom)
+					p.Fill(ui.Rect{X: sx0 + st, Y: sy0 + 2*sh, W: sw - 2*st, H: st}, segCol, 1.5*z)
+				}
+				if (inst.SegMask & (1 << 4)) != 0 { // E (bot-left)
+					p.Fill(ui.Rect{X: sx0, Y: sy0 + sh + st, W: st, H: sh - st}, segCol, 1.5*z)
+				}
+				if (inst.SegMask & (1 << 5)) != 0 { // F (top-left)
+					p.Fill(ui.Rect{X: sx0, Y: sy0 + st, W: st, H: sh - st}, segCol, 1.5*z)
+				}
+				if (inst.SegMask & (1 << 6)) != 0 { // G (middle)
+					p.Fill(ui.Rect{X: sx0 + st, Y: sy0 + sh, W: sw - 2*st, H: st}, segCol, 1.5*z)
+				}
+				if (inst.SegMask & (1 << 7)) != 0 { // DP
+					p.Fill(ui.Rect{X: sx0 + sw + 2*z, Y: sy0 + 2*sh, W: 5 * z, H: 5 * z}, segCol, 2.5*z)
+				}
+			case "motor":
+				// DC Motor / Dinamo: spinning cross-rotor + direction halo (CW / CCW)
+				cx, cy := cr.X+cr.W/2, cr.Y+cr.H*0.44
+				rad := float64(inst.Value) * math.Pi / 180.0
+				arm := 20 * z
+				if inst.Speed != 0 {
+					haloCol := Colors.Success
+					dirTxt := "CW"
+					if inst.Speed < 0 {
+						haloCol = Colors.Warning
+						dirTxt = "CCW"
+					}
+					p.Stroke(ui.Rect{X: cx - arm - 4*z, Y: cy - arm - 4*z, W: (arm + 4*z) * 2, H: (arm + 4*z) * 2}, ui.RGBA(haloCol.R, haloCol.G, haloCol.B, 0.75), arm+4*z, 2.2*z)
+					p.Text(cr.X+4*z, cr.Y+cr.H-14*z, dirTxt, max(7.5, 9*z), haloCol)
+				}
+				dx1, dy1 := float32(math.Cos(rad))*arm, float32(math.Sin(rad))*arm
+				dx2, dy2 := float32(math.Cos(rad+math.Pi/2))*arm, float32(math.Sin(rad+math.Pi/2))*arm
+				p.Line(cx-dx1, cy-dy1, cx+dx1, cy+dy1, 3.2*z, ui.RGB(235, 240, 248))
+				p.Line(cx-dx2, cy-dy2, cx+dx2, cy+dy2, 3.2*z, ui.RGB(150, 170, 200))
+				p.Fill(ui.Rect{X: cx - 5*z, Y: cy - 5*z, W: 10 * z, H: 10 * z}, Colors.Accent, 5*z)
+			case "stepper":
+				cx, cy := cr.X+cr.W*0.32, cr.Y+cr.H*0.5
+				rad := float64(inst.Value) * math.Pi / 180.0
+				p.Line(cx, cy, cx+float32(math.Cos(rad))*26*z, cy+float32(math.Sin(rad))*26*z, 3.5*z, Colors.Warning)
+				p.Fill(ui.Rect{X: cx - 5*z, Y: cy - 5*z, W: 10 * z, H: 10 * z}, ui.RGB(235, 240, 248), 5*z)
+				p.Text(cr.X+8*z, cr.Y+cr.H-14*z, fmt.Sprintf("%.0f°", inst.Value), max(7.5, 9*z), Colors.Accent)
+			case "relay":
+				ledCol := Colors.Danger
+				lbl := "NC"
+				if inst.Pressed {
+					ledCol = Colors.Success
+					lbl = "NO · ON"
+				}
+				p.Fill(ui.Rect{X: cr.X + 12*z, Y: cr.Y + 10*z, W: 10 * z, H: 10 * z}, ledCol, 5*z)
+				p.Text(cr.X+26*z, cr.Y+10*z, lbl, max(7.5, 9*z), ledCol)
 			case "button":
 				if inst.Pressed {
-					p.Fill(ui.Rect{X: cr.X + 23*z, Y: cr.Y + 19*z, W: 18 * z, H: 18 * z}, Colors.Warning, 9*z)
+					p.Fill(ui.Rect{X: cr.X + 6*z, Y: cr.Y + 6*z, W: cr.W - 12*z, H: cr.H - 12*z}, ui.RGBA(229, 192, 123, 0.75), 6*z)
 				}
 			case "slide-switch", "switch":
-				knobX := cr.X + 18*z
+				knobX := cr.X + 10*z
 				knobCol := Colors.TextMuted
 				if inst.Pressed {
-					knobX = cr.X + 36*z
+					knobX = cr.X + 20*z
 					knobCol = Colors.Success
 				}
-				p.Fill(ui.Rect{X: knobX, Y: cr.Y + 20*z, W: 14 * z, H: 10 * z}, knobCol, 2*z)
+				p.Fill(ui.Rect{X: knobX, Y: cr.Y + 10*z, W: 10 * z, H: 10 * z}, knobCol, 2*z)
+			case "pir", "touch", "obstacle", "tilt", "dip-switch":
+				if inst.Pressed {
+					p.Stroke(ui.Rect{X: cr.X + 2*z, Y: cr.Y + 2*z, W: cr.W - 4*z, H: cr.H - 4*z}, Colors.Success, 6*z, 2*z)
+					p.Text(cr.X+6*z, cr.Y+6*z, "ACTIVE", max(7.5, 8.5*z), Colors.Success)
+				}
 			case "potentiometer":
-				cx, cy := cr.X+37*z, cr.Y+31*z
+				cx, cy := cr.X+cr.W/2, cr.Y+cr.H*0.42
 				ang := (-2.3 + float64(inst.Value)/100.0*4.6)
 				p.Line(cx, cy, cx+float32(math.Sin(ang)*11)*z, cy-float32(math.Cos(ang)*11)*z, 2.2*z, Colors.Warning)
-			case "ssd1306":
+			case "ssd1306", "sh1106":
 				if a.Sim.oledBmp != nil {
-					p.Image(a.Sim.oledBmp, ui.Rect{X: cr.X + 12*z, Y: cr.Y + 18*z, W: 128 * z, H: 64 * z}, ui.Contain)
+					p.Image(a.Sim.oledBmp, ui.Rect{X: cr.X + 8*z, Y: cr.Y + 22*z, W: (spec.Width - 16) * z, H: (spec.Height - 40) * z}, ui.Contain)
 				}
-			case "st7789":
+			case "st7789", "st7789-320", "ili9341", "ili9341-touch", "st7735":
 				if a.Sim.tftBmp != nil {
-					p.Image(a.Sim.tftBmp, ui.Rect{X: cr.X + 10*z, Y: cr.Y + 18*z, W: 140 * z, H: 140 * z}, ui.Contain)
+					p.Image(a.Sim.tftBmp, ui.Rect{X: cr.X + 10*z, Y: cr.Y + 20*z, W: (spec.Width - 20) * z, H: (spec.Height - 40) * z}, ui.Contain)
 				}
 			case "servo":
-				cx, cy := cr.X+41*z, cr.Y+31*z
+				cx, cy := cr.X+cr.W*0.35, cr.Y+cr.H*0.5
 				ang := (float64(inst.Value) - 90.0) * math.Pi / 180.0
-				p.Line(cx, cy, cx+float32(math.Sin(ang)*20)*z, cy-float32(math.Cos(ang)*20)*z, 4*z, ui.RGB(235, 240, 248))
+				p.Line(cx, cy, cx+float32(math.Sin(ang)*22)*z, cy-float32(math.Cos(ang)*22)*z, 4*z, ui.RGB(235, 240, 248))
 			case "buzzer":
 				if inst.ActiveHz > 0 {
-					p.Stroke(ui.Rect{X: cr.X + 6*z, Y: cr.Y + 2*z, W: 52 * z, H: 52 * z}, Colors.Warning, 26*z, 1.8)
+					p.Stroke(ui.Rect{X: cr.X + 4*z, Y: cr.Y + 4*z, W: cr.W - 8*z, H: cr.H - 8*z}, Colors.Warning, 22*z, 1.8)
 				}
+			case "logic-probe":
+				lbl, col := "Z", Colors.TextMuted
+				if inst.ProbeLevel == sim.LevelHigh {
+					lbl, col = "HIGH", Colors.Success
+				} else if inst.ProbeLevel == sim.LevelLow {
+					lbl, col = "LOW", Colors.Accent
+				}
+				p.Text(cr.X+12*z, cr.Y+14*z, lbl, max(8, 10*z), col)
+			case "multimeter":
+				p.Text(cr.X+12*z, cr.Y+20*z, fmt.Sprintf("%.2fV", float64(inst.ProbeMV)/1000.0), max(8, 10.5*z), Colors.Success)
 			case "hc-sr04", "hcsr04":
 				p.Text(cr.X+28*z, cr.Y+42*z, fmt.Sprintf("%.0fcm", inst.Value), max(7.5, 9*z), Colors.Warning)
-			case "dht22":
-				p.Text(cr.X+16*z, cr.Y+42*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), ui.RGB(28, 34, 44))
-			case "bme280":
-				p.Text(cr.X+10*z, cr.Y+42*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), Colors.Warning)
-			case "lcd1602":
-				p.Text(cr.X+18*z, cr.Y+23*z, inst.Props["line1"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
-				p.Text(cr.X+18*z, cr.Y+37*z, inst.Props["line2"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
-			case "ws2812", "neopixel":
+			case "dht22", "dht11":
+				p.Text(cr.X+12*z, cr.Y+42*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), ui.RGB(28, 34, 44))
+			case "bme280", "bmp280":
+				p.Text(cr.X+8*z, cr.Y+26*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), Colors.Warning)
+			case "lcd1602", "lcd1602-i2c", "lcd2004-i2c":
+				p.Text(cr.X+18*z, cr.Y+28*z, inst.Props["line1"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
+				p.Text(cr.X+18*z, cr.Y+42*z, inst.Props["line2"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
+			case "ws2812", "neopixel", "neoring", "neomatrix":
 				if inst.Brightness > 0.05 {
 					palette := []ui.Color{Colors.Danger, Colors.Warning, Colors.Success, Colors.Accent, Colors.Purple}
 					for i := 0; i < 8; i++ {
-						p.Fill(ui.Rect{X: cr.X + (12+float32(i)*16)*z, Y: cr.Y + 20*z, W: 9 * z, H: 9 * z}, palette[i%len(palette)], 4.5*z)
+						p.Fill(ui.Rect{X: cr.X + (12+float32(i)*16)*z, Y: cr.Y + 16*z, W: 9 * z, H: 9 * z}, palette[i%len(palette)], 4.5*z)
 					}
 				}
 			}
@@ -1660,27 +1812,41 @@ func (a *App) renderSimInspector(c *ui.Context, b *sim.Bench, d *sim.Diagram, st
 
 				// Interactive controls by part type
 				switch sel.Type {
-				case "button", "slide-switch", "switch":
-					lbl := "Press / Latch ON"
+				case "button", "slide-switch", "switch", "pir", "touch", "obstacle", "tilt", "dip-switch":
+					lbl := "Trigger / Latch ON"
 					if sel.Pressed {
 						lbl = "Release (Active ON)"
 					}
 					if zedGhostBtn(c, nil, lbl, sel.Pressed).Clicked() {
 						sel.Pressed = !sel.Pressed
 					}
-				case "potentiometer":
+				case "potentiometer", "photoresistor", "thermistor", "tmp36", "soil", "mq2", "flame", "sound", "microphone", "rain", "hall", "joystick":
 					val := float64(sel.Value)
-					ui.Text(c, fmt.Sprintf("Knob: %.0f%% (%.2fV)", sel.Value, float64(b.Board.VCCmV)/1000.0*val/100.0)).FontSize(11).TextColor(Colors.TextMuted)
+					ui.Text(c, fmt.Sprintf("Level: %.0f%% (%.2fV)", sel.Value, float64(b.Board.VCCmV)/1000.0*val/100.0)).FontSize(11).TextColor(Colors.TextMuted)
 					if ui.Slider(c, &val, 0, 100).FillWidth().Changed() {
 						sel.Value = float32(val)
 					}
+				case "motor":
+					state := "Stopped"
+					if sel.Speed > 0 {
+						state = fmt.Sprintf("Spinning CW · %.0f%%", sel.Speed*100)
+					} else if sel.Speed < 0 {
+						state = fmt.Sprintf("Spinning CCW · %.0f%%", -sel.Speed*100)
+					}
+					ui.Text(c, "Motor: "+state).FontSize(11).TextColor(Colors.Accent)
+				case "relay":
+					state := "De-energized (COM ↔ NC)"
+					if sel.Pressed {
+						state = "Energized (COM ↔ NO)"
+					}
+					ui.Text(c, "Relay: "+state).FontSize(11).TextColor(Colors.Success)
 				case "hc-sr04", "hcsr04":
 					val := float64(sel.Value)
 					ui.Text(c, fmt.Sprintf("Distance: %.0f cm", sel.Value)).FontSize(11).TextColor(Colors.TextMuted)
 					if ui.Slider(c, &val, 2, 400).FillWidth().Changed() {
 						sel.Value = float32(val)
 					}
-				case "dht22":
+				case "dht22", "dht11", "bme280", "bmp280":
 					val := float64(sel.Value)
 					ui.Text(c, fmt.Sprintf("Temperature: %.1f °C", sel.Value)).FontSize(11).TextColor(Colors.TextMuted)
 					if ui.Slider(c, &val, 0, 50).FillWidth().Changed() {

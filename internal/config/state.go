@@ -24,8 +24,15 @@ type AppState struct {
 	SidebarWidth    float32 `json:"sidebar_width"`
 	ShowBottom      bool    `json:"show_bottom"`
 	BottomHeight    float32 `json:"bottom_height"`
+	BottomTab       int     `json:"bottom_tab"`
 	ShowAgentPanel  bool    `json:"show_agent_panel"`
 	AgentPanelWidth float32 `json:"agent_panel_width"`
+
+	// 2D Simulator Workbench
+	SimLayout     int     `json:"sim_layout"`      // 0 = Dock, 1 = Split, 2 = Full
+	SimSplitWidth float32 `json:"sim_split_width"` // Left editor width in Split mode
+	SimZoom       float32 `json:"sim_zoom"`        // 0.5 .. 2.0
+	SimSpeed      string  `json:"sim_speed"`       // "0.5x", "1x", "2x", "Max"
 
 	// Editor & Typography
 	EditorFont     string  `json:"editor_font"`      // "" uses system monospace
@@ -69,8 +76,13 @@ func DefaultState() AppState {
 		SidebarWidth:         248,
 		ShowBottom:           true,
 		BottomHeight:         215,
+		BottomTab:            0,
 		ShowAgentPanel:       false,
 		AgentPanelWidth:      370,
+		SimLayout:            0,
+		SimSplitWidth:        540,
+		SimZoom:              1.0,
+		SimSpeed:             "1x",
 		EditorFont:           "JetBrains Mono",
 		EditorFontSize:       13,
 		LineHeight:           1.5,
@@ -145,6 +157,23 @@ func (s *AppState) Clamp() {
 	}
 	if s.AgentPanelWidth < 280 || s.AgentPanelWidth > 680 {
 		s.AgentPanelWidth = 370
+	}
+	if s.BottomTab < 0 || s.BottomTab > 5 {
+		s.BottomTab = 0
+	}
+	if s.SimLayout < 0 || s.SimLayout > 2 {
+		s.SimLayout = 0
+	}
+	if s.SimSplitWidth < 260 || s.SimSplitWidth > 1200 {
+		s.SimSplitWidth = 540
+	}
+	if s.SimZoom < 0.5 || s.SimZoom > 2.0 {
+		s.SimZoom = 1.0
+	}
+	switch s.SimSpeed {
+	case "0.5x", "1x", "2x", "Max":
+	default:
+		s.SimSpeed = "1x"
 	}
 	if s.ActiveAgentID == "" {
 		s.ActiveAgentID = "litellm"

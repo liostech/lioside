@@ -345,6 +345,8 @@ func (a *App) renderTitleBar(c *ui.Context) {
 					} else {
 						a.ActiveEnv = selectedEnv
 						a.ReloadWorkspace()
+						a.SyncSimDiagramForWorkspace()
+						a.SaveAppState()
 					}
 				}
 			} else if a.ProjectDir != "" {
@@ -355,13 +357,17 @@ func (a *App) renderTitleBar(c *ui.Context) {
 
 			if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select USB Port or Simulator (Lioslab)").Changed() {
 				a.Registry.Events().Emit(ext.EventPortChanged, map[string]any{"port": a.SelectedPort})
+				a.SaveAppState()
 				if a.SerialConnected {
 					a.ConnectSerial()
+				} else if !a.IsSimulatorPort() {
+					a.SerialSimMode = false
 				}
 			}
 
 			if zedSelect(c, &a.SelectedBaud, a.BaudOptions, nil, "Select Serial Monitor Baud Speed").Changed() {
 				a.Registry.Events().Emit(ext.EventBaudChanged, map[string]any{"baud": a.ActiveBaud()})
+				a.SaveAppState()
 				if a.SerialConnected {
 					a.ConnectSerial()
 				}

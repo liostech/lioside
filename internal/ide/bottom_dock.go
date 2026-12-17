@@ -81,6 +81,7 @@ func (a *App) renderBottomDock(c *ui.Context) {
 							if dt.id == BottomSimulator && a.Sim != nil && a.Sim.Layout != SimLayoutDock {
 								a.Sim.Layout = SimLayoutDock
 							}
+							a.SaveAppState()
 						}
 					}
 
@@ -106,8 +107,11 @@ func (a *App) renderBottomDock(c *ui.Context) {
 							}
 						case BottomSerial:
 							if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select Serial Port or Simulator (Lioslab)").Changed() {
+								a.SaveAppState()
 								if a.SerialConnected {
 									a.ConnectSerial()
+								} else if !a.IsSimulatorPort() {
+									a.SerialSimMode = false
 								}
 							}
 							if a.SerialConnected {
@@ -124,9 +128,11 @@ func (a *App) renderBottomDock(c *ui.Context) {
 							}
 							if zedGhostBtn(c, nil, "Time", a.SerialShowTime).Tooltip("Toggle Timestamps").Clicked() {
 								a.SerialShowTime = !a.SerialShowTime
+								a.SaveAppState()
 							}
 							if zedGhostBtn(c, nil, "Hex", a.SerialShowHex).Tooltip("Toggle Raw Hex Byte View").Clicked() {
 								a.SerialShowHex = !a.SerialShowHex
+								a.SaveAppState()
 							}
 							if zedGhostBtn(c, nil, map[bool]string{true: "Resume", false: "Pause"}[a.SerialPaused], a.SerialPaused).Tooltip("Pause / Resume Serial Output").Clicked() {
 								a.SerialPaused = !a.SerialPaused
@@ -192,6 +198,7 @@ func (a *App) renderBottomDock(c *ui.Context) {
 
 						if zedIconBtn(c, icClose, "Close Bottom Panel (⌘J)", false).Clicked() {
 							a.ShowBottom = false
+							a.SaveAppState()
 						}
 					})
 				})

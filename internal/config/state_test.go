@@ -61,3 +61,31 @@ func TestKeybindingsParseFormatAndPersist(t *testing.T) {
 		t.Fatalf("expected default Cmd+B after reset, got %q", got)
 	}
 }
+
+func TestSimulatorAndDockStatePersistAndClamp(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "state.json")
+	st := DefaultState()
+	st.BottomTab = 4
+	st.SimLayout = 1
+	st.SimSplitWidth = 620
+	st.SimZoom = 1.3
+	st.SimSpeed = "2x"
+	st.LastPort = "Simulator (Lioslab)"
+
+	if err := Save(cfgPath, st); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	got := Load(cfgPath)
+	if got.BottomTab != 4 || got.SimLayout != 1 || got.SimSplitWidth != 620 || got.SimZoom != 1.3 || got.SimSpeed != "2x" || got.LastPort != "Simulator (Lioslab)" {
+		t.Fatalf("unexpected persisted simulator state: %+v", got)
+	}
+
+	// Out-of-range values clamp cleanly back to safe defaults
+	got.SimLayout = 99
+	got.SimZoom = 9.0
+	got.SimSpeed = "invalid"
+	got.Clamp()
+	if got.SimLayout != 0 || got.SimZoom != 1.0 || got.SimSpeed != "1x" {
+		t.Fatalf("Clamp failed on invalid simulator values: %+v", got)
+	}
+}

@@ -99,14 +99,22 @@ func loadCatalog() *embeddedCatalog {
 		}
 		defer gr.Close()
 		_ = json.NewDecoder(gr).Decode(&catalogData)
+		// Exclude Linux SBC boards (Raspberry Pi 3 B / bcm.wasm) — lioside targets embedded microcontrollers only.
+		filtered := catalogData.Boards[:0]
 		for _, b := range catalogData.Boards {
+			if b.Family == "bcm" || b.ID == "rpi3" {
+				continue
+			}
 			b.LEDActive = b.ID != "bluepill" && b.ID != "blackpill" && b.ID != "esp32c3"
+			filtered = append(filtered, b)
 		}
+		catalogData.Boards = filtered
 	})
 	return &catalogData
 }
 
-// BoardCatalog returns all 30 official Lioslab boards with their exact SVG artwork & pin layouts.
+// BoardCatalog returns all 29 embedded MCU Lioslab boards (AVR, ESP32, RP2040/RP2350, STM32, nRF52)
+// with their exact SVG artwork & pin layouts (excluding Linux SBC Raspberry Pi 3).
 func BoardCatalog() []*BoardDef {
 	return loadCatalog().Boards
 }

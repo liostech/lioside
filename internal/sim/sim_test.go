@@ -380,3 +380,124 @@ func TestDetectFirmwareBoardID(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedCatalogExcludesRPiSBCAndAllMCUEnginesInstantiate(t *testing.T) {
+	boards := BoardCatalog()
+	if len(boards) < 25 {
+		t.Fatalf("expected >= 25 embedded MCU boards, got %d", len(boards))
+	}
+	for _, b := range boards {
+		if b.Family == "bcm" || b.ID == "rpi3" {
+			t.Fatalf("Linux SBC %q (%s) must be excluded from embedded BoardCatalog", b.ID, b.Family)
+		}
+	}
+
+	// Verify every embedded MCU WASM family (AVR, ESP32, RP2040, STM32, nRF52) downloads, instantiates & steps cleanly
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cache := DefaultCache()
+	for _, id := range []string{"uno", "esp32s3", "pico", "bluepill", "microbit"} {
+		board := BoardByID(id)
+		wasmBytes, romBytes, bootBytes, err := cache.EnsureBoardAssets(ctx, board, nil)
+		if err != nil {
+			t.Logf("skipping %s (%s) live engine check (offline/unavailable): %v", board.ID, board.EngineFile, err)
+			continue
+		}
+		bench := NewBench(DefaultDiagram(board.ID))
+		eng, err := NewEngine(ctx, wasmBytes, board.Variant, bench.EngineHooks())
+		if err != nil {
+			t.Fatalf("NewEngine(%s / %s) failed: %v", board.ID, board.EngineFile, err)
+		}
+		if len(romBytes) > 0 {
+			_ = eng.WriteRegion(ctx, RegionROM, 0, romBytes)
+		}
+		if len(bootBytes) > 0 {
+			_ = eng.WriteRegion(ctx, RegionFlash, 0, bootBytes)
+		}
+		if err := eng.Reset(ctx); err != nil {
+			_ = eng.Close(ctx)
+			t.Fatalf("Reset(%s) failed: %v", board.ID, err)
+		}
+		bench.AttachEngine(eng)
+		if _, err := bench.SyncStep(ctx, 50_000); err != nil {
+			_ = eng.Close(ctx)
+			t.Fatalf("SyncStep(%s) failed: %v", board.ID, err)
+		}
+		t.Logf("OK %-10s | engine=%-12s | clock=%d Hz | pins=%d | mem=%.1f MB",
+			board.ID, board.EngineFile, eng.ClockHz(), eng.PinCount(), float64(eng.MemorySize())/(1024*1024))
+		_ = eng.Close(ctx)
+	}
+}
+
+func TestBrowserParityPeripheralsAndBreadboard(t *testing.T) {
+	// 1. ESP32-S3 GPIO42 -> DC Motor -> GND spins CW & advances rotor angle
+	d := &Diagram{Version: 1, Board: "esp32s3"}
+	mot, ok := d.AddPart("motor")
+	if !ok {
+		t.Fatal("failed to add motor")
+	}
+	d.AddWire("board.IO42", mot.ID+".+", "")
+	d.AddWire(mot.ID+".-", "board.GND", "")
+
+	// 2. Relay coil on IO1 -> switches battery.+ -> motor2
+	bat, _ := d.AddPart("battery")
+	rel, _ := d.AddPart("relay")
+	mot2, _ := d.AddPart("motor")
+	d.AddWire("board.IO1", rel.ID+".IN", "")
+	d.AddWire(bat.ID+".+", rel.ID+".COM", "")
+	d.AddWire(rel.ID+".NO", mot2.ID+".+", "")
+	d.AddWire(mot2.ID+".-", bat.ID+".-", "")
+
+	// 3. Breadboard column strip (t5a..t5e) & negative rail (n1..n10) powering an LED
+	bb, _ := d.AddPart("breadboard")
+	led, _ := d.AddPart("led")
+	d.AddWire("board.IO2", bb.ID+".t5a", "")
+	d.AddWire(bb.ID+".t5e", led.ID+".A", "")
+	d.AddWire(led.ID+".K", bb.ID+".n1", "")
+	d.AddWire(bb.ID+".n10", "board.GND", "")
+
+	// 4. RGB LED independent channels + 7-segment display
+	rgb, _ := d.AddPart("rgb-led")
+	d.AddWire("board.IO4", rgb.ID+".R", "")
+	d.AddWire("board.IO5", rgb.ID+".B", "")
+	d.AddWire(rgb.ID+".K", "board.GND", "")
+
+	seg, _ := d.AddPart("seven-segment")
+	d.AddWire("board.IO4", seg.ID+".A", "")
+	d.AddWire("board.IO5", seg.ID+".G", "")
+	d.AddWire(seg.ID+".COM", "board.GND", "")
+
+	bench := NewBench(d)
+	bench.PinSnap = make([]PinState, 64)
+	setHigh := func(pinName string) {
+		bp, found := bench.Board.FindPin(pinName)
+		if !found || bp.Pad < 0 {
+			t.Fatalf("missing board pin %s", pinName)
+		}
+		bench.PinSnap[bp.Pad] = PinState{Level: LevelHigh, Mode: ModeOutput, Duty: 255}
+	}
+	setHigh("IO42")
+	setHigh("IO1")
+	setHigh("IO2")
+	setHigh("IO4")
+	setHigh("IO5")
+
+	bench.evaluatePartsLocked()
+
+	if mot.Speed <= 0 || mot.Value <= 0 {
+		t.Fatalf("expected DC motor spinning CW, got speed=%.2f angle=%.1f", mot.Speed, mot.Value)
+	}
+	if !rel.Pressed || mot2.Speed <= 0 {
+		t.Fatalf("expected relay energized & battery-powered motor2 spinning, rel=%v speed=%.2f", rel.Pressed, mot2.Speed)
+	}
+	if led.Brightness < 0.9 {
+		t.Fatalf("expected LED wired through breadboard strip+rail to light up, got %.2f", led.Brightness)
+	}
+	if rgb.R < 0.9 || rgb.G > 0.05 || rgb.B < 0.9 {
+		t.Fatalf("expected RGB LED R=1 G=0 B=1, got R=%.2f G=%.2f B=%.2f", rgb.R, rgb.G, rgb.B)
+	}
+	wantSeg := uint16((1 << 0) | (1 << 6)) // A + G
+	if seg.SegMask != wantSeg {
+		t.Fatalf("expected 7-segment mask 0x%x, got 0x%x", wantSeg, seg.SegMask)
+	}
+}
