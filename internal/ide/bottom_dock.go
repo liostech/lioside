@@ -105,26 +105,6 @@ func (a *App) renderBottomDock(c *ui.Context) {
 							if zedIconBtn(c, icTrash, "Clear Output Logs", false).Clicked() {
 								a.OutputLines = nil
 							}
-						case BottomTests:
-							if a.Activity.Active && a.Activity.Kind == "test" {
-								if zedIconBtn(c, icStop, "Stop Test Run", false).Clicked() {
-									a.StopTask()
-								}
-							} else {
-								if zedGhostBtn(c, icPlay, "Run All", false).Tooltip("Run All PlatformIO Unit Tests (⌘T)").Clicked() {
-									a.RunTests("")
-								}
-							}
-							if zedGhostBtn(c, icPlus, "New Test", false).Tooltip("Create Starter Unity Test (test/test_basic/test_main.cpp)").Clicked() {
-								a.CreateStarterTestFile()
-							}
-							if zedGhostBtn(c, icTerminal, "Raw Log", a.TestShowLog).Tooltip("Toggle Raw `pio test` Console Output").Clicked() {
-								a.TestShowLog = !a.TestShowLog
-							}
-							if zedIconBtn(c, icTrash, "Clear Test Results", false).Clicked() {
-								a.TestSummary = pio.TestSummary{}
-								a.TestLogs = nil
-							}
 						}
 
 						if zedIconBtn(c, icClose, "Close Bottom Panel (⌘J)", false).Clicked() {
@@ -452,6 +432,25 @@ func (a *App) renderTestsTab(c *ui.Context) {
 					}
 				}
 				ui.Box(c).Grow(1)
+				if a.Activity.Active && a.Activity.Kind == "test" {
+					if zedIconBtn(c, icStop, "Stop Test Run", false).Clicked() {
+						a.StopTask()
+					}
+				} else {
+					if zedGhostBtn(c, icPlay, "Run All", false).Tooltip("Run All PlatformIO Unit Tests (⌘T)").Clicked() {
+						a.RunTests("")
+					}
+				}
+				if zedGhostBtn(c, icPlus, "New Test", false).Tooltip("Create Starter Unity Test (test/test_basic/test_main.cpp)").Clicked() {
+					a.CreateStarterTestFile()
+				}
+				if zedGhostBtn(c, icTerminal, "Raw Log", a.TestShowLog).Tooltip("Toggle Raw `pio test` Console Output").Clicked() {
+					a.TestShowLog = !a.TestShowLog
+				}
+				if zedIconBtn(c, icTrash, "Clear Test Results", false).Clicked() {
+					a.TestSummary = pio.TestSummary{}
+					a.TestLogs = nil
+				}
 			})
 
 		// Body: Structured test cases OR raw pio test logs

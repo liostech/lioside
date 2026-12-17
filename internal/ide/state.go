@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	rdebug "runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/liostech/lioside/internal/lsp"
 	"github.com/liostech/lioside/internal/pio"
 	"github.com/liostech/lioside/internal/serial"
+	"github.com/liostech/lioside/internal/sim"
 	"github.com/liostech/lioside/pkg/ext"
 )
 
@@ -1854,17 +1856,37 @@ func (a *App) RunUpload() {
 	})
 }
 
+// isNativeEnv reports whether envName targets PlatformIO's host `native` platform.
+func (a *App) isNativeEnv(envName string) bool {
+	if strings.EqualFold(strings.TrimSpace(envName), "native") {
+		return true
+	}
+	if a.Config != nil {
+		for _, e := range a.Config.Envs {
+			if e.Name == envName && strings.EqualFold(strings.TrimSpace(e.Platform), "native") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // RunTests executes `pio test` for the active environment (optionally filtered to a single suite).
-// Automatically pauses Serial Monitor while testing on hardware and parses pass/fail cases.
+// Automatically runs native host tests directly, hardware tests via --upload-port/--test-port,
+// or compiles & executes embedded Unity tests inside the Lioslab WASM Simulator when Port = Simulator (Lioslab)!
 func (a *App) RunTests(suite string) {
 	if a.ProjectDir == "" {
 		a.queueToast("No Project Open", "Open or create a PlatformIO project first.", true)
 		return
 	}
+	a.SaveAllDirtyFiles()
 	env := a.ActiveEnv
 	dir := a.ProjectDir
 	port := a.SelectedPort
-	wasMonitoring := a.SerialConnected
+	nativeEnv := a.isNativeEnv(env)
+	useSim := a.IsSimulatorPort() && !nativeEnv
+
+	wasMonitoring := a.SerialConnected && !a.SerialSimMode
 	if wasMonitoring {
 		a.Serial.Disconnect()
 		a.SerialConnected = false
@@ -1883,13 +1905,37 @@ func (a *App) RunTests(suite string) {
 	} else if env != "" {
 		title = "Testing " + env
 	}
+	if useSim {
+		title += " (Simulator)"
+	}
 	a.Registry.Events().Emit(ext.EventTestStarted, map[string]any{"dir": dir, "env": env, "suite": suite})
+
+	appendTestLog := func(line string) {
+		a.handleStreamLine(line)
+		a.updateUI(func() {
+			a.TestLogs = append(a.TestLogs, line)
+			if len(a.TestLogs) > 1500 {
+				const keep = 1000
+				copy(a.TestLogs, a.TestLogs[len(a.TestLogs)-keep:])
+				clear(a.TestLogs[keep:])
+				a.TestLogs = a.TestLogs[:keep]
+			}
+			a.TestScroll.Y = math.MaxFloat32
+		})
+	}
 
 	a.startPIOTask("test", suite, title, "Executing pio test…", true, func(ctx context.Context) (string, error) {
 		a.updateUI(func() {
 			a.ShowBottom = true
 			a.BottomTab = BottomTests
 		})
+
+		// Mode 1: Compile & execute embedded Unity test firmware inside Lioslab WASM Simulator!
+		if useSim {
+			return a.runTestsInSimulator(ctx, dir, env, suite, appendTestLog)
+		}
+
+		// Mode 2: Native host (`platform = native`) or physical USB hardware board
 		args := []string{"test"}
 		if env != "" {
 			args = append(args, "-e", env)
@@ -1897,20 +1943,11 @@ func (a *App) RunTests(suite string) {
 		if suite != "" && suite != "*" {
 			args = append(args, "-f", suite)
 		}
-		if port != "" && port != "auto" {
-			args = append(args, "--port", port)
+		if !nativeEnv && port != "" && port != "auto" && port != SimPortLabel {
+			args = append(args, "--upload-port", port, "--test-port", port)
 		}
-		a.handleStreamLine("$ pio " + strings.Join(args, " "))
-		return a.PIO.RunStreamingProgress(ctx, dir, args, func(line string) {
-			a.handleStreamLine(line)
-			a.updateUI(func() {
-				a.TestLogs = append(a.TestLogs, line)
-				if len(a.TestLogs) > 1500 {
-					a.TestLogs = a.TestLogs[len(a.TestLogs)-1500:]
-				}
-				a.TestScroll.Y = math.MaxFloat32
-			})
-		}, a.handleStreamPartial)
+		appendTestLog("$ pio " + strings.Join(args, " "))
+		return a.PIO.RunStreamingProgress(ctx, dir, args, appendTestLog, a.handleStreamPartial)
 	}, func(out string, err error) {
 		summary, diags := pio.ParseTestOutput(dir, out)
 		byFile := map[string][]ext.Diagnostic{}
@@ -1945,6 +1982,166 @@ func (a *App) RunTests(suite string) {
 			a.updateUI(func() { a.ConnectSerial() })
 		}
 	})
+}
+
+// runTestsInSimulator compiles embedded Unity test firmware(s) with PlatformIO (`--without-uploading --without-testing`),
+// boots each suite inside a headless Lioslab WASM engine, and streams UART0 Unity results back into the Tests tab.
+func (a *App) runTestsInSimulator(ctx context.Context, dir, env, suite string, logFn func(string)) (string, error) {
+	var suites []string
+	if suite != "" && suite != "*" {
+		suites = []string{suite}
+	} else {
+		for _, s := range pio.DiscoverTestSuites(dir) {
+			if s != "" && s != "*" {
+				suites = append(suites, s)
+			}
+		}
+		if len(suites) == 0 {
+			suites = []string{"*"}
+		}
+	}
+
+	var allOut strings.Builder
+	var lastErr error
+
+	for _, st := range suites {
+		if ctx.Err() != nil {
+			return allOut.String(), ctx.Err()
+		}
+		args := []string{"test", "--without-uploading", "--without-testing"}
+		if env != "" {
+			args = append(args, "-e", env)
+		}
+		if st != "" && st != "*" {
+			args = append(args, "-f", st)
+		}
+		header := fmt.Sprintf("─── Compiling test suite %s (%s) for Lioslab Simulator ───", st, env)
+		logFn(header)
+		allOut.WriteString(header + "\n")
+		logFn("$ pio " + strings.Join(args, " "))
+
+		buildOut, err := a.PIO.RunStreamingProgress(ctx, dir, args, logFn, a.handleStreamPartial)
+		allOut.WriteString(buildOut)
+		allOut.WriteByte('\n')
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		fwPath, fwErr := sim.FindPlatformIOFirmware(dir, env)
+		if fwErr != nil {
+			lastErr = fwErr
+			logFn("[sim-test] " + fwErr.Error())
+			continue
+		}
+
+		boardID := sim.DetectFirmwareBoardID(fwPath)
+		if boardID == "" && a.Config != nil {
+			for _, e := range a.Config.Envs {
+				if e.Name == env && e.Board != "" {
+					boardID = sim.MapPlatformIOBoard(e.Board)
+					break
+				}
+			}
+		}
+		if boardID == "" && a.Sim != nil && a.Sim.Bench != nil && a.Sim.Bench.Board != nil {
+			boardID = a.Sim.Bench.Board.ID
+		}
+		board := sim.BoardByID(boardID)
+
+		cache := sim.DefaultCache()
+		if a.Sim != nil && a.Sim.Cache != nil {
+			cache = a.Sim.Cache
+		}
+		wasmBytes, romBytes, bootBytes, aErr := cache.EnsureBoardAssets(ctx, board, nil)
+		if aErr != nil {
+			lastErr = aErr
+			logFn("[sim-test] Engine error: " + aErr.Error())
+			continue
+		}
+
+		var lineBuf strings.Builder
+		unityDone := false
+		sawSummary := false
+		var suiteFailed bool
+
+		flushLine := func(ln string) {
+			ln = strings.TrimRight(ln, "\r")
+			logFn(ln)
+			allOut.WriteString(ln + "\n")
+			if strings.Contains(ln, "Tests") && strings.Contains(ln, "Failures") && strings.Contains(ln, "Ignored") {
+				sawSummary = true
+				if !strings.Contains(ln, "0 Failures") {
+					suiteFailed = true
+				}
+			} else if sawSummary && (strings.TrimSpace(ln) == "OK" || strings.TrimSpace(ln) == "FAIL") {
+				unityDone = true
+				if strings.TrimSpace(ln) == "FAIL" {
+					suiteFailed = true
+				}
+			}
+		}
+
+		hooks := sim.EngineHooks{
+			OnUART: func(uart uint32, b byte, _ uint64) {
+				if uart != 0 {
+					return
+				}
+				if b == '\n' {
+					flushLine(lineBuf.String())
+					lineBuf.Reset()
+					return
+				}
+				lineBuf.WriteByte(b)
+			},
+		}
+		eng, eErr := sim.NewEngine(ctx, wasmBytes, board.Variant, hooks)
+		wasmBytes = nil
+		if eErr != nil {
+			lastErr = eErr
+			logFn("[sim-test] WASM init failed: " + eErr.Error())
+			continue
+		}
+		if lErr := sim.LoadFirmware(ctx, eng, board, fwPath, romBytes, bootBytes); lErr != nil {
+			_ = eng.Close(ctx)
+			lastErr = lErr
+			logFn("[sim-test] Firmware load failed: " + lErr.Error())
+			continue
+		}
+		romBytes, bootBytes = nil, nil
+
+		logFn(fmt.Sprintf("─── Running %s inside Lioslab Simulator (%s) ───", st, board.Name))
+		hz := float64(eng.ClockHz())
+		if hz <= 0 {
+			hz = 16_000_000
+		}
+		slice := hz * 0.1 // 100ms virtual time per slice
+		if slice > 12_000_000 {
+			slice = 12_000_000
+		}
+		startWall := time.Now()
+		for !unityDone && ctx.Err() == nil && time.Since(startWall) < 12*time.Second && eng.TimeUs(ctx) < 25_000_000 {
+			if _, rErr := eng.Run(ctx, slice); rErr != nil {
+				lastErr = rErr
+				logFn("[sim-test] Halted: " + rErr.Error())
+				break
+			}
+		}
+		if lineBuf.Len() > 0 {
+			flushLine(lineBuf.String())
+			lineBuf.Reset()
+		}
+		_ = eng.Close(ctx)
+		go rdebug.FreeOSMemory()
+
+		if !unityDone {
+			logFn("[sim-test] Timed out waiting for Unity UNITY_END() summary on UART0.")
+		}
+		if suiteFailed {
+			lastErr = fmt.Errorf("test suite %s reported failures", st)
+		}
+	}
+	return allOut.String(), lastErr
 }
 
 // CreateStarterTestFile generates test/test_basic/test_main.cpp and opens it in the editor.
