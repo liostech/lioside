@@ -780,16 +780,9 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				a.Sim.WiringFrom = ""
 			} else {
 				src, dst := a.Sim.WiringFrom, term
-				if strings.HasPrefix(src, "board.") && !strings.HasPrefix(dst, "board.") {
-					d.SetWire(dst, src, a.Sim.WireColor)
+				if d.AddWire(src, dst, a.Sim.WireColor) {
 					_ = sim.SaveDiagram(a.ProjectDir, d)
 					a.queueToast("Wire Connected", src+" ↔ "+dst, false)
-				} else if !strings.HasPrefix(src, "board.") && strings.HasPrefix(dst, "board.") {
-					d.SetWire(src, dst, a.Sim.WireColor)
-					_ = sim.SaveDiagram(a.ProjectDir, d)
-					a.queueToast("Wire Connected", dst+" ↔ "+src, false)
-				} else {
-					a.queueToast("Wire Hint", "Connect a board pin to a component pin.", false)
 				}
 				a.Sim.WiringFrom = ""
 			}
@@ -828,7 +821,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 					inst.X = float32(math.Round(float64(inst.X)/10.0) * 10.0)
 					inst.Y = float32(math.Round(float64(inst.Y)/10.0) * 10.0)
 					_ = sim.SaveDiagram(a.ProjectDir, d)
-				} else if inst.Type == "button" || inst.Type == "switch" {
+				} else if inst.Type == "button" || inst.Type == "switch" || inst.Type == "slide-switch" {
 					inst.Pressed = !inst.Pressed
 				}
 				break
@@ -1278,12 +1271,22 @@ func (a *App) renderSimInspector(c *ui.Context, b *sim.Bench, d *sim.Diagram) {
 						})
 					}
 
-					// Pin Wiring Assignment dropdowns
+					// Pin Wiring Assignment dropdowns (supports board pins AND any other component's pins!)
 					ui.Text(c, "PIN WIRING").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).PaddingTop(4)
-					boardPinOpts := make([]string, 0, len(b.Board.Pins)+1)
-					boardPinOpts = append(boardPinOpts, "Unwired")
+					targetPinOpts := make([]string, 0, len(b.Board.Pins)+len(d.Parts)*4+1)
+					targetPinOpts = append(targetPinOpts, "Unwired")
 					for _, bp := range b.Board.Pins {
-						boardPinOpts = append(boardPinOpts, "board."+bp.Name)
+						targetPinOpts = append(targetPinOpts, "board."+bp.Name)
+					}
+					for _, other := range d.Parts {
+						if other.ID == sel.ID {
+							continue
+						}
+						if oSpec, ok := sim.PartSpecByType(other.Type); ok {
+							for _, op := range oSpec.Pins {
+								targetPinOpts = append(targetPinOpts, other.ID+"."+op.Name)
+							}
+						}
 					}
 					for _, pp := range spec.Pins {
 						partTerm := sel.ID + "." + pp.Name
@@ -1293,7 +1296,7 @@ func (a *App) renderSimInspector(c *ui.Context, b *sim.Bench, d *sim.Diagram) {
 						}
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, pp.Name).Font("monospace").FontSize(11).TextColor(Colors.Text).Width(42)
-							if zedSelect(c, &cur, boardPinOpts, nil, "Assign board pin for "+partTerm).Changed() {
+							if zedSelect(c, &cur, targetPinOpts, nil, "Assign wire for "+partTerm+" (board or component pin)").Changed() {
 								if cur == "Unwired" {
 									d.SetWire(partTerm, "", "")
 								} else {

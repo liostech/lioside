@@ -116,14 +116,23 @@ func DefaultDiagram(boardID string) *Diagram {
 				ID:    "led1",
 				Type:  "led",
 				Label: "LED",
-				X:     b.Width + 60,
-				Y:     36,
+				X:     b.Width + 70,
+				Y:     30,
 				Props: map[string]string{"color": "green"},
+			},
+			{
+				ID:    "resistor1",
+				Type:  "resistor",
+				Label: "Resistor",
+				X:     b.Width + 60,
+				Y:     120,
+				Props: map[string]string{"resistance": "220"},
 			},
 		},
 		Wires: []Wire{
 			{From: "board." + ledPin, To: "led1.A", Color: "#98c379"},
-			{From: "board." + gndPin, To: "led1.C", Color: "#6b7280"},
+			{From: "led1.K", To: "resistor1.1", Color: "#e5c07b"},
+			{From: "resistor1.2", To: "board." + gndPin, Color: "#6b7280"},
 		},
 	}
 }
@@ -226,22 +235,41 @@ func (d *Diagram) RemovePart(id string) {
 	})
 }
 
-// SetWire connects or replaces the wire attached to partPin (e.g. "led1.A" -> "board.GPIO2").
-// Passing boardPin == "" removes any wire from partPin.
-func (d *Diagram) SetWire(partPin, boardPin, colorHex string) {
+// AddWire connects any two terminals (board<->part, part<->part, breadboard, etc.) without removing unrelated wires.
+func (d *Diagram) AddWire(from, to, colorHex string) bool {
+	from = strings.TrimSpace(from)
+	to = strings.TrimSpace(to)
+	if from == "" || to == "" || from == to {
+		return false
+	}
+	for _, w := range d.Wires {
+		if (w.From == from && w.To == to) || (w.From == to && w.To == from) {
+			return false
+		}
+	}
+	if colorHex == "" {
+		colorHex = defaultWireColor(from, to)
+	}
+	d.Wires = append(d.Wires, Wire{From: from, To: to, Color: colorHex})
+	return true
+}
+
+// SetWire replaces the wire(s) attached to partPin with a connection to targetTerm (any board or component pin).
+// Passing targetTerm == "" removes any wire attached to partPin.
+func (d *Diagram) SetWire(partPin, targetTerm, colorHex string) {
 	d.Wires = slices.DeleteFunc(d.Wires, func(w Wire) bool {
 		return w.From == partPin || w.To == partPin
 	})
-	if strings.TrimSpace(boardPin) == "" {
+	if strings.TrimSpace(targetTerm) == "" || targetTerm == partPin {
 		return
 	}
 	if colorHex == "" {
-		colorHex = defaultWireColor(partPin, boardPin)
+		colorHex = defaultWireColor(partPin, targetTerm)
 	}
-	d.Wires = append(d.Wires, Wire{From: boardPin, To: partPin, Color: colorHex})
+	d.Wires = append(d.Wires, Wire{From: targetTerm, To: partPin, Color: colorHex})
 }
 
-// ConnectedBoardPin returns the board pin terminal (e.g. "board.GPIO2") connected to partPin, or "".
+// ConnectedBoardPin returns the first terminal (board.* or other part.*) wired to partPin, or "".
 func (d *Diagram) ConnectedBoardPin(partPin string) string {
 	for _, w := range d.Wires {
 		if w.To == partPin {
@@ -304,7 +332,8 @@ func NewBench(d *Diagram) *Bench {
 		watched = append(watched, b.LEDName)
 	}
 	for _, p := range b.Pins {
-		if p.Kind == PinIO && len(watched) < 6 && !slices.Contains(watched, p.Name) {
+		up := strings.ToUpper(p.Name)
+		if p.Kind == PinIO && p.Pad >= 0 && up != "NC" && up != "RESET" && up != "RST" && up != "EN" && len(watched) < 6 && !slices.Contains(watched, p.Name) {
 			watched = append(watched, p.Name)
 		}
 	}
@@ -457,62 +486,229 @@ func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 
 	for _, p := range parts {
 		switch p.Type {
-		case "button", "switch":
-			term := b.Diagram.ConnectedBoardPin(p.ID + ".1")
-			if !strings.HasPrefix(term, "board.") {
-				continue
+		case "button":
+			// Lioslab tactile button has (1a,1b) on side 1 and (2a,2b) on side 2
+			side1Pads, side1Rail, side1HasRail := b.netTargets(p.ID+".1a", p.ID+".1b", p.ID+".1")
+			side2Pads, side2Rail, side2HasRail := b.netTargets(p.ID+".2a", p.ID+".2b", p.ID+".2")
+			var targetPads []int
+			drivesHigh := false
+			if len(side1Pads) > 0 && side2HasRail {
+				targetPads = side1Pads
+				drivesHigh = side2Rail > 0
+			} else if len(side2Pads) > 0 && side1HasRail {
+				targetPads = side2Pads
+				drivesHigh = side1Rail > 0
+			} else if len(side1Pads) > 0 {
+				targetPads = side1Pads
 			}
-			bp, ok := b.Board.FindPin(strings.TrimPrefix(term, "board."))
-			if !ok || bp.Pad < 0 {
-				continue
-			}
-			other := b.Diagram.ConnectedBoardPin(p.ID + ".2")
-			drivesHigh := strings.Contains(strings.ToUpper(other), "3V3") || strings.Contains(strings.ToUpper(other), "5V")
-			if p.Pressed {
-				if drivesHigh {
-					eng.SetPinExt(ctx, bp.Pad, ExtHigh, vcc)
+			for _, pad := range targetPads {
+				if p.Pressed {
+					if drivesHigh {
+						eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+					} else {
+						eng.SetPinExt(ctx, pad, ExtLow, 0)
+					}
 				} else {
-					eng.SetPinExt(ctx, bp.Pad, ExtLow, 0)
+					eng.SetPinExt(ctx, pad, ExtNone, 0)
 				}
-			} else {
-				eng.SetPinExt(ctx, bp.Pad, ExtNone, 0)
+			}
+		case "slide-switch", "switch":
+			cPads, _, _ := b.netTargets(p.ID+".C", p.ID+".1")
+			_, r1, has1 := b.netTargets(p.ID + ".1")
+			_, r2, has2 := b.netTargets(p.ID + ".2")
+			for _, pad := range cPads {
+				if p.Pressed && has2 {
+					if r2 > 0 {
+						eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+					} else {
+						eng.SetPinExt(ctx, pad, ExtLow, 0)
+					}
+				} else if !p.Pressed && has1 {
+					if r1 > 0 {
+						eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+					} else {
+						eng.SetPinExt(ctx, pad, ExtLow, 0)
+					}
+				} else {
+					eng.SetPinExt(ctx, pad, ExtNone, 0)
+				}
 			}
 		case "potentiometer":
-			term := b.Diagram.ConnectedBoardPin(p.ID + ".SIG")
-			if !strings.HasPrefix(term, "board.") {
-				continue
-			}
-			bp, ok := b.Board.FindPin(strings.TrimPrefix(term, "board."))
-			if !ok || bp.Pad < 0 {
-				continue
-			}
+			wiperPads, _, _ := b.netTargets(p.ID+".W", p.ID+".SIG")
 			mv := uint16(float32(vcc) * (p.Value / 100.0))
-			eng.SetPinExt(ctx, bp.Pad, ExtAnalog, mv)
+			for _, pad := range wiperPads {
+				eng.SetPinExt(ctx, pad, ExtAnalog, mv)
+			}
 		}
 	}
 }
 
-func (b *Bench) resolveTerminalLevelLocked(term string) (level uint8, duty uint8, mv uint16, fault uint8, ok bool) {
-	if !strings.HasPrefix(term, "board.") {
+// netNeighbors returns all terminals electrically connected to term via wires, resistors,
+// closed buttons/switches, or breadboard rows (matching Lioslab's circuit net semantics).
+func (b *Bench) netNeighborsLocked(term string, traversePassives bool) []string {
+	var out []string
+	for _, w := range b.Diagram.Wires {
+		if w.From == term {
+			out = append(out, w.To)
+		} else if w.To == term {
+			out = append(out, w.From)
+		}
+	}
+	parts := strings.SplitN(term, ".", 2)
+	if len(parts) != 2 || parts[0] == "board" {
+		return out
+	}
+	pid, pin := parts[0], parts[1]
+	for _, p := range b.Diagram.Parts {
+		if p.ID != pid {
+			continue
+		}
+		switch p.Type {
+		case "resistor":
+			if traversePassives {
+				if pin == "1" {
+					out = append(out, pid+".2")
+				} else if pin == "2" {
+					out = append(out, pid+".1")
+				}
+			}
+		case "button":
+			// 1a<->1b and 2a<->2b are always internally connected; pressing bridges side 1 <-> side 2
+			switch pin {
+			case "1a":
+				out = append(out, pid+".1b")
+			case "1b":
+				out = append(out, pid+".1a")
+			case "2a":
+				out = append(out, pid+".2b")
+			case "2b":
+				out = append(out, pid+".2a")
+			}
+			if traversePassives && p.Pressed {
+				if pin == "1a" || pin == "1b" || pin == "1" {
+					out = append(out, pid+".2a", pid+".2b", pid+".2")
+				} else {
+					out = append(out, pid+".1a", pid+".1b", pid+".1")
+				}
+			}
+		case "slide-switch", "switch":
+			if traversePassives {
+				if p.Pressed {
+					if pin == "C" {
+						out = append(out, pid+".2")
+					} else if pin == "2" {
+						out = append(out, pid+".C")
+					}
+				} else {
+					if pin == "C" {
+						out = append(out, pid+".1")
+					} else if pin == "1" {
+						out = append(out, pid+".C")
+					}
+				}
+			}
+		case "breadboard":
+			// Standard breadboard internal connections: aN..eN, fN..jN, and power rails
+			if len(pin) >= 2 {
+				col := pin[0]
+				row := pin[1:]
+				if col >= 'a' && col <= 'e' {
+					for c := byte('a'); c <= 'e'; c++ {
+						if c != col {
+							out = append(out, fmt.Sprintf("%s.%c%s", pid, c, row))
+						}
+					}
+				} else if col >= 'f' && col <= 'j' {
+					for c := byte('f'); c <= 'j'; c++ {
+						if c != col {
+							out = append(out, fmt.Sprintf("%s.%c%s", pid, c, row))
+						}
+					}
+				}
+			}
+		}
+		break
+	}
+	return out
+}
+
+// netTargets walks direct wires + breadboard strips (without traversing across active switches)
+// to find connected MCU pads and power rails on a terminal group.
+func (b *Bench) netTargets(starts ...string) (pads []int, railMV int, hasRail bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	visited := map[string]bool{}
+	queue := make([]string, 0, len(starts))
+	for _, s := range starts {
+		if s != "" && !visited[s] {
+			visited[s] = true
+			queue = append(queue, s)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if strings.HasPrefix(cur, "board.") {
+			if bp, ok := b.Board.FindPin(strings.TrimPrefix(cur, "board.")); ok {
+				if bp.Pad >= 0 {
+					if !slices.Contains(pads, bp.Pad) {
+						pads = append(pads, bp.Pad)
+					}
+				} else {
+					hasRail = true
+					railMV = bp.RailMV
+				}
+			}
+			continue
+		}
+		for _, nxt := range b.netNeighborsLocked(cur, false) {
+			if !visited[nxt] {
+				visited[nxt] = true
+				queue = append(queue, nxt)
+			}
+		}
+	}
+	return pads, railMV, hasRail
+}
+
+// resolveTerminalLevelLocked traces the electrical net from startTerm (through wires, resistors,
+// breadboard strips, and closed buttons/switches) to find its driving voltage/logic level.
+func (b *Bench) resolveTerminalLevelLocked(startTerm string) (level uint8, duty uint8, mv uint16, fault uint8, ok bool) {
+	if startTerm == "" {
 		return LevelZ, 0, 0, FaultNone, false
 	}
-	bp, found := b.Board.FindPin(strings.TrimPrefix(term, "board."))
-	if !found {
-		return LevelZ, 0, 0, FaultNone, false
-	}
-	if bp.Pad < 0 {
-		if bp.Kind == PinVCC {
-			return LevelHigh, 255, uint16(bp.RailMV), FaultNone, true
+	visited := map[string]bool{startTerm: true}
+	queue := []string{startTerm}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if strings.HasPrefix(cur, "board.") {
+			bp, found := b.Board.FindPin(strings.TrimPrefix(cur, "board."))
+			if !found {
+				continue
+			}
+			if bp.Pad < 0 {
+				if bp.Kind == PinVCC {
+					return LevelHigh, 255, uint16(bp.RailMV), FaultNone, true
+				}
+				return LevelLow, 0, 0, FaultNone, true
+			}
+			if bp.Pad < len(b.PinSnap) {
+				ps := b.PinSnap[bp.Pad]
+				d := ps.Duty
+				if d == 0 && ps.Level == LevelHigh {
+					d = 255
+				}
+				return ps.Level, d, ps.Millivolts, ps.Fault, true
+			}
+			continue
 		}
-		return LevelLow, 0, 0, FaultNone, true
-	}
-	if bp.Pad < len(b.PinSnap) {
-		ps := b.PinSnap[bp.Pad]
-		d := ps.Duty
-		if d == 0 && ps.Level == LevelHigh {
-			d = 255
+		for _, nxt := range b.netNeighborsLocked(cur, true) {
+			if !visited[nxt] {
+				visited[nxt] = true
+				queue = append(queue, nxt)
+			}
 		}
-		return ps.Level, d, ps.Millivolts, ps.Fault, true
 	}
 	return LevelZ, 0, 0, FaultNone, false
 }
@@ -522,10 +718,12 @@ func (b *Bench) evaluatePartsLocked() {
 		p.Warning = ""
 		switch p.Type {
 		case "led":
-			aTerm := b.Diagram.ConnectedBoardPin(p.ID + ".A")
-			cTerm := b.Diagram.ConnectedBoardPin(p.ID + ".C")
-			aLvl, aDuty, _, aFault, aOk := b.resolveTerminalLevelLocked(aTerm)
-			cLvl, _, _, cFault, cOk := b.resolveTerminalLevelLocked(cTerm)
+			aLvl, aDuty, _, aFault, aOk := b.resolveTerminalLevelLocked(p.ID + ".A")
+			// Lioslab LED uses K for cathode; also accept C for backward compatibility
+			cLvl, _, _, cFault, cOk := b.resolveTerminalLevelLocked(p.ID + ".K")
+			if !cOk {
+				cLvl, _, _, cFault, cOk = b.resolveTerminalLevelLocked(p.ID + ".C")
+			}
 			if aFault != FaultNone || cFault != FaultNone {
 				p.Warning = "Pin contention / overvoltage"
 			}
@@ -540,7 +738,7 @@ func (b *Bench) evaluatePartsLocked() {
 		case "rgb-led":
 			var sum float32
 			for _, ch := range []string{"R", "G", "B"} {
-				lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(b.Diagram.ConnectedBoardPin(p.ID + "." + ch))
+				lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + "." + ch)
 				if ok && lvl == LevelHigh {
 					sum += float32(max(int(duty), 128)) / 255.0
 				}
@@ -549,22 +747,22 @@ func (b *Bench) evaluatePartsLocked() {
 				sum = 1
 			}
 			p.Brightness = sum
-		case "neopixel":
-			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(b.Diagram.ConnectedBoardPin(p.ID + ".DIN"))
+		case "ws2812", "neopixel":
+			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + ".DIN")
 			if ok && (lvl == LevelHigh || duty > 0) {
 				p.Brightness = 0.85
 			} else {
 				p.Brightness = 0
 			}
 		case "buzzer":
-			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(b.Diagram.ConnectedBoardPin(p.ID + ".+"))
+			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + ".+")
 			if ok && (lvl == LevelHigh || duty > 0) {
 				p.ActiveHz = 440 + float32(duty)*4
 			} else {
 				p.ActiveHz = 0
 			}
 		case "servo":
-			_, duty, _, _, ok := b.resolveTerminalLevelLocked(b.Diagram.ConnectedBoardPin(p.ID + ".PWM"))
+			_, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + ".PWM")
 			if ok && duty > 0 {
 				p.Value = float32(duty) / 255.0 * 180.0
 			}

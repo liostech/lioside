@@ -35,7 +35,7 @@ func TestBoardMappingAndDiagramPersistence(t *testing.T) {
 		t.Fatalf("SaveDiagram failed: %v", err)
 	}
 	loaded := LoadDiagram(dir, "uno")
-	if loaded.Board != "esp32s3" || len(loaded.Parts) != 2 {
+	if loaded.Board != "esp32s3" || len(loaded.Parts) != 3 {
 		t.Fatalf("unexpected loaded diagram: board=%s parts=%d", loaded.Board, len(loaded.Parts))
 	}
 	if got := loaded.ConnectedBoardPin("ssd13061.SDA"); got != "board.GPIO8" {
@@ -264,5 +264,38 @@ func TestESP32MemoryFootprint(t *testing.T) {
 	}
 	if ms.HeapAlloc > 120<<20 {
 		t.Fatalf("Go HeapAlloc %.2f MB unexpectedly high (expected < 120 MB)", heapMB)
+	}
+}
+
+func TestSeriesLEDResistorNetlistAndComponentWiring(t *testing.T) {
+	// Default Uno diagram wires: board.D13 -> led1.A, led1.K -> resistor1.1, resistor1.2 -> board.GND
+	d := DefaultDiagram("uno")
+	bench := NewBench(d)
+	d13, ok := bench.Board.FindPin("D13")
+	if !ok || d13.Pad < 0 {
+		t.Fatalf("expected Uno D13 pad, got %+v", d13)
+	}
+
+	// Drive D13 HIGH and verify current propagates through led1 -> resistor1 -> board.GND!
+	bench.PinSnap = make([]PinState, 32)
+	bench.PinSnap[d13.Pad] = PinState{Level: LevelHigh, Mode: ModeOutput, Duty: 255}
+	bench.evaluatePartsLocked()
+	if bench.Diagram.Parts[0].Brightness < 0.9 {
+		t.Fatalf("expected series LED+Resistor to light up when D13=HIGH, got brightness=%.2f", bench.Diagram.Parts[0].Brightness)
+	}
+
+	// Drive D13 LOW and verify LED turns off
+	bench.PinSnap[d13.Pad] = PinState{Level: LevelLow, Mode: ModeOutput, Duty: 0}
+	bench.evaluatePartsLocked()
+	if bench.Diagram.Parts[0].Brightness != 0 {
+		t.Fatalf("expected series LED to turn off when D13=LOW, got brightness=%.2f", bench.Diagram.Parts[0].Brightness)
+	}
+
+	// Verify component-to-component AddWire works and blocks duplicates
+	if !d.AddWire("led1.A", "resistor1.2", "#61afef") {
+		t.Fatalf("expected AddWire between two components to succeed")
+	}
+	if d.AddWire("resistor1.2", "led1.A", "#61afef") {
+		t.Fatalf("expected duplicate reverse wire to be rejected")
 	}
 }
