@@ -107,3 +107,7 @@ func (e *MyExtension) Deactivate() error { return nil }
 ```
 
 See built-in examples in [`internal/extensions/ini_linter.go`](internal/extensions/ini_linter.go) and [`internal/extensions/firmware_stats.go`](internal/extensions/firmware_stats.go).
+
+## License
+
+`lioside` is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [`LICENSE`](LICENSE) for full terms and [`NOTICE`](NOTICE) for third-party dependency & embedded asset attributions (including MyGo MIT, JetBrains Mono OFL-1.1, PlatformIO Apache-2.0, and sibling [Lioslab](https://github.com/liostech/lioslab) AGPL-3.0).

@@ -1,0 +1,50 @@
+lioside
+Copyright (c) 2026 Liostech / Ibrahim Hanif
+
+This project is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0). See LICENSE for the full license text.
+
+This choice aligns lioside with its sibling project Lioslab
+(https://github.com/liostech/lioslab, GNU AGPL-3.0) so that Lioslab's
+Rust-to-WebAssembly MCU/SoC simulation engines and board definitions can be
+integrated directly without license conflicts.
+
+================================================================================
+THIRD-PARTY SOFTWARE AND ASSET NOTICES
+================================================================================
+
+1. MyGo UI Framework (github.com/egoist/mygo)
+   License: MIT License
+   Copyright (c) 2026 MyGo contributors
+   https://github.com/egoist/mygo
+
+2. purego (github.com/ebitengine/purego)
+   License: Apache License 2.0
+   https://github.com/ebitengine/purego
+
+3. go-text/typesetting (github.com/go-text/typesetting)
+   License: Unlicense OR BSD-3-Clause
+   https://github.com/go-text/typesetting
+
+4. Go Supplementary Packages (golang.org/x/sys, x/image, x/net, x/text)
+   License: BSD-3-Clause
+   Copyright (c) 2009 The Go Authors
+
+5. JetBrains Mono Font (assets/fonts/JetBrainsMono-*.ttf)
+   License: SIL Open Font License 1.1 (OFL-1.1)
+   Copyright (c) 2020 JetBrains s.r.o.
+   https://www.jetbrains.com/lp/mono/
+   Note: The bundled font files are governed by the SIL OFL-1.1 license and
+   are not relicensed under AGPL-3.0.
+
+6. PlatformIO Core (external / optional sidecar CLI)
+   License: Apache License 2.0
+   Copyright (c) 2014-present PlatformIO
+   https://platformio.org
+
+7. Lioslab Simulation Engines & Assets (planned / sibling integration)
+   License: GNU Affero General Public License v3.0 (AGPL-3.0)
+   https://github.com/liostech/lioslab
+   (Upstream boot ROMs/loaders where bundled carry their own permissive
+   licenses: Espressif esp-rom-elfs & ESP-IDF bootloader under Apache-2.0;
+   Raspberry Pi RP2040 bootrom under BSD-3-Clause.)
