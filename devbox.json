@@ -1,0 +1,23 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.22.0/.schema/devbox.schema.json",
+  "packages": [
+    "go@latest",
+    "platformio-core@latest"
+  ],
+  "shell": {
+    "init_hook": [
+      "echo 'Welcome to devbox!' > /dev/null"
+    ],
+    "scripts": {
+      "dev": [
+        "CGO_ENABLED=0 go run ./cmd/lioside"
+      ],
+      "build": [
+        "CGO_ENABLED=0 go build -ldflags=\"-s -w\" -o bin/lioside ./cmd/lioside"
+      ],
+      "test": [
+        "CGO_ENABLED=0 go test -v ./... && CGO_ENABLED=0 go vet ./..."
+      ]
+    }
+  }
+}

@@ -1,0 +1,109 @@
+{
+  "lockfile_version": "1",
+  "packages": {
+    "github:NixOS/nixpkgs/nixpkgs-unstable": {
+      "last_modified": "2026-12-16T05:53:40Z",
+      "resolved": "github:NixOS/nixpkgs/dab4bb3309c761dbe4c8fec6626053983fe8159c?lastModified=1797400420&narHash=sha256-172I6F4aQr3hI9yP4RK5djM72%2FxgyZ3RV0NwvHslQwM%3D"
+    },
+    "go@latest": {
+      "last_modified": "2026-12-15T06:00:05Z",
+      "resolved": "github:NixOS/nixpkgs/082643466abda56ec087bdb1279e1e1777d9c5ca#go",
+      "source": "devbox-search",
+      "version": "1.27.4",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/kv03fz2kv2wg3g3829mqrihds313qysg-go-1.27.4",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/kv03fz2kv2wg3g3829mqrihds313qysg-go-1.27.4"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/cq4aapfqc2accv4q3s3y0cpx9bkn09as-go-1.27.4",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/cq4aapfqc2accv4q3s3y0cpx9bkn09as-go-1.27.4"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/92zssd8lndv5r3p3yils8iyl19wy51vy-go-1.27.4",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/92zssd8lndv5r3p3yils8iyl19wy51vy-go-1.27.4"
+        }
+      }
+    },
+    "platformio-core@latest": {
+      "last_modified": "2026-12-15T06:00:05Z",
+      "resolved": "github:NixOS/nixpkgs/082643466abda56ec087bdb1279e1e1777d9c5ca#platformio-core",
+      "source": "devbox-search",
+      "version": "6.2.0",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/8zpissk7zvs1czp6a2rzvp1vl0hlzcik-platformio-6.2.0",
+              "default": true
+            },
+            {
+              "name": "dist",
+              "path": "/nix/store/5in6xj5a6rfr3angvspbr3rig7l6y3qn-platformio-6.2.0-dist"
+            },
+            {
+              "name": "udev",
+              "path": "/nix/store/b796671pyp8vx3lyaavw6gizn6cff2kz-platformio-6.2.0-udev"
+            }
+          ],
+          "store_path": "/nix/store/8zpissk7zvs1czp6a2rzvp1vl0hlzcik-platformio-6.2.0"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/vi4afsc9bzmvca79mzp6rbbqsvrdgkzy-platformio-6.2.0",
+              "default": true
+            },
+            {
+              "name": "dist",
+              "path": "/nix/store/cq68zr7nzjqlaky2wccaw1birr40mj4z-platformio-6.2.0-dist"
+            },
+            {
+              "name": "udev",
+              "path": "/nix/store/75gh5darihbk56bw43ixv6kdz3y97wim-platformio-6.2.0-udev"
+            }
+          ],
+          "store_path": "/nix/store/vi4afsc9bzmvca79mzp6rbbqsvrdgkzy-platformio-6.2.0"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/qdl2wgz5x215akmqync2khq783k6xi1c-platformio-6.2.0",
+              "default": true
+            },
+            {
+              "name": "dist",
+              "path": "/nix/store/kvqckg26a2cnglqap53bl8xsg7n4aykz-platformio-6.2.0-dist"
+            },
+            {
+              "name": "udev",
+              "path": "/nix/store/igch5g8rcwjbkvlzpyl3jifs4f6gvmgs-platformio-6.2.0-udev"
+            }
+          ],
+          "store_path": "/nix/store/qdl2wgz5x215akmqync2khq783k6xi1c-platformio-6.2.0"
+        }
+      }
+    }
+  }
+}

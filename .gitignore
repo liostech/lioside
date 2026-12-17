@@ -1,0 +1,21 @@
+# Build & packaging outputs
+bin/
+dist/
+build/
+*.app/
+*.exe
+*.out
+*.test
+coverage.*
+
+# Nix Devbox local state (keep devbox.json & devbox.lock)
+.devbox/
+
+# PlatformIO local artifacts
+.pio/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
