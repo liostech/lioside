@@ -2064,14 +2064,22 @@ func (a *App) ConnectSerial() {
 		a.SerialSimMode = true
 		a.SerialConnected = true
 		a.SerialStatus = "Connected · Simulator UART0"
+		if a.Sim != nil {
+			a.Sim.uartPartial = false
+		}
 		a.SerialLines = append(a.SerialLines, serial.Line{
 			Timestamp: time.Now(),
 			Text:      "--- Connected to Lioslab Simulator virtual UART0 ---",
 			Direction: "sys",
 		})
 		a.SerialScroll.Y = math.MaxFloat32
-		if a.Sim != nil && !a.Sim.Running && !a.Sim.Loading {
-			a.StartSimulation()
+		if a.Sim != nil {
+			if chunk := a.takeSimUARTChunk(); chunk != "" {
+				a.appendSimUARTChunk(chunk)
+			}
+			if !a.Sim.Running && !a.Sim.Loading {
+				a.StartSimulation()
+			}
 		}
 		return
 	}
@@ -2122,6 +2130,7 @@ func (a *App) SendSerial() {
 		for _, ch := range payload {
 			a.Sim.Bench.Engine.SendUartRX(ctx, 0, ch)
 		}
+		a.Sim.uartPartial = false
 		a.SerialLines = append(a.SerialLines, serial.Line{
 			Timestamp: time.Now(),
 			Text:      "[sim] > " + txt,

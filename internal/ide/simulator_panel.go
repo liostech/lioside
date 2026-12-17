@@ -81,8 +81,9 @@ type SimState struct {
 	oledBmp  *ui.Bitmap
 	tftBmp   *ui.Bitmap
 
-	// Virtual UART line assembler -> pipes into Serial Monitor
-	uartBuf strings.Builder
+	// Virtual UART chunk buffer -> flushed every 33ms frame into Serial Monitor (supports partial lines without \n!)
+	uartBuf     strings.Builder
+	uartPartial bool
 
 	cancelLoop context.CancelFunc
 }
@@ -539,12 +540,16 @@ func (a *App) launchSimLoop() {
 					a.Sim.Bench.CaptureSnapshot()
 				}
 				tUs := eng.TimeUs(ctx)
+				uartChunk := a.takeSimUARTChunk()
 				var regs []sim.RegValue
 				if snapCounter%10 == 0 && a.Sim.InspectorTab == 1 {
 					regs = sim.ReadRegisters(ctx, eng, a.Sim.Bench.Board)
 				}
 				a.updateUI(func() {
 					a.Sim.VirtualTimeUs = tUs
+					if uartChunk != "" {
+						a.appendSimUARTChunk(uartChunk)
+					}
 					if len(regs) > 0 {
 						a.Sim.Registers = regs
 					}
@@ -613,6 +618,9 @@ func (a *App) StepSimulation() {
 	}
 	a.Sim.Bench.CaptureSnapshot()
 	_, _ = a.Sim.Bench.SyncStep(ctx, hz/1000.0)
+	if chunk := a.takeSimUARTChunk(); chunk != "" {
+		a.appendSimUARTChunk(chunk)
+	}
 	a.Sim.VirtualTimeUs = a.Sim.Bench.Engine.TimeUs(ctx)
 	a.Sim.Registers = sim.ReadRegisters(ctx, a.Sim.Bench.Engine, a.Sim.Bench.Board)
 	a.Sim.Status = fmt.Sprintf("Stepped · %.2f ms", a.Sim.VirtualTimeUs/1000.0)
@@ -637,34 +645,82 @@ func (a *App) ResetSimulation() {
 		_ = a.Sim.Bench.Engine.Reset(context.Background())
 		a.Sim.VirtualTimeUs = 0
 		a.Sim.Bench.Samples = nil
+		a.Sim.mu.Lock()
+		a.Sim.uartBuf.Reset()
+		a.Sim.mu.Unlock()
+		a.Sim.uartPartial = false
 		a.Sim.Status = "Reset"
 	}
 }
 
-func (a *App) handleSimUARTByte(_ uint32, b byte) {
-	a.Sim.mu.Lock()
-	if b == '\n' {
-		line := strings.TrimRight(a.Sim.uartBuf.String(), "\r")
-		a.Sim.uartBuf.Reset()
-		a.Sim.mu.Unlock()
-		a.updateUI(func() {
-			if a.SerialPaused {
-				return
-			}
-			a.SerialLines = append(a.SerialLines, serial.Line{
-				Timestamp: time.Now(),
-				Text:      "[sim] " + line,
-				Direction: "rx",
-			})
-			if len(a.SerialLines) > 1500 {
-				a.SerialLines = a.SerialLines[len(a.SerialLines)-1200:]
-			}
-			a.SerialScroll.Y = math.MaxFloat32
-		})
+func (a *App) handleSimUARTByte(uart uint32, b byte) {
+	// Only capture primary UART0 (ESP32-S3 ROM also mirrors boot logs onto USB-Serial-JTAG uart != 0,
+	// which would otherwise interleave duplicate characters into the same stream).
+	if uart != 0 {
 		return
 	}
+	a.Sim.mu.Lock()
 	a.Sim.uartBuf.WriteByte(b)
 	a.Sim.mu.Unlock()
+}
+
+func (a *App) takeSimUARTChunk() string {
+	a.Sim.mu.Lock()
+	defer a.Sim.mu.Unlock()
+	if a.Sim.uartBuf.Len() == 0 {
+		return ""
+	}
+	s := a.Sim.uartBuf.String()
+	a.Sim.uartBuf.Reset()
+	return s
+}
+
+// appendSimUARTChunk streams UART0 bytes into SerialLines immediately — including partial prints
+// from Serial.print / Serial.printf that don't end with '\n'.
+func (a *App) appendSimUARTChunk(chunk string) {
+	if a.SerialPaused || chunk == "" {
+		return
+	}
+	chunk = strings.ReplaceAll(chunk, "\r\n", "\n")
+	chunk = strings.ReplaceAll(chunk, "\r", "")
+	if chunk == "" {
+		return
+	}
+	now := time.Now()
+	parts := strings.Split(chunk, "\n")
+	for i, seg := range parts {
+		isLast := i == len(parts)-1
+		if seg != "" {
+			if a.Sim.uartPartial && len(a.SerialLines) > 0 && a.SerialLines[len(a.SerialLines)-1].Direction == "rx" &&
+				len(a.SerialLines[len(a.SerialLines)-1].Text)+len(seg) <= 160 {
+				a.SerialLines[len(a.SerialLines)-1].Text += seg
+			} else {
+				a.SerialLines = append(a.SerialLines, serial.Line{
+					Timestamp: now,
+					Text:      "[sim] " + seg,
+					Direction: "rx",
+				})
+			}
+			a.Sim.uartPartial = isLast
+		} else if !isLast {
+			// Explicit newline finished the previous partial line (or emitted a blank line)
+			if !a.Sim.uartPartial {
+				a.SerialLines = append(a.SerialLines, serial.Line{
+					Timestamp: now,
+					Text:      "[sim] ",
+					Direction: "rx",
+				})
+			}
+			a.Sim.uartPartial = false
+		} else {
+			// Chunk ended cleanly on '\n'
+			a.Sim.uartPartial = false
+		}
+	}
+	if len(a.SerialLines) > 1500 {
+		a.SerialLines = a.SerialLines[len(a.SerialLines)-1200:]
+	}
+	a.SerialScroll.Y = math.MaxFloat32
 }
 
 // --- 2D Interactive Simulator Panel UI ---
