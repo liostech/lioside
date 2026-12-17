@@ -1321,6 +1321,7 @@ func (a *App) ToggleBreakpoint(tab *OpenTab, line int) {
 		marks = append(marks, editor.GutterMark{Line: ln, Color: Colors.Danger})
 	}
 	tab.Editor.GutterMarks = marks
+	a.SyncSimBreakpoints()
 }
 
 func (a *App) allBreakpoints() []debug.Breakpoint {

@@ -74,7 +74,11 @@ func BoardCatalog() []*BoardDef {
 		makeESP32Board(),
 		makeESP32C3Board(),
 		makeESP32S3Board(),
+		makeESP32C6Board(),
+		makeESP32CYDBoard(),
+		makeXiaoESP32S3Board(),
 		makePicoBoard(),
+		makePico2Board(),
 		makeBluePillBoard(),
 		makeMicrobitBoard(),
 	}
@@ -95,12 +99,20 @@ func BoardByID(id string) *BoardDef {
 func MapPlatformIOBoard(pioBoard string) string {
 	b := strings.ToLower(strings.TrimSpace(pioBoard))
 	switch {
+	case strings.Contains(b, "xiao") && strings.Contains(b, "s3"):
+		return "xiao_esp32s3"
+	case strings.Contains(b, "cyd"):
+		return "esp32cyd"
+	case strings.Contains(b, "esp32-c6") || strings.Contains(b, "esp32c6"):
+		return "esp32c6"
 	case strings.Contains(b, "esp32-s3") || strings.Contains(b, "esp32s3"):
 		return "esp32s3"
 	case strings.Contains(b, "esp32-c3") || strings.Contains(b, "esp32c3"):
 		return "esp32c3"
 	case strings.Contains(b, "esp32"):
 		return "esp32"
+	case strings.Contains(b, "pico2") || strings.Contains(b, "rp2350"):
+		return "pico2"
 	case strings.Contains(b, "pico") || strings.Contains(b, "rp2040"):
 		return "pico"
 	case strings.Contains(b, "bluepill") || strings.Contains(b, "blackpill") || strings.Contains(b, "stm32"):
@@ -330,6 +342,77 @@ func makeMicrobitBoard() *BoardDef {
 		LEDName: "P0", LEDPad: 2, LEDActive: true,
 		PCBColor: [3]uint8{32, 32, 36}, Width: 240, Height: 190, Pins: pins,
 	}
+}
+
+func makeESP32C6Board() *BoardDef {
+	leftNames := []string{"3V3", "GND", "GPIO0", "GPIO1", "GPIO2", "GPIO3", "GPIO4", "GPIO5", "GPIO6", "GPIO7"}
+	leftPads := []int{-1, -1, 0, 1, 2, 3, 4, 5, 6, 7}
+	leftRails := []int{3300, 0}
+	rightNames := []string{"5V", "GND_2", "GPIO8", "GPIO9", "GPIO15", "GPIO18", "GPIO19", "GPIO20", "GPIO21", "GPIO22"}
+	rightPads := []int{-1, -1, 8, 9, 15, 18, 19, 20, 21, 22}
+	rightRails := []int{5000, 0}
+
+	pins := append(
+		makeColPins(leftNames, leftPads, leftRails, 16, 28, 22, "left"),
+		makeColPins(rightNames, rightPads, rightRails, 174, 28, 22, "right")...,
+	)
+	return &BoardDef{
+		ID: "esp32c6", Name: "ESP32-C6 DevKitC-1", Family: "esp", EngineFile: "esp.wasm", Variant: 3,
+		FlashBase: 0, BinOffset: 0x10000, VCCmV: 3300,
+		ROMFile: "esp32c3.bin", BootFile: "esp32c3.bin",
+		LEDName: "GPIO8", LEDPad: 8, LEDActive: true,
+		PCBColor: [3]uint8{34, 40, 52}, Width: 190, Height: 256, Pins: pins,
+	}
+}
+
+func makeESP32CYDBoard() *BoardDef {
+	leftNames := []string{"3V3", "GND", "GPIO21", "GPIO22", "GPIO27", "GPIO35"}
+	leftPads := []int{-1, -1, 21, 22, 27, 35}
+	leftRails := []int{3300, 0}
+	rightNames := []string{"5V", "GND_2", "GPIO4", "GPIO16", "GPIO17", "GPIO2"}
+	rightPads := []int{-1, -1, 4, 16, 17, 2}
+	rightRails := []int{5000, 0}
+
+	pins := append(
+		makeColPins(leftNames, leftPads, leftRails, 16, 36, 24, "left"),
+		makeColPins(rightNames, rightPads, rightRails, 204, 36, 24, "right")...,
+	)
+	return &BoardDef{
+		ID: "esp32cyd", Name: "ESP32 CYD 2.8\"", Family: "esp", EngineFile: "esp.wasm", Variant: 0,
+		FlashBase: 0, BinOffset: 0x10000, VCCmV: 3300,
+		ROMFile: "esp32.bin", BootFile: "esp32.bin",
+		LEDName: "GPIO4", LEDPad: 4, LEDActive: false,
+		PCBColor: [3]uint8{182, 146, 36}, Width: 220, Height: 196, Pins: pins,
+	}
+}
+
+func makeXiaoESP32S3Board() *BoardDef {
+	leftNames := []string{"D0", "D1", "D2", "D3", "D4", "D5", "D6"}
+	leftPads := []int{1, 2, 3, 4, 5, 6, 43}
+	rightNames := []string{"5V", "GND", "3V3", "D10", "D9", "D8", "D7"}
+	rightPads := []int{-1, -1, -1, 9, 8, 7, 44}
+	rightRails := []int{5000, 0, 3300}
+
+	pins := append(
+		makeColPins(leftNames, leftPads, nil, 16, 28, 22, "left"),
+		makeColPins(rightNames, rightPads, rightRails, 134, 28, 22, "right")...,
+	)
+	return &BoardDef{
+		ID: "xiao_esp32s3", Name: "Seeed XIAO ESP32S3", Family: "esp", EngineFile: "esp.wasm", Variant: 2,
+		FlashBase: 0, BinOffset: 0x10000, VCCmV: 3300,
+		ROMFile: "esp32s3.bin", BootFile: "esp32s3.bin",
+		LEDName: "GPIO21", LEDPad: 21, LEDActive: false,
+		PCBColor: [3]uint8{26, 30, 38}, Width: 150, Height: 186, Pins: pins,
+	}
+}
+
+func makePico2Board() *BoardDef {
+	b := makePicoBoard()
+	b.ID = "pico2"
+	b.Name = "Raspberry Pi Pico 2"
+	b.Variant = 1
+	b.PCBColor = [3]uint8{18, 94, 68}
+	return b
 }
 
 // BoardSummaryLabel formats a short descriptor like "Arduino Uno (avr · 5.0V)".

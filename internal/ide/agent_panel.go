@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/liostech/lioside/internal/acp"
 )
@@ -353,11 +355,9 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 				}
 			}
 
-			// Assistant main response body
+			// Assistant main response body (splits Markdown fenced code blocks into Copy/Insert cards)
 			if msg.Text != "" {
-				ui.Box(c).FillWidth().Padding(2, 4).Children(func() {
-					ui.Text(c, msg.Text).FontSize(12).TextColor(Colors.Text)
-				})
+				a.renderAgentMarkdown(c, msg.Text)
 			} else if a.Agent.Streaming && msg == a.currentAgentReply() {
 				ui.Row(c).Gap(6).Padding(4).AlignItems(ui.Center).Children(func() {
 					ui.Spinner(c).FontSize(11).TextColor(Colors.Accent).Label("Waiting for agent")
@@ -632,5 +632,91 @@ func (a *App) renderAgentSettingsDialog(c *ui.Context) {
 					}
 				})
 			})
+	})
+}
+
+type mdSegment struct {
+	isCode bool
+	lang   string
+	text   string
+}
+
+func splitMarkdownFences(raw string) []mdSegment {
+	lines := strings.Split(raw, "\n")
+	var segs []mdSegment
+	var cur strings.Builder
+	inCode := false
+	codeLang := ""
+
+	flush := func() {
+		s := strings.TrimRight(cur.String(), "\n")
+		if strings.TrimSpace(s) != "" {
+			segs = append(segs, mdSegment{isCode: inCode, lang: codeLang, text: s})
+		}
+		cur.Reset()
+	}
+
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if strings.HasPrefix(trimmed, "```") {
+			flush()
+			if !inCode {
+				inCode = true
+				codeLang = strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
+			} else {
+				inCode = false
+				codeLang = ""
+			}
+			continue
+		}
+		if cur.Len() > 0 {
+			cur.WriteByte('\n')
+		}
+		cur.WriteString(ln)
+	}
+	flush()
+	return segs
+}
+
+func (a *App) renderAgentMarkdown(c *ui.Context, raw string) {
+	segs := splitMarkdownFences(raw)
+	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		for _, seg := range segs {
+			if !seg.isCode {
+				ui.Box(c).FillWidth().Padding(1, 4).Children(func() {
+					ui.Text(c, seg.text).FontSize(12).TextColor(Colors.Text)
+				})
+				continue
+			}
+			codeText := seg.text
+			langLabel := seg.lang
+			if langLabel == "" {
+				langLabel = "code"
+			}
+			ui.Column(c).FillWidth().Radius(6).Background(Colors.EditorBg).Border(1, Colors.Border).Children(func() {
+				ui.Row(c).FillWidth().Height(24).Padding(0, 8).Gap(6).AlignItems(ui.Center).
+					Background(Colors.TabBar).BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+					Children(func() {
+						ui.Text(c, langLabel).Font("monospace").FontSize(10).TextColor(Colors.TextMuted).Grow(1)
+						if zedGhostBtn(c, nil, "Copy", false).Tooltip("Copy code snippet to clipboard").Clicked() {
+							mygo.Clipboard.WriteText(codeText)
+							a.queueToast("Copied Snippet", langLabel+" block copied.", false)
+						}
+						if a.CurrentTab() != nil {
+							if zedGhostBtn(c, nil, "Insert", false).Tooltip("Insert code at cursor in active editor tab").Clicked() {
+								if tab := a.CurrentTab(); tab != nil && tab.Editor != nil {
+									off := tab.Editor.Buffer.Offset(tab.Editor.CursorPos())
+									tab.Editor.Buffer.Edit(editor.Edit{Start: off, End: off, Text: codeText})
+									a.SyncActiveTabEdits(tab)
+									a.queueToast("Inserted Code", "Added snippet to "+tab.Name, false)
+								}
+							}
+						}
+					})
+				ui.Box(c).FillWidth().Padding(8, 10).Children(func() {
+					ui.Text(c, codeText).Font(a.MonoFont()).FontSize(11).TextColor(Colors.Text)
+				})
+			})
+		}
 	})
 }

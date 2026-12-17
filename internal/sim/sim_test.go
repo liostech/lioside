@@ -156,4 +156,25 @@ func TestLiveLioslabAVRWasmBoot(t *testing.T) {
 	if eng.Cycles(ctx) != 0 {
 		t.Fatalf("expected cycles rewound to 0, got %d", eng.Cycles(ctx))
 	}
+	regs := ReadRegisters(ctx, eng, board)
+	if len(regs) == 0 || regs[0].Name != "PC" {
+		t.Fatalf("expected AVR registers starting with PC, got %+v", regs)
+	}
+}
+
+func TestDWARFLineMapLookup(t *testing.T) {
+	lm := &LineMap{
+		Entries: []LineEntry{
+			{Addr: 0x100, File: "/proj/src/main.cpp", Base: "main.cpp", Line: 10},
+			{Addr: 0x114, File: "/proj/src/main.cpp", Base: "main.cpp", Line: 15},
+		},
+	}
+	addr, ok := lm.AddrForLine("/other/src/main.cpp", 10)
+	if !ok || addr != 0x100 {
+		t.Fatalf("expected 0x100 for main.cpp:10, got 0x%x ok=%v", addr, ok)
+	}
+	loc, ok := lm.LineForAddr(0x118)
+	if !ok || loc.Line != 15 {
+		t.Fatalf("expected line 15 for PC 0x118, got %+v ok=%v", loc, ok)
+	}
 }

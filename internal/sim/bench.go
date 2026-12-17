@@ -167,6 +167,35 @@ func PartCatalog() []PartSpec {
 				{Name: "GND", X: 60, Y: 64, Kind: "gnd"},
 			},
 		},
+		{
+			Type: "lcd1602", Name: "LCD 16×2 (I2C)", Category: "Display", Width: 164, Height: 76,
+			Pins: []PartPinDef{
+				{Name: "GND", X: 24, Y: 70, Kind: "gnd"},
+				{Name: "VCC", X: 60, Y: 70, Kind: "vcc"},
+				{Name: "SDA", X: 100, Y: 70, Kind: "i2c"},
+				{Name: "SCL", X: 136, Y: 70, Kind: "i2c"},
+			},
+			DefaultProps: map[string]string{"addr": "0x27", "line1": "lioside LCD 16x2", "line2": "I2C 0x27 Ready"},
+		},
+		{
+			Type: "neopixel", Name: "NeoPixel Strip (8 LED)", Category: "Output", Width: 148, Height: 54,
+			Pins: []PartPinDef{
+				{Name: "GND", X: 26, Y: 48, Kind: "gnd"},
+				{Name: "DIN", X: 74, Y: 48, Kind: "io"},
+				{Name: "VCC", X: 122, Y: 48, Kind: "vcc"},
+			},
+			DefaultProps: map[string]string{"count": "8"},
+		},
+		{
+			Type: "bme280", Name: "BME280 Pressure/Temp", Category: "Sensor", Width: 88, Height: 68,
+			Pins: []PartPinDef{
+				{Name: "VCC", X: 14, Y: 62, Kind: "vcc"},
+				{Name: "GND", X: 34, Y: 62, Kind: "gnd"},
+				{Name: "SCL", X: 54, Y: 62, Kind: "i2c"},
+				{Name: "SDA", X: 74, Y: 62, Kind: "i2c"},
+			},
+			DefaultProps: map[string]string{"addr": "0x76"},
+		},
 	}
 }
 
@@ -286,7 +315,7 @@ func (d *Diagram) AddPart(partType string) (*PartInstance, bool) {
 				inst.Value = 50
 			case "hcsr04":
 				inst.Value = 45
-			case "dht22":
+			case "dht22", "bme280":
 				inst.Value = 25
 			}
 			d.Parts = append(d.Parts, inst)
@@ -632,6 +661,13 @@ func (b *Bench) evaluatePartsLocked() {
 				sum = 1
 			}
 			p.Brightness = sum
+		case "neopixel":
+			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(b.Diagram.ConnectedBoardPin(p.ID + ".DIN"))
+			if ok && (lvl == LevelHigh || duty > 0) {
+				p.Brightness = 0.85
+			} else {
+				p.Brightness = 0
+			}
 		case "buzzer":
 			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(b.Diagram.ConnectedBoardPin(p.ID + ".+"))
 			if ok && (lvl == LevelHigh || duty > 0) {
