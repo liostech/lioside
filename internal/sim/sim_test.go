@@ -353,6 +353,17 @@ func TestLiveSimpleESP32S3Boot(t *testing.T) {
 	if !strings.Contains(out, "lioside firmware ready") {
 		t.Fatalf("expected SimpleEsp firmware UART0 output, got:\n%s", out)
 	}
+	// Measure steady-state CPU cost of simulating 1.0 full second of virtual time (240M cycles in delay(500))
+	tSteady := time.Now()
+	const oneSecCycles = 240_000_000.0
+	for rem := oneSecCycles; rem > 0; rem -= 8_000_000 {
+		if _, err := bench.SyncStep(ctx, 8_000_000); err != nil {
+			t.Fatalf("steady SyncStep failed: %v", err)
+		}
+	}
+	steadyDur := time.Since(tSteady)
+	t.Logf("Steady-state 1.0s virtual time (240M cycles) took %v wall-clock CPU (%.1f%% of 1 core!)",
+		steadyDur, steadyDur.Seconds()*100)
 }
 
 func TestDetectFirmwareBoardID(t *testing.T) {

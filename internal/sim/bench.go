@@ -1291,6 +1291,43 @@ func (b *Bench) evaluatePartsLocked() {
 	}
 }
 
+// VisualHash computes a fast fingerprint of visible pin/component states so the UI loop only
+// invalidates & redraws the window when something on the 2D workbench actually changed.
+func (b *Bench) VisualHash() (hash uint64, hasSpinningMotor bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var h uint64 = 1469598103934665603
+	mix := func(v uint64) {
+		h ^= v
+		h *= 1099511628211
+	}
+	for i, ps := range b.PinSnap {
+		if ps.Level != 0 || ps.Duty != 0 || ps.Fault != 0 {
+			mix(uint64(i)<<24 | uint64(ps.Level)<<16 | uint64(ps.Duty)<<8 | uint64(ps.Fault))
+		}
+	}
+	if b.Diagram != nil {
+		for _, p := range b.Diagram.Parts {
+			mix(uint64(int(p.Brightness*100))<<32 | uint64(p.SegMask)<<16 | uint64(p.ProbeLevel)<<8 | uint64(p.ProbeMV))
+			if p.Pressed {
+				mix(1)
+			}
+			if p.Type == "motor" && p.Speed != 0 {
+				hasSpinningMotor = true
+			} else {
+				mix(uint64(int(p.Value * 10)))
+			}
+		}
+	}
+	if b.OLED != nil && b.OLED.Dirty {
+		mix(0x01ED)
+	}
+	if b.TFT != nil && b.TFT.Dirty {
+		mix(0x7F7)
+	}
+	return h, hasSpinningMotor
+}
+
 // BuiltInLEDBrightness returns 0..1 brightness for the board's onboard LED.
 func (b *Bench) BuiltInLEDBrightness() float32 {
 	b.mu.Lock()

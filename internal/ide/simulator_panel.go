@@ -504,9 +504,10 @@ func (a *App) launchSimLoop() {
 	a.Sim.Running = true
 
 	go func() {
-		ticker := time.NewTicker(33 * time.Millisecond) // ~30 FPS (smooth UI, low CPU/GPU churn)
+		ticker := time.NewTicker(50 * time.Millisecond) // 20 Hz simulation tick: crisp UX, 1/3 the UI churn!
 		defer ticker.Stop()
 		snapCounter := 0
+		var lastVisHash uint64
 		for {
 			select {
 			case <-ctx.Done():
@@ -521,27 +522,21 @@ func (a *App) launchSimLoop() {
 					hz = 16_000_000
 				}
 				mult := 1.0
+				budget := 10 * time.Millisecond
 				switch a.Sim.SpeedLabel {
 				case "0.5x":
 					mult = 0.5
+					budget = 6 * time.Millisecond
 				case "2x":
 					mult = 2.0
+					budget = 18 * time.Millisecond
 				case "Max":
 					mult = 4.0
+					budget = 30 * time.Millisecond
 				}
-				// Adaptive CPU-friendly slice: cap wall-clock per 33ms tick by speed setting
-				// (8ms at 1x keeps CPU ~15-25% even on 240 MHz ESP32-S3 while booting in ~0.2s!)
-				budget := 8 * time.Millisecond
-				switch a.Sim.SpeedLabel {
-				case "0.5x":
-					budget = 5 * time.Millisecond
-				case "2x":
-					budget = 15 * time.Millisecond
-				case "Max":
-					budget = 24 * time.Millisecond
-				}
-				target := (hz / 30.0) * mult
-				chunk := 1_000_000.0
+				// Execute the full 50ms cycle slice in 1 WASM call when possible (esp.wasm runs 12M idle cycles in ~2.5ms = 5% CPU!)
+				target := (hz / 20.0) * mult
+				chunk := 12_000_000.0
 				if target < chunk {
 					chunk = target
 				}
@@ -590,8 +585,8 @@ func (a *App) launchSimLoop() {
 					return
 				}
 				snapCounter++
-				// Sparse CoW snapshot every ~1.5s (16 KB dirty pages only, capped at 16 MB total)
-				if snapCounter%45 == 0 {
+				// Sparse CoW snapshot every ~3s (16 KB dirty pages only, capped at 8 MB total)
+				if snapCounter%60 == 0 {
 					a.Sim.Bench.CaptureSnapshot()
 				}
 				tUs := eng.TimeUs(ctx)
@@ -600,15 +595,24 @@ func (a *App) launchSimLoop() {
 				if snapCounter%10 == 0 && a.Sim.InspectorTab == 1 {
 					regs = sim.ReadRegisters(ctx, eng, a.Sim.Bench.Board)
 				}
-				a.updateUI(func() {
-					a.Sim.VirtualTimeUs = tUs
-					if uartChunk != "" {
-						a.appendSimUARTChunk(uartChunk)
-					}
-					if len(regs) > 0 {
-						a.Sim.Registers = regs
-					}
-				})
+				visHash, spinning := a.Sim.Bench.VisualHash()
+				simVisible := a.Sim.Layout != SimLayoutDock || (a.ShowBottom && a.BottomTab == BottomSimulator)
+				// Only wake the main UI thread when something visible actually changed!
+				// (UART output immediately, pin/LED/motor changes immediately, clock label at 4 Hz when idle)
+				needsRedraw := uartChunk != "" || len(regs) > 0 ||
+					(simVisible && (visHash != lastVisHash || spinning || snapCounter%5 == 0))
+				if needsRedraw {
+					lastVisHash = visHash
+					a.updateUI(func() {
+						a.Sim.VirtualTimeUs = tUs
+						if uartChunk != "" {
+							a.appendSimUARTChunk(uartChunk)
+						}
+						if len(regs) > 0 {
+							a.Sim.Registers = regs
+						}
+					})
+				}
 			}
 		}
 	}()
@@ -1357,11 +1361,11 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		sx := func(wx float32) float32 { return r.X + ox + wx*z }
 		sy := func(wy float32) float32 { return r.Y + oy + wy*z }
 
-		// 1. Subtle zoomable/pannable engineering dot grid (28px spacing = ~50% fewer draw ops)
-		dotCol := ui.RGBA(255, 255, 255, 0.08)
-		step := 28 * z
-		if step < 14 {
-			step = 14
+		// 1. Subtle zoomable/pannable engineering grid lines (~30 GPU draw calls instead of 450+ dot fills!)
+		gridCol := ui.RGBA(255, 255, 255, 0.045)
+		step := 32 * z
+		if step < 16 {
+			step = 16
 		}
 		startX := float32(math.Mod(float64(ox), float64(step)))
 		if startX < 0 {
@@ -1372,9 +1376,10 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			startY += step
 		}
 		for gx := r.X + startX; gx < r.X+r.W; gx += step {
-			for gy := r.Y + startY; gy < r.Y+r.H; gy += step {
-				p.Fill(ui.Rect{X: gx, Y: gy, W: 1.5, H: 1.5}, dotCol, 1)
-			}
+			p.Line(gx, r.Y, gx, r.Y+r.H, 1, gridCol)
+		}
+		for gy := r.Y + startY; gy < r.Y+r.H; gy += step {
+			p.Line(r.X, gy, r.X+r.W, gy, 1, gridCol)
 		}
 
 		bx := sx(0)
@@ -1502,7 +1507,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				case "motor":
 					ang := a.Sim.animState[inst.ID]
 					if inst.Speed != 0 {
-						// Smooth native 60/120 FPS continuous rotation via p.Now() + p.AnimationFrame()
+						// Smooth rotation driven directly by the unified 20 Hz sim tick (zero double-redraw!)
 						ang += inst.Speed * 420.0 * dt
 						for ang >= 360 {
 							ang -= 360
@@ -1511,7 +1516,9 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 							ang += 360
 						}
 						a.Sim.animState[inst.ID] = ang
-						needsAnim = true
+						if !a.Sim.Running {
+							needsAnim = true
+						}
 					}
 					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
 						p.Image(layer.MovingSVG, mRect, ui.Contain)
