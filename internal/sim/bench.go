@@ -19,15 +19,16 @@ type PartPinDef struct {
 	Kind string  `json:"kind"` // "io", "vcc", "gnd", "analog", "i2c", "spi"
 }
 
-// PartSpec defines a component type available in the 2D workbench palette.
+// PartSpec defines a component type available in the 2D workbench palette (loaded from Lioslab's official catalog).
 type PartSpec struct {
-	Type         string
-	Name         string
-	Category     string // "Output", "Input", "Display", "Sensor", "Passive"
-	Width        float32
-	Height       float32
-	Pins         []PartPinDef
-	DefaultProps map[string]string
+	Type         string            `json:"type"`
+	Name         string            `json:"name"`
+	Category     string            `json:"category"`
+	Width        float32           `json:"width"`
+	Height       float32           `json:"height"`
+	SVG          string            `json:"svg"`
+	Pins         []PartPinDef      `json:"pins"`
+	DefaultProps map[string]string `json:"defaultProps"`
 }
 
 // PartInstance is one placed component on the 2D workbench (saved in lioslab.json).
@@ -61,148 +62,24 @@ type Diagram struct {
 	Wires   []Wire          `json:"wires"`
 }
 
-// PartCatalog returns all 2D electronic components users can add & wire on the workbench.
+// PartCatalog returns all 115 official Lioslab 2D components with their exact SVG artwork & pin layouts.
 func PartCatalog() []PartSpec {
-	return []PartSpec{
-		{
-			Type: "led", Name: "LED", Category: "Output", Width: 56, Height: 64,
-			Pins: []PartPinDef{
-				{Name: "A", X: 18, Y: 58, Kind: "io"},
-				{Name: "C", X: 38, Y: 58, Kind: "gnd"},
-			},
-			DefaultProps: map[string]string{"color": "green"},
-		},
-		{
-			Type: "rgb-led", Name: "RGB LED", Category: "Output", Width: 76, Height: 66,
-			Pins: []PartPinDef{
-				{Name: "R", X: 14, Y: 60, Kind: "io"},
-				{Name: "G", X: 30, Y: 60, Kind: "io"},
-				{Name: "B", X: 46, Y: 60, Kind: "io"},
-				{Name: "COM", X: 62, Y: 60, Kind: "gnd"},
-			},
-			DefaultProps: map[string]string{"common": "cathode"},
-		},
-		{
-			Type: "button", Name: "Push Button", Category: "Input", Width: 64, Height: 62,
-			Pins: []PartPinDef{
-				{Name: "1", X: 18, Y: 56, Kind: "io"},
-				{Name: "2", X: 46, Y: 56, Kind: "gnd"},
-			},
-			DefaultProps: map[string]string{"color": "blue"},
-		},
-		{
-			Type: "switch", Name: "Slide Switch", Category: "Input", Width: 68, Height: 56,
-			Pins: []PartPinDef{
-				{Name: "1", X: 20, Y: 50, Kind: "io"},
-				{Name: "2", X: 48, Y: 50, Kind: "gnd"},
-			},
-		},
-		{
-			Type: "potentiometer", Name: "Potentiometer", Category: "Input", Width: 74, Height: 70,
-			Pins: []PartPinDef{
-				{Name: "VCC", X: 16, Y: 64, Kind: "vcc"},
-				{Name: "SIG", X: 37, Y: 64, Kind: "analog"},
-				{Name: "GND", X: 58, Y: 64, Kind: "gnd"},
-			},
-			DefaultProps: map[string]string{"ohms": "10k"},
-		},
-		{
-			Type: "resistor", Name: "Resistor", Category: "Passive", Width: 74, Height: 42,
-			Pins: []PartPinDef{
-				{Name: "1", X: 10, Y: 21, Kind: "io"},
-				{Name: "2", X: 64, Y: 21, Kind: "io"},
-			},
-			DefaultProps: map[string]string{"ohms": "220"},
-		},
-		{
-			Type: "buzzer", Name: "Piezo Buzzer", Category: "Output", Width: 64, Height: 64,
-			Pins: []PartPinDef{
-				{Name: "+", X: 20, Y: 58, Kind: "io"},
-				{Name: "-", X: 44, Y: 58, Kind: "gnd"},
-			},
-		},
-		{
-			Type: "ssd1306", Name: "SSD1306 OLED (128×64)", Category: "Display", Width: 152, Height: 102,
-			Pins: []PartPinDef{
-				{Name: "GND", X: 26, Y: 96, Kind: "gnd"},
-				{Name: "VCC", X: 58, Y: 96, Kind: "vcc"},
-				{Name: "SCL", X: 94, Y: 96, Kind: "i2c"},
-				{Name: "SDA", X: 126, Y: 96, Kind: "i2c"},
-			},
-			DefaultProps: map[string]string{"addr": "0x3C"},
-		},
-		{
-			Type: "st7789", Name: "ST7789 SPI TFT (240×240)", Category: "Display", Width: 160, Height: 178,
-			Pins: []PartPinDef{
-				{Name: "GND", X: 16, Y: 172, Kind: "gnd"},
-				{Name: "VCC", X: 40, Y: 172, Kind: "vcc"},
-				{Name: "SCK", X: 66, Y: 172, Kind: "spi"},
-				{Name: "MOSI", X: 94, Y: 172, Kind: "spi"},
-				{Name: "DC", X: 120, Y: 172, Kind: "io"},
-				{Name: "CS", X: 144, Y: 172, Kind: "spi"},
-			},
-		},
-		{
-			Type: "servo", Name: "Micro Servo SG90", Category: "Output", Width: 82, Height: 66,
-			Pins: []PartPinDef{
-				{Name: "PWM", X: 18, Y: 60, Kind: "io"},
-				{Name: "VCC", X: 41, Y: 60, Kind: "vcc"},
-				{Name: "GND", X: 64, Y: 60, Kind: "gnd"},
-			},
-		},
-		{
-			Type: "hcsr04", Name: "HC-SR04 Ultrasonic", Category: "Sensor", Width: 96, Height: 64,
-			Pins: []PartPinDef{
-				{Name: "VCC", X: 16, Y: 58, Kind: "vcc"},
-				{Name: "TRIG", X: 38, Y: 58, Kind: "io"},
-				{Name: "ECHO", X: 60, Y: 58, Kind: "io"},
-				{Name: "GND", X: 82, Y: 58, Kind: "gnd"},
-			},
-		},
-		{
-			Type: "dht22", Name: "DHT22 Temp/Humidity", Category: "Sensor", Width: 76, Height: 70,
-			Pins: []PartPinDef{
-				{Name: "VCC", X: 16, Y: 64, Kind: "vcc"},
-				{Name: "DATA", X: 38, Y: 64, Kind: "io"},
-				{Name: "GND", X: 60, Y: 64, Kind: "gnd"},
-			},
-		},
-		{
-			Type: "lcd1602", Name: "LCD 16×2 (I2C)", Category: "Display", Width: 164, Height: 76,
-			Pins: []PartPinDef{
-				{Name: "GND", X: 24, Y: 70, Kind: "gnd"},
-				{Name: "VCC", X: 60, Y: 70, Kind: "vcc"},
-				{Name: "SDA", X: 100, Y: 70, Kind: "i2c"},
-				{Name: "SCL", X: 136, Y: 70, Kind: "i2c"},
-			},
-			DefaultProps: map[string]string{"addr": "0x27", "line1": "lioside LCD 16x2", "line2": "I2C 0x27 Ready"},
-		},
-		{
-			Type: "neopixel", Name: "NeoPixel Strip (8 LED)", Category: "Output", Width: 148, Height: 54,
-			Pins: []PartPinDef{
-				{Name: "GND", X: 26, Y: 48, Kind: "gnd"},
-				{Name: "DIN", X: 74, Y: 48, Kind: "io"},
-				{Name: "VCC", X: 122, Y: 48, Kind: "vcc"},
-			},
-			DefaultProps: map[string]string{"count": "8"},
-		},
-		{
-			Type: "bme280", Name: "BME280 Pressure/Temp", Category: "Sensor", Width: 88, Height: 68,
-			Pins: []PartPinDef{
-				{Name: "VCC", X: 14, Y: 62, Kind: "vcc"},
-				{Name: "GND", X: 34, Y: 62, Kind: "gnd"},
-				{Name: "SCL", X: 54, Y: 62, Kind: "i2c"},
-				{Name: "SDA", X: 74, Y: 62, Kind: "i2c"},
-			},
-			DefaultProps: map[string]string{"addr": "0x76"},
-		},
-	}
+	return loadCatalog().Parts
 }
 
-// PartSpecByType returns the catalog entry for partType.
+// PartSpecByType returns the catalog entry for partType (handling convenient aliases).
 func PartSpecByType(partType string) (PartSpec, bool) {
+	t := strings.ToLower(strings.TrimSpace(partType))
+	aliases := map[string]string{
+		"switch":   "slide-switch",
+		"hcsr04":   "hc-sr04",
+		"neopixel": "ws2812",
+	}
+	if a, ok := aliases[t]; ok {
+		t = a
+	}
 	for _, s := range PartCatalog() {
-		if s.Type == partType {
+		if s.Type == t {
 			return s, true
 		}
 	}
@@ -214,7 +91,22 @@ func DefaultDiagram(boardID string) *Diagram {
 	b := BoardByID(boardID)
 	ledPin := b.LEDName
 	if ledPin == "" {
-		ledPin = "D13"
+		// Pick first IO pin if board has no dedicated onboard LED
+		for _, p := range b.Pins {
+			if p.Kind == PinIO {
+				ledPin = p.Name
+				break
+			}
+		}
+	}
+	gndPin := "GND"
+	if _, ok := b.FindPin("GND"); !ok {
+		for _, p := range b.Pins {
+			if p.Kind == PinGND {
+				gndPin = p.Name
+				break
+			}
+		}
 	}
 	return &Diagram{
 		Version: 1,
@@ -223,15 +115,15 @@ func DefaultDiagram(boardID string) *Diagram {
 			{
 				ID:    "led1",
 				Type:  "led",
-				Label: "Status LED",
-				X:     b.Width + 54,
+				Label: "LED",
+				X:     b.Width + 60,
 				Y:     36,
 				Props: map[string]string{"color": "green"},
 			},
 		},
 		Wires: []Wire{
 			{From: "board." + ledPin, To: "led1.A", Color: "#98c379"},
-			{From: "board.GND", To: "led1.C", Color: "#5c6370"},
+			{From: "board." + gndPin, To: "led1.C", Color: "#6b7280"},
 		},
 	}
 }

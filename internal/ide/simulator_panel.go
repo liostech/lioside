@@ -31,6 +31,7 @@ type SimState struct {
 	VirtualTimeUs float64
 	SelectedPart  string
 	AddModalOpen  bool
+	PartSearch    string
 	InspectorTab  int // 0 = Components & Wiring, 1 = CPU Registers & Breakpoints
 
 	// Direct 2D canvas interaction state (drag-and-drop & click pin-to-pin wiring)
@@ -852,21 +853,22 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		bx := r.X + padX
 		by := r.Y + padY
 
-		// 2. Render Real Lioslab Vector PCB SVG!
+		// 2. Render Exact Official Lioslab Vector PCB SVG (includes real silkscreen, USB, RF shield, antenna, pads!)
 		pcbRect := ui.Rect{X: bx, Y: by, W: bd.Width, H: bd.Height}
-		p.Image(boardSVG, pcbRect, ui.Contain)
-
-		// Board silkscreen title & onboard LED_BUILTIN dynamic glow
-		p.Text(bx+bd.Width*0.28, by+bd.Height*0.44, bd.Name, 9.5, ui.RGBA(240, 244, 250, 0.92))
-		ledLit := b.BuiltInLEDBrightness()
-		ledX := bx + bd.Width - 36
-		ledY := by + 28
-		if ledLit > 0.05 {
-			p.Fill(ui.Rect{X: ledX - 6, Y: ledY - 6, W: 20, H: 20}, ui.RGBA(246, 229, 155, 0.42*ledLit), 10)
-			p.Fill(ui.Rect{X: ledX, Y: ledY, W: 8, H: 8}, ui.RGB(246, 229, 155), 4)
+		if boardSVG != nil {
+			p.Image(boardSVG, pcbRect, ui.Contain)
 		}
 
-		// 3. Live logic rings & pin hover highlights over SVG header pads
+		// Onboard LED_BUILTIN dynamic glow overlay
+		ledLit := b.BuiltInLEDBrightness()
+		if ledLit > 0.05 {
+			ledX := bx + bd.Width - 28
+			ledY := by + 26
+			p.Fill(ui.Rect{X: ledX - 6, Y: ledY - 6, W: 18, H: 18}, ui.RGBA(246, 229, 155, 0.45*ledLit), 9)
+			p.Fill(ui.Rect{X: ledX, Y: ledY, W: 6, H: 6}, ui.RGB(246, 229, 155), 3)
+		}
+
+		// 3. Live logic rings & interactive pin hover highlights over exact Lioslab SVG pads
 		for _, bp := range bd.Pins {
 			px, py := bx+bp.X, by+bp.Y
 			termID := "board." + bp.Name
@@ -877,15 +879,6 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			} else if bp.Pad >= 0 && bp.Pad < len(b.PinSnap) && b.PinSnap[bp.Pad].Level == sim.LevelHigh {
 				p.Stroke(ui.Rect{X: px - 5.5, Y: py - 5.5, W: 11, H: 11}, Colors.Success, 5.5, 1.4)
 			}
-			lblX, lblY := px-6, py+6
-			if bp.Side == "bottom" {
-				lblY = py - 14
-			} else if bp.Side == "left" {
-				lblX, lblY = px+7, py-5
-			} else if bp.Side == "right" {
-				lblX, lblY = px-34, py-5
-			}
-			p.Text(lblX, lblY, bp.Name, 8, ui.RGBA(230, 236, 244, 0.88))
 		}
 
 		// 4. Draw Lioslab Obstacle-Aware Orthogonal Routed Wires (with selection/hover glow)
@@ -1333,17 +1326,27 @@ func (a *App) renderAddSimComponentDialog(c *ui.Context) {
 			Shadow(0, 14, 36, 0, ui.RGBA(0, 0, 0, 0.55)).
 			Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "Add 2D Simulator Component").FontSize(14).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					ui.Text(c, fmt.Sprintf("Add Lioslab Component (%d parts)", len(sim.PartCatalog()))).FontSize(14).FontWeight(600).TextColor(Colors.Text).Grow(1)
 					if zedIconBtn(c, icClose, "Close", false).Clicked() {
 						a.Sim.AddModalOpen = false
 					}
 				})
-				ui.Scroll(c).FillWidth().MaxHeight(420).Children(func() {
-					ui.Column(c).FillWidth().Gap(6).Children(func() {
+				ui.TextInput(c, &a.Sim.PartSearch).Placeholder("Search LED, button, OLED, TFT, breadboard, servo, sensor…").FillWidth()
+				q := strings.ToLower(strings.TrimSpace(a.Sim.PartSearch))
+				ui.Scroll(c).FillWidth().MaxHeight(390).Children(func() {
+					ui.Column(c).FillWidth().Gap(5).Children(func() {
+						shown := 0
 						for _, spec := range sim.PartCatalog() {
 							sp := spec
+							if q != "" && !strings.Contains(strings.ToLower(sp.Name+" "+sp.Type+" "+sp.Category), q) {
+								continue
+							}
+							shown++
+							if shown > 50 {
+								break
+							}
 							row := ui.ButtonBase(c).
-								FillWidth().Padding(8, 10).Gap(8).Radius(5).
+								FillWidth().Padding(7, 10).Gap(8).Radius(5).
 								Background(Colors.Surface).Border(1, Colors.BorderSub).
 								AlignItems(ui.Center).Cursor(ui.CursorPointer)
 							if row.Hovered() {
@@ -1356,7 +1359,11 @@ func (a *App) renderAddSimComponentDialog(c *ui.Context) {
 									for _, pp := range sp.Pins {
 										pinNames = append(pinNames, pp.Name)
 									}
-									ui.Text(c, fmt.Sprintf("%s · Pins: %s", sp.Category, strings.Join(pinNames, ", "))).
+									pinSummary := strings.Join(pinNames, ", ")
+									if len(pinSummary) > 48 {
+										pinSummary = pinSummary[:48] + "…"
+									}
+									ui.Text(c, fmt.Sprintf("%s · %s · %s", sp.Category, sp.Type, pinSummary)).
 										Font("monospace").FontSize(10).TextColor(Colors.TextDim)
 								})
 								ui.Text(c, "+ Add").FontSize(11).FontWeight(500).TextColor(Colors.Accent)
