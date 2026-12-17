@@ -935,7 +935,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				if inst.Pressed {
 					p.Fill(ui.Rect{X: cr.X + 23, Y: cr.Y + 19, W: 18, H: 18}, Colors.Warning, 9)
 				}
-			case "switch":
+			case "slide-switch", "switch":
 				knobX := cr.X + 18
 				knobCol := Colors.TextMuted
 				if inst.Pressed {
@@ -963,7 +963,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				if inst.ActiveHz > 0 {
 					p.Stroke(ui.Rect{X: cr.X + 6, Y: cr.Y + 2, W: 52, H: 52}, Colors.Warning, 26, 1.8)
 				}
-			case "hcsr04":
+			case "hc-sr04", "hcsr04":
 				p.Text(cr.X+28, cr.Y+42, fmt.Sprintf("%.0fcm", inst.Value), 9, Colors.Warning)
 			case "dht22":
 				p.Text(cr.X+16, cr.Y+42, fmt.Sprintf("%.1f°C", inst.Value), 9, ui.RGB(28, 34, 44))
@@ -972,7 +972,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			case "lcd1602":
 				p.Text(cr.X+18, cr.Y+23, inst.Props["line1"], 9.5, ui.RGB(18, 36, 16))
 				p.Text(cr.X+18, cr.Y+37, inst.Props["line2"], 9.5, ui.RGB(18, 36, 16))
-			case "neopixel":
+			case "ws2812", "neopixel":
 				if inst.Brightness > 0.05 {
 					palette := []ui.Color{Colors.Danger, Colors.Warning, Colors.Success, Colors.Accent, Colors.Purple}
 					for i := 0; i < 8; i++ {
@@ -1232,7 +1232,7 @@ func (a *App) renderSimInspector(c *ui.Context, b *sim.Bench, d *sim.Diagram) {
 
 					// Interactive controls by part type
 					switch sel.Type {
-					case "button", "switch":
+					case "button", "slide-switch", "switch":
 						lbl := "Press / Latch ON"
 						if sel.Pressed {
 							lbl = "Release (Active ON)"
@@ -1246,7 +1246,7 @@ func (a *App) renderSimInspector(c *ui.Context, b *sim.Bench, d *sim.Diagram) {
 						if ui.Slider(c, &val, 0, 100).FillWidth().Changed() {
 							sel.Value = float32(val)
 						}
-					case "hcsr04":
+					case "hc-sr04", "hcsr04":
 						val := float64(sel.Value)
 						ui.Text(c, fmt.Sprintf("Distance: %.0f cm", sel.Value)).FontSize(11).TextColor(Colors.TextMuted)
 						if ui.Slider(c, &val, 2, 400).FillWidth().Changed() {
