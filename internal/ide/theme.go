@@ -200,26 +200,34 @@ func zedSelect(c *ui.Context, selected *string, options []string, icon *ui.SVG, 
 			Radius(6).
 			Background(Colors.Surface).
 			Border(1, Colors.Border).
-			Shadow(0, 6, 18, 0, ui.RGBA(0, 0, 0, 0.42))
-		for _, opt := range options {
-			val := opt
-			item := sel.Item(val).
-				FillWidth().
-				Padding(4, 8).
-				Radius(4).
-				Gap(6).
-				AlignItems(ui.Center).
-				Cursor(ui.CursorPointer)
-			fg := Colors.Text
-			if item.Hovered() || val == *selected {
-				item.Background(Colors.Selected)
+			Shadow(0, 6, 18, 0, ui.RGBA(0, 0, 0, 0.42)).
+			Clip()
+		renderItems := func() {
+			for _, opt := range options {
+				val := opt
+				item := sel.Item(val).
+					FillWidth().
+					Padding(4, 8).
+					Radius(4).
+					Gap(6).
+					AlignItems(ui.Center).
+					Cursor(ui.CursorPointer)
+				fg := Colors.Text
+				if item.Hovered() || val == *selected {
+					item.Background(Colors.Selected)
+				}
+				if val == *selected {
+					fg = Colors.Accent
+				}
+				item.Children(func() {
+					ui.Text(c, val).FontSize(11.5).TextColor(fg).NoWrap()
+				})
 			}
-			if val == *selected {
-				fg = Colors.Accent
-			}
-			item.Children(func() {
-				ui.Text(c, val).FontSize(11.5).TextColor(fg).NoWrap()
-			})
+		}
+		if len(options) > 9 {
+			ui.Scroll(c).FillWidth().Height(248).Clip().Children(renderItems)
+		} else {
+			renderItems()
 		}
 	})
 	return sel.Trigger

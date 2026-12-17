@@ -35,20 +35,24 @@ func (a *App) IsSimulatorPort() bool {
 
 // SimState manages the Lioslab Rust->WASM 2D Workbench Simulator inside lioside.
 type SimState struct {
-	mu            sync.Mutex
-	Cache         *sim.AssetCache
-	Bench         *sim.Bench
-	Running       bool
-	Loading       bool
-	Status        string
-	FirmwarePath  string
-	FirmwareMtime time.Time
-	SpeedLabel    string // "0.5x", "1x", "2x", "Max"
-	VirtualTimeUs float64
-	SelectedPart  string
-	AddModalOpen  bool
-	PartSearch    string
-	InspectorTab  int // 0 = Components & Wiring, 1 = CPU Registers & Breakpoints
+	mu               sync.Mutex
+	Cache            *sim.AssetCache
+	Bench            *sim.Bench
+	Running          bool
+	Loading          bool
+	Status           string
+	FirmwarePath     string
+	FirmwareMtime    time.Time
+	SpeedLabel       string // "0.5x", "1x", "2x", "Max"
+	VirtualTimeUs    float64
+	SelectedPart     string
+	AddModalOpen     bool
+	PartSearch       string
+	BoardPickerOpen  bool
+	BoardSearch      string
+	BoardScroll      ui.ScrollState
+	focusBoardPicker bool
+	InspectorTab     int // 0 = Components & Wiring, 1 = CPU Registers & Breakpoints
 
 	// Layout & 2D Viewport Zoom/Pan state
 	Layout     int     // SimLayoutDock, SimLayoutSide, SimLayoutFull
@@ -770,20 +774,8 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 		speedOpts := []string{"0.5x", "1x", "2x", "Max"}
 		zedSelect(c, &a.Sim.SpeedLabel, speedOpts, nil, "Simulation Speed")
 
-		// Board selector (all Lioslab boards)
-		boards := sim.BoardCatalog()
-		boardNames := make([]string, 0, len(boards))
-		nameToID := make(map[string]string, len(boards))
-		curBoardName := b.Board.Name
-		for _, bd := range boards {
-			boardNames = append(boardNames, bd.Name)
-			nameToID[bd.Name] = bd.ID
-		}
-		if zedSelect(c, &curBoardName, boardNames, icCpu, "Change Simulated Board").Changed() {
-			if id, ok := nameToID[curBoardName]; ok {
-				a.SwitchSimBoard(id)
-			}
-		}
+		// Searchable Fixed-Height Board Selector Dropdown (30 official Lioslab boards)
+		a.renderSimBoardPicker(c, b)
 	}
 
 	renderZoomAndLayoutControls := func() {
@@ -892,6 +884,114 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 				a.renderSimInspector(c, b, d, false)
 			})
 		}
+	})
+}
+
+// renderSimBoardPicker renders a fixed-height searchable dropdown for all 30 official Lioslab boards.
+func (a *App) renderSimBoardPicker(c *ui.Context, b *sim.Bench) {
+	trigger := ui.ButtonBase(c).
+		Height(24).Padding(0, 6).Gap(5).Radius(4).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer).
+		Label("Change Simulated Board").
+		Tooltip("Search & Switch Simulated Board (30 Lioslab boards)")
+	if trigger.Hovered() || a.Sim.BoardPickerOpen {
+		trigger.Background(Colors.SurfaceHov)
+	}
+	trigger.Children(func() {
+		ui.Icon(c, icCpu).FontSize(12).TextColor(Colors.TextMuted)
+		ui.Text(c, b.Board.Name).FontSize(11.5).TextColor(Colors.Text).NoWrap()
+		ui.Icon(c, icChevronDown).FontSize(10).TextColor(Colors.TextDim)
+	})
+	if trigger.Clicked() {
+		a.Sim.BoardPickerOpen = !a.Sim.BoardPickerOpen
+		if a.Sim.BoardPickerOpen {
+			a.Sim.BoardSearch = ""
+			a.Sim.BoardScroll.Y = 0
+			a.Sim.focusBoardPicker = true
+		}
+	}
+
+	ui.PopoverBase(c, trigger, &a.Sim.BoardPickerOpen, func(panel ui.Element) {
+		panel.
+			Width(296).
+			Height(316).
+			Padding(8).
+			Gap(6).
+			Radius(8).
+			Background(Colors.Surface).
+			Border(1, Colors.Border).
+			Shadow(0, 10, 28, 0, ui.RGBA(0, 0, 0, 0.52)).
+			Clip().
+			Children(func() {
+				boards := sim.BoardCatalog()
+				q := strings.ToLower(strings.TrimSpace(a.Sim.BoardSearch))
+				filtered := make([]*sim.BoardDef, 0, len(boards))
+				for _, bd := range boards {
+					if q == "" || strings.Contains(strings.ToLower(bd.Name+" "+bd.ID+" "+bd.Family), q) {
+						filtered = append(filtered, bd)
+					}
+				}
+
+				// Search bar row
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+					inp := ui.TextInput(c, &a.Sim.BoardSearch).
+						Placeholder("Search boards (esp32, uno, pico, stm32…)").
+						Grow(1).MinWidth(0)
+					if a.Sim.focusBoardPicker {
+						inp.AutoFocus()
+						a.Sim.focusBoardPicker = false
+					}
+					if inp.Submitted() && len(filtered) > 0 {
+						a.SwitchSimBoard(filtered[0].ID)
+						a.Sim.BoardPickerOpen = false
+						return
+					}
+					ui.Text(c, fmt.Sprintf("%d", len(filtered))).
+						Font("monospace").FontSize(10).TextColor(Colors.TextDim).NoWrap()
+				})
+
+				// Fixed-height scrollable board list (strictly clipped inside the popover)
+				ui.Scroll(c).TrackScroll(&a.Sim.BoardScroll).Grow(1).FillWidth().MinHeight(0).Clip().Children(func() {
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						if len(filtered) == 0 {
+							ui.Box(c).FillWidth().Padding(14, 8).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, fmt.Sprintf("No boards matching %q", a.Sim.BoardSearch)).
+									FontSize(11).TextColor(Colors.TextMuted)
+							})
+							return
+						}
+						for _, bd := range filtered {
+							board := bd
+							active := board.ID == b.Board.ID
+							row := ui.ButtonBase(c).
+								Key(board.ID).
+								FillWidth().
+								Padding(5, 8).
+								Gap(6).
+								Radius(5).
+								AlignItems(ui.Center).
+								Cursor(ui.CursorPointer)
+							fg := Colors.Text
+							if active {
+								row.Background(Colors.Selected)
+								fg = Colors.Accent
+							} else if row.Hovered() {
+								row.Background(Colors.SurfaceHov)
+							}
+							row.Children(func() {
+								ui.Text(c, board.Name).FontSize(11.5).FontWeight(map[bool]int{true: 600, false: 400}[active]).TextColor(fg).Grow(1).NoWrap()
+								ui.Box(c).Padding(1, 5).Radius(3).Background(Colors.Dock).Shrink(0).Children(func() {
+									ui.Text(c, strings.ToUpper(board.Family)).Font("monospace").FontSize(9).TextColor(Colors.TextDim).NoWrap()
+								})
+							})
+							if row.Clicked() {
+								a.SwitchSimBoard(board.ID)
+								a.Sim.BoardPickerOpen = false
+							}
+						}
+					})
+				})
+			})
 	})
 }
 
