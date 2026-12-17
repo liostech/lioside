@@ -4,8 +4,8 @@ import "bytes"
 
 const (
 	snapPageSize   = 16384 // 16 KB pages, matching liostech/lioslab snapshot.ts
-	maxSnapCount   = 12
-	maxSnapBudgetB = 16 << 20 // 16 MB hard cap across all retained snapshots
+	maxSnapCount   = 8
+	maxSnapBudgetB = 8 << 20 // 8 MB hard cap across all retained snapshots
 )
 
 // Shared sentinel slices for uniform 0x00 and 0xFF (erased flash) pages — zero allocation per page.

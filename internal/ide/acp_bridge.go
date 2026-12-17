@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/ui/markdown"
+
 	"github.com/liostech/lioside/internal/acp"
 	"github.com/liostech/lioside/internal/pio"
 	"github.com/liostech/lioside/internal/serial"
@@ -76,6 +78,9 @@ type AgentState struct {
 
 	// Embedded loopback MCP server exposing PIO/Serial/Simulator tools to ACP agents
 	MCPServer *acp.MCPServer
+
+	// Shared MyGo Markdown renderer options (cached across frames for zero-flicker streaming)
+	MarkdownOpts *markdown.Options
 
 	// Managed ACP terminals
 	termMu sync.Mutex
@@ -231,6 +236,20 @@ func (a *App) CancelAgentTurn() {
 	}
 	a.Agent.Streaming = false
 	a.Agent.StatusText = "Cancelled"
+	if cur := a.currentAgentReply(); cur != nil {
+		finalizeMessageToolCalls(cur, "cancelled")
+	}
+}
+
+func finalizeMessageToolCalls(msg *AgentMessage, finalStatus string) {
+	if msg == nil {
+		return
+	}
+	for _, tc := range msg.ToolCalls {
+		if tc.Status == "" || tc.Status == "in_progress" || tc.Status == "pending" {
+			tc.Status = finalStatus
+		}
+	}
 }
 
 // FetchGatewayModelsAsync queries GET /v1/models on the configured LiteLLM / OpenAI-compatible gateway.
@@ -349,6 +368,7 @@ func (a *App) SendAgentPrompt() {
 			a.Agent.Streaming = false
 			a.Agent.PendingPerm = nil
 			if err != nil {
+				finalizeMessageToolCalls(replyMsg, "failed")
 				if replyMsg.Text == "" {
 					replyMsg.Role = "error"
 					replyMsg.Text = err.Error()
@@ -359,8 +379,10 @@ func (a *App) SendAgentPrompt() {
 				return
 			}
 			if reason == "cancelled" {
+				finalizeMessageToolCalls(replyMsg, "cancelled")
 				a.Agent.StatusText = "Cancelled"
 			} else {
+				finalizeMessageToolCalls(replyMsg, "completed")
 				a.Agent.StatusText = "Ready · " + sess.AgentName()
 			}
 		})

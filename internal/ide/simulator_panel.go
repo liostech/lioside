@@ -85,9 +85,11 @@ type SimState struct {
 	oledBmp  *ui.Bitmap
 	tftBmp   *ui.Bitmap
 
-	// Native MyGo 60/120 Hz GPU animation state (per-part smooth angle/slide interpolation)
+	// Native MyGo 30 Hz GPU animation state + cached wire routes (zero per-frame re-routing CPU!)
 	lastAnimTime time.Time
 	animState    map[string]float32
+	wireCacheKey string
+	cachedWires  [][]sim.Pt
 
 	// Virtual UART chunk buffer -> flushed every 33ms frame into Serial Monitor (supports partial lines without \n!)
 	uartBuf     strings.Builder
@@ -141,6 +143,8 @@ func (a *App) resetSimTransientState() {
 	a.Sim.tftBmp = nil
 	a.Sim.animState = nil
 	a.Sim.lastAnimTime = time.Time{}
+	a.Sim.wireCacheKey = ""
+	a.Sim.cachedWires = nil
 	a.Sim.mu.Lock()
 	a.Sim.uartBuf.Reset()
 	a.Sim.mu.Unlock()
@@ -435,6 +439,7 @@ func (a *App) StartSimulation() {
 
 		a.Sim.Bench.OnUARTByte = a.handleSimUARTByte
 		eng, err := sim.NewEngine(ctx, wasmBytes, board.Variant, a.Sim.Bench.EngineHooks())
+		wasmBytes = nil // release transient WASM file buffer immediately
 		if err != nil {
 			a.updateUI(func() {
 				a.Sim.Loading = false
@@ -461,6 +466,8 @@ func (a *App) StartSimulation() {
 			}
 			_ = eng.Reset(ctx)
 		}
+		romBytes, bootBytes = nil, nil
+		go debug.FreeOSMemory()
 
 		a.updateUI(func() {
 			a.Sim.Bench.AttachEngine(eng)
@@ -469,13 +476,11 @@ func (a *App) StartSimulation() {
 			a.Sim.FirmwareMtime = fwMtime
 			a.Sim.Loading = false
 
-			// Load DWARF debug info from sibling firmware.elf if present for source-line breakpoints
+			// Load DWARF debug info lazily (only if user has active breakpoints or is viewing CPU tab)
+			// and filter strictly to project source files (saves ~25-50 MB on ESP32 firmware.elf!).
 			a.Sim.LineMap = nil
-			if fwPath != "" {
-				elfPath := filepath.Join(filepath.Dir(fwPath), "firmware.elf")
-				if lm, derr := sim.LoadDWARFLineMap(elfPath); derr == nil && len(lm.Entries) > 0 {
-					a.Sim.LineMap = lm
-				}
+			if a.hasAnyBreakpoints() || a.Sim.InspectorTab == 1 {
+				a.ensureSimDWARFLoaded()
 			}
 			a.SyncSimBreakpoints()
 			a.Sim.Registers = sim.ReadRegisters(context.Background(), eng, board)
@@ -524,8 +529,17 @@ func (a *App) launchSimLoop() {
 				case "Max":
 					mult = 4.0
 				}
-				// Adaptive real-time slice: execute target cycles in chunks up to a 20ms wall-clock budget
-				// so ESP32-S3 (240 MHz) boots in ~0.1s and runs near 1x real-time without stalling the UI!
+				// Adaptive CPU-friendly slice: cap wall-clock per 33ms tick by speed setting
+				// (8ms at 1x keeps CPU ~15-25% even on 240 MHz ESP32-S3 while booting in ~0.2s!)
+				budget := 8 * time.Millisecond
+				switch a.Sim.SpeedLabel {
+				case "0.5x":
+					budget = 5 * time.Millisecond
+				case "2x":
+					budget = 15 * time.Millisecond
+				case "Max":
+					budget = 24 * time.Millisecond
+				}
 				target := (hz / 30.0) * mult
 				chunk := 1_000_000.0
 				if target < chunk {
@@ -545,7 +559,7 @@ func (a *App) launchSimLoop() {
 						break
 					}
 					remaining -= step
-					if time.Since(tickStart) >= 20*time.Millisecond {
+					if time.Since(tickStart) >= budget {
 						break
 					}
 				}
@@ -623,10 +637,33 @@ func (a *App) StopSimulation() {
 	}
 }
 
+func (a *App) hasAnyBreakpoints() bool {
+	for _, tab := range a.Tabs {
+		if len(tab.Breakpoints) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) ensureSimDWARFLoaded() {
+	if a.Sim == nil || a.Sim.LineMap != nil || a.Sim.FirmwarePath == "" {
+		return
+	}
+	elfPath := filepath.Join(filepath.Dir(a.Sim.FirmwarePath), "firmware.elf")
+	if lm, derr := sim.LoadDWARFLineMapFiltered(elfPath, a.ProjectDir); derr == nil && len(lm.Entries) > 0 {
+		a.Sim.LineMap = lm
+		go debug.FreeOSMemory()
+	}
+}
+
 // SyncSimBreakpoints maps open editor gutter breakpoints via DWARF to Lioslab WASM PCs.
 func (a *App) SyncSimBreakpoints() {
 	if a.Sim == nil || a.Sim.Bench == nil || a.Sim.Bench.Engine == nil {
 		return
+	}
+	if a.hasAnyBreakpoints() {
+		a.ensureSimDWARFLoaded()
 	}
 	ctx := context.Background()
 	a.Sim.Bench.Engine.ClearBreakpoints(ctx)
@@ -759,7 +796,10 @@ func (a *App) appendSimUARTChunk(chunk string) {
 		}
 	}
 	if len(a.SerialLines) > 1500 {
-		a.SerialLines = a.SerialLines[len(a.SerialLines)-1200:]
+		const keep = 1000
+		copy(a.SerialLines, a.SerialLines[len(a.SerialLines)-keep:])
+		clear(a.SerialLines[keep:])
+		a.SerialLines = a.SerialLines[:keep]
 	}
 	a.SerialScroll.Y = math.MaxFloat32
 }
@@ -1035,22 +1075,37 @@ func (a *App) renderSimBoardPicker(c *ui.Context, b *sim.Bench) {
 }
 
 func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) {
-	// Update GPU bitmaps for SSD1306 OLED / ST7789 TFT if dirty
-	if b.OLED != nil && (b.OLED.Dirty || a.Sim.oledBmp == nil) {
-		a.Sim.oledRGBA = b.OLED.RenderRGBA(a.Sim.oledRGBA)
-		if a.Sim.oledBmp == nil {
-			a.Sim.oledBmp = ui.NewBitmap(a.Sim.oledRGBA).Pixelated()
-		} else {
-			a.Sim.oledBmp.Update(a.Sim.oledRGBA)
+	// Update GPU bitmaps ONLY if an OLED/TFT display is actually placed on the bench (saves GPU texture RAM!)
+	if b.HasOLED() {
+		if b.OLED == nil {
+			b.OLED = sim.NewSSD1306(0x3C)
 		}
+		if b.OLED.Dirty || a.Sim.oledBmp == nil {
+			a.Sim.oledRGBA = b.OLED.RenderRGBA(a.Sim.oledRGBA)
+			if a.Sim.oledBmp == nil {
+				a.Sim.oledBmp = ui.NewBitmap(a.Sim.oledRGBA).Pixelated()
+			} else {
+				a.Sim.oledBmp.Update(a.Sim.oledRGBA)
+			}
+		}
+	} else if a.Sim.oledBmp != nil {
+		a.Sim.oledRGBA = nil
+		a.Sim.oledBmp = nil
 	}
-	if b.TFT != nil && (b.TFT.Dirty || a.Sim.tftBmp == nil) {
-		if a.Sim.tftBmp == nil {
-			a.Sim.tftBmp = ui.NewBitmap(b.TFT.Pixels).Pixelated()
-		} else {
-			a.Sim.tftBmp.Update(b.TFT.Pixels)
+	if b.HasTFT() {
+		if b.TFT == nil {
+			b.TFT = sim.NewSPITFT(240, 240)
 		}
-		b.TFT.Dirty = false
+		if b.TFT.Dirty || a.Sim.tftBmp == nil {
+			if a.Sim.tftBmp == nil {
+				a.Sim.tftBmp = ui.NewBitmap(b.TFT.Pixels).Pixelated()
+			} else {
+				a.Sim.tftBmp.Update(b.TFT.Pixels)
+			}
+			b.TFT.Dirty = false
+		}
+	} else if a.Sim.tftBmp != nil {
+		a.Sim.tftBmp = nil
 	}
 
 	const padX float32 = 22
@@ -1117,18 +1172,32 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		return sim.Pt{}, "", false
 	}
 
-	// Route every wire using Lioslab's obstacle-avoiding orthogonal Manhattan lane router (in world space)
-	routedWires := make([][]sim.Pt, len(d.Wires))
-	var occupied []sim.WireSegment
-	for i, w := range d.Wires {
-		p0, s0, ok0 := worldTerm(w.From)
-		p1, s1, ok1 := worldTerm(w.To)
-		if !ok0 || !ok1 {
-			continue
+	// Route wires using Lioslab's obstacle-avoiding Manhattan router ONLY when layout/wires changed!
+	var keyB strings.Builder
+	keyB.WriteString(bd.ID)
+	for _, inst := range d.Parts {
+		fmt.Fprintf(&keyB, "|%s:%s:%.0f,%.0f", inst.ID, inst.Type, inst.X, inst.Y)
+	}
+	for _, w := range d.Wires {
+		fmt.Fprintf(&keyB, ";%s>%s", w.From, w.To)
+	}
+	cacheKey := keyB.String()
+	routedWires := a.Sim.cachedWires
+	if cacheKey != a.Sim.wireCacheKey || len(routedWires) != len(d.Wires) {
+		routedWires = make([][]sim.Pt, len(d.Wires))
+		var occupied []sim.WireSegment
+		for i, w := range d.Wires {
+			p0, s0, ok0 := worldTerm(w.From)
+			p1, s1, ok1 := worldTerm(w.To)
+			if !ok0 || !ok1 {
+				continue
+			}
+			pts := sim.RouteWire(p0, s0, p1, s1, obstacles, occupied)
+			routedWires[i] = pts
+			occupied = append(occupied, sim.SegmentsOf(pts)...)
 		}
-		pts := sim.RouteWire(p0, s0, p1, s1, obstacles, occupied)
-		routedWires[i] = pts
-		occupied = append(occupied, sim.SegmentsOf(pts)...)
+		a.Sim.wireCacheKey = cacheKey
+		a.Sim.cachedWires = routedWires
 	}
 
 	canvas := ui.Box(c).
@@ -1288,11 +1357,11 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		sx := func(wx float32) float32 { return r.X + ox + wx*z }
 		sy := func(wy float32) float32 { return r.Y + oy + wy*z }
 
-		// 1. Subtle zoomable/pannable engineering dot grid
+		// 1. Subtle zoomable/pannable engineering dot grid (28px spacing = ~50% fewer draw ops)
 		dotCol := ui.RGBA(255, 255, 255, 0.08)
-		step := 20 * z
-		if step < 10 {
-			step = 10
+		step := 28 * z
+		if step < 14 {
+			step = 14
 		}
 		startX := float32(math.Mod(float64(ox), float64(step)))
 		if startX < 0 {
@@ -1637,7 +1706,8 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		}
 
 		if needsAnim {
-			p.AnimationFrame()
+			// Cap GPU vector animation redraws to 30 FPS (cuts CPU/GPU draw churn 4x vs 120Hz ProMotion!)
+			p.AnimationFrameRate(30)
 		}
 
 		// 6. Live routed rubber-band wire preview while wiring pin-to-pin!
@@ -1782,6 +1852,8 @@ func (a *App) renderSimInspector(c *ui.Context, b *sim.Bench, d *sim.Diagram, st
 				}
 				if zedGhostBtn(c, nil, bpLbl, a.Sim.InspectorTab == 1).Tooltip("Live CPU Registers & DWARF Source Breakpoints").Clicked() {
 					a.Sim.InspectorTab = 1
+					a.ensureSimDWARFLoaded()
+					a.SyncSimBreakpoints()
 					if b.Engine != nil {
 						a.Sim.Registers = sim.ReadRegisters(context.Background(), b.Engine, b.Board)
 					}

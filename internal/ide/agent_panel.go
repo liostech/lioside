@@ -3,11 +3,18 @@ package ide
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/liostech/lioside/internal/acp"
 )
@@ -357,7 +364,7 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 				})
 			}
 
-			// Tool Call rows
+			// Tool Call rows (clipped cleanly so long paths never overflow the resizable panel)
 			for _, tc := range msg.ToolCalls {
 				tcCol := Colors.Accent
 				tcIcon := icTerminal
@@ -370,9 +377,9 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 					tcIcon = icErrorCircle
 				}
 				row := ui.ButtonBase(c).
-					FillWidth().Padding(5, 8).Gap(6).Radius(4).
+					FillWidth().MinWidth(0).Padding(5, 8).Gap(6).Radius(4).
 					Background(Colors.Surface).Border(1, Colors.BorderSub).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Clip()
 				if row.Hovered() {
 					row.Background(Colors.SurfaceHov)
 				}
@@ -386,9 +393,9 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 					if title == "" {
 						title = tc.Kind
 					}
-					ui.Text(c, title).Font("monospace").FontSize(11).TextColor(Colors.Text).NoWrap().Grow(1)
+					ui.Text(c, title).Font("monospace").FontSize(11).TextColor(Colors.Text).NoWrap().Grow(1).MinWidth(0).Clip()
 					if tc.Status != "" {
-						ui.Text(c, tc.Status).FontSize(10).TextColor(tcCol).NoWrap()
+						ui.Text(c, tc.Status).FontSize(10).TextColor(tcCol).NoWrap().Shrink(0)
 					}
 				})
 				if row.Clicked() {
@@ -410,9 +417,10 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 				}
 			}
 
-			// Assistant main response body (splits Markdown fenced code blocks into Copy/Insert cards)
+			// Assistant main response body (native MyGo streaming Markdown renderer with clickable file links & Copy/Insert code blocks)
 			if msg.Text != "" {
-				a.renderAgentMarkdown(c, msg.Text)
+				isStreaming := a.Agent.Streaming && msg == a.currentAgentReply()
+				a.renderAgentMarkdown(c, msg.Text, isStreaming)
 			} else if a.Agent.Streaming && msg == a.currentAgentReply() {
 				ui.Row(c).Gap(6).Padding(4).AlignItems(ui.Center).Children(func() {
 					ui.Spinner(c).FontSize(11).TextColor(Colors.Accent).Label("Waiting for agent")
@@ -690,69 +698,51 @@ func (a *App) renderAgentSettingsDialog(c *ui.Context) {
 	})
 }
 
-type mdSegment struct {
-	isCode bool
-	lang   string
-	text   string
-}
-
-func splitMarkdownFences(raw string) []mdSegment {
-	lines := strings.Split(raw, "\n")
-	var segs []mdSegment
-	var cur strings.Builder
-	inCode := false
-	codeLang := ""
-
-	flush := func() {
-		s := strings.TrimRight(cur.String(), "\n")
-		if strings.TrimSpace(s) != "" {
-			segs = append(segs, mdSegment{isCode: inCode, lang: codeLang, text: s})
-		}
-		cur.Reset()
+func (a *App) ensureAgentMarkdownOpts() *markdown.Options {
+	if a.Agent.MarkdownOpts != nil {
+		return a.Agent.MarkdownOpts
 	}
-
-	for _, ln := range lines {
-		trimmed := strings.TrimSpace(ln)
-		if strings.HasPrefix(trimmed, "```") {
-			flush()
-			if !inCode {
-				inCode = true
-				codeLang = strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
-			} else {
-				inCode = false
-				codeLang = ""
-			}
-			continue
-		}
-		if cur.Len() > 0 {
-			cur.WriteByte('\n')
-		}
-		cur.WriteString(ln)
-	}
-	flush()
-	return segs
-}
-
-func (a *App) renderAgentMarkdown(c *ui.Context, raw string) {
-	segs := splitMarkdownFences(raw)
-	ui.Column(c).FillWidth().Gap(6).Children(func() {
-		for _, seg := range segs {
-			if !seg.isCode {
-				ui.Box(c).FillWidth().Padding(1, 4).Children(func() {
-					ui.Text(c, seg.text).FontSize(12).TextColor(Colors.Text)
-				})
-				continue
-			}
-			codeText := seg.text
-			langLabel := seg.lang
+	opts := &markdown.Options{
+		Theme: &markdown.Theme{
+			FontSize:            12,
+			CodeFont:            a.MonoFont(),
+			LineHeight:          1.48,
+			CodeLineHeight:      1.4,
+			Text:                Colors.Text,
+			Muted:               Colors.TextMuted,
+			Link:                Colors.Accent,
+			Strong:              Colors.Text,
+			StrongWeight:        600,
+			Code:                ui.RGB(229, 192, 123),
+			CodeBackground:      Colors.Surface,
+			CodeSize:            0.9,
+			InlineCodeSize:      0.92,
+			BlockSpacing:        0.55,
+			ItemSpacing:         0.22,
+			QuoteBar:            Colors.Accent,
+			QuoteText:           Colors.TextMuted,
+			Rule:                Colors.Border,
+			CodeBlockBackground: Colors.EditorBg,
+			CodeBlockBorder:     Colors.Border,
+			CodeBlockRadius:     6,
+			CodeBlockPadding:    0.65,
+			TableBorder:         Colors.Border,
+			TableHeader:         Colors.Surface,
+		},
+		OnLink: func(dest string) {
+			a.openMarkdownLink(dest)
+		},
+		CodeBlock: func(c *ui.Context, b *markdown.CodeBlockView) {
+			codeText := b.Code()
+			langLabel := b.Language
 			if langLabel == "" {
 				langLabel = "code"
 			}
-			ui.Column(c).FillWidth().Radius(6).Background(Colors.EditorBg).Border(1, Colors.Border).Children(func() {
+			ui.Column(c).FillWidth().MinWidth(0).Radius(6).Background(Colors.EditorBg).Border(1, Colors.Border).Clip().Children(func() {
 				ui.Row(c).FillWidth().Height(24).Padding(0, 8).Gap(6).AlignItems(ui.Center).
 					Background(Colors.TabBar).BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
 					Children(func() {
-						ui.Text(c, langLabel).Font("monospace").FontSize(10).TextColor(Colors.TextMuted).Grow(1)
+						ui.Text(c, langLabel).Font("monospace").FontSize(10).TextColor(Colors.TextMuted).Grow(1).NoWrap()
 						if zedGhostBtn(c, nil, "Copy", false).Tooltip("Copy code snippet to clipboard").Clicked() {
 							mygo.Clipboard.WriteText(codeText)
 							a.queueToast("Copied Snippet", langLabel+" block copied.", false)
@@ -768,10 +758,75 @@ func (a *App) renderAgentMarkdown(c *ui.Context, raw string) {
 							}
 						}
 					})
-				ui.Box(c).FillWidth().Padding(8, 10).Children(func() {
-					ui.Text(c, codeText).Font(a.MonoFont()).FontSize(11).TextColor(Colors.Text)
+				ui.Box(c).FillWidth().MinWidth(0).Padding(6, 8).Children(func() {
+					b.Body(c)
 				})
 			})
+		},
+	}
+	a.Agent.MarkdownOpts = opts
+	return opts
+}
+
+// openMarkdownLink opens file:// or workspace paths directly inside lioside's editor (with #L line jump!),
+// or opens http(s) URLs in the system browser.
+func (a *App) openMarkdownLink(dest string) {
+	dest = strings.TrimSpace(dest)
+	if dest == "" {
+		return
+	}
+	if strings.HasPrefix(dest, "http://") || strings.HasPrefix(dest, "https://") {
+		go func(u string) {
+			switch runtime.GOOS {
+			case "darwin":
+				_ = exec.Command("open", u).Start()
+			case "linux":
+				_ = exec.Command("xdg-open", u).Start()
+			case "windows":
+				_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
+			}
+		}(dest)
+		return
+	}
+
+	lineNum := 1
+	filePath := dest
+	if strings.HasPrefix(dest, "file://") {
+		if u, err := url.Parse(dest); err == nil {
+			filePath = u.Path
+			if frag := strings.TrimPrefix(u.Fragment, "L"); frag != "" {
+				if idx := strings.IndexAny(frag, "-,"); idx > 0 {
+					frag = frag[:idx]
+				}
+				if n, err := strconv.Atoi(frag); err == nil && n > 0 {
+					lineNum = n
+				}
+			}
+		}
+	} else {
+		// Handle path:line notation (e.g. src/main.cpp:12 or /abs/path/file.h:5)
+		if idx := strings.LastIndex(filePath, ":"); idx > 1 {
+			if n, err := strconv.Atoi(filePath[idx+1:]); err == nil && n > 0 {
+				lineNum = n
+				filePath = filePath[:idx]
+			}
+		}
+		if !filepath.IsAbs(filePath) && a.ProjectDir != "" {
+			filePath = filepath.Join(a.ProjectDir, filePath)
+		}
+	}
+	if st, err := os.Stat(filePath); err == nil && !st.IsDir() {
+		a.OpenFileAt(filePath, lineNum-1, 0)
+	}
+}
+
+func (a *App) renderAgentMarkdown(c *ui.Context, raw string, streaming bool) {
+	opts := a.ensureAgentMarkdownOpts()
+	ui.Box(c).FillWidth().MinWidth(0).Padding(1, 2).Children(func() {
+		if streaming {
+			markdown.Stream(c, raw, opts).FillWidth().MinWidth(0)
+		} else {
+			markdown.View(c, raw, opts).FillWidth().MinWidth(0)
 		}
 	})
 }

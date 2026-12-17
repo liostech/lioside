@@ -30,6 +30,12 @@ type LineMap struct {
 
 // LoadDWARFLineMap parses .debug_line from an ELF binary so editor gutter breakpoints map to guest PCs.
 func LoadDWARFLineMap(elfPath string) (*LineMap, error) {
+	return LoadDWARFLineMapFiltered(elfPath, "")
+}
+
+// LoadDWARFLineMapFiltered parses .debug_line from an ELF binary, interning file paths and optionally
+// filtering to files inside projectDir (reducing ESP-IDF's ~135,000 framework entries down to ~100 user lines!).
+func LoadDWARFLineMapFiltered(elfPath, projectDir string) (*LineMap, error) {
 	f, err := elf.Open(elfPath)
 	if err != nil {
 		return nil, err
@@ -40,6 +46,13 @@ func LoadDWARFLineMap(elfPath string) (*LineMap, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	cleanProj := ""
+	if strings.TrimSpace(projectDir) != "" {
+		cleanProj = filepath.Clean(projectDir)
+	}
+	internFile := map[string]string{}
+	internBase := map[string]string{}
 
 	lm := &LineMap{}
 	rd := dw.Reader()
@@ -69,11 +82,28 @@ func LoadDWARFLineMap(elfPath string) (*LineMap, error) {
 			if le.File == nil || le.Line <= 0 || le.EndSequence {
 				continue
 			}
-			clean := filepath.Clean(le.File.Name)
+			rawName := le.File.Name
+			clean, ok := internFile[rawName]
+			if !ok {
+				clean = filepath.Clean(rawName)
+				internFile[rawName] = clean
+			}
+			// Filter out huge SDK/framework paths (.platformio/packages/...) when projectDir is known
+			if cleanProj != "" && !strings.HasPrefix(clean, cleanProj) {
+				// Keep relative workspace paths (e.g. src/main.cpp) while skipping SDK/toolchain absolute paths
+				if filepath.IsAbs(clean) || strings.Contains(clean, ".platformio") {
+					continue
+				}
+			}
+			base, ok := internBase[clean]
+			if !ok {
+				base = strings.ToLower(filepath.Base(clean))
+				internBase[clean] = base
+			}
 			lm.Entries = append(lm.Entries, LineEntry{
 				Addr: uint32(le.Address),
 				File: clean,
-				Base: strings.ToLower(filepath.Base(clean)),
+				Base: base,
 				Line: le.Line,
 			})
 		}

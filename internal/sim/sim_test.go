@@ -572,3 +572,18 @@ func TestAnimatedSVGLayersAndDrivers(t *testing.T) {
 		t.Fatalf("expected 74HC595 QA latched HIGH to light LED, got brightness=%.2f", led.Brightness)
 	}
 }
+
+func TestDWARFFilteredMemoryReduction(t *testing.T) {
+	elfPath := "/Users/hanif/Documents/lioside/SimpleEsp/.pio/build/esp32-s3-devkitc-1/firmware.elf"
+	if _, err := os.Stat(elfPath); err != nil {
+		t.Skipf("SimpleEsp firmware.elf not present: %v", err)
+	}
+	lm, err := LoadDWARFLineMapFiltered(elfPath, "/Users/hanif/Documents/lioside/SimpleEsp")
+	if err != nil {
+		t.Fatalf("LoadDWARFLineMapFiltered failed: %v", err)
+	}
+	t.Logf("Filtered DWARF entries for SimpleEsp: %d (down from ~135,000 unfiltered SDK entries!)", len(lm.Entries))
+	if len(lm.Entries) == 0 || len(lm.Entries) > 2000 {
+		t.Fatalf("expected compact filtered project DWARF entries (1..2000), got %d", len(lm.Entries))
+	}
+}

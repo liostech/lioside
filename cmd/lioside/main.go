@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -16,6 +17,15 @@ import (
 )
 
 func main() {
+	// Tune Go GC for low-footprint desktop IDE usage (~40% heap growth headroom, 140 MB soft ceiling)
+	// unless the user explicitly overrides via GOGC / GOMEMLIMIT.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(40)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(140 << 20)
+	}
+
 	if len(os.Args) == 3 && os.Args[1] == "--sanitize-cdb" {
 		if err := pio.SanitizeCompileDB(os.Args[2]); err != nil {
 			fmt.Fprintf(os.Stderr, "sanitize compile_commands.json: %v\n", err)

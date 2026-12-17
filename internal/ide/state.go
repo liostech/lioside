@@ -1440,7 +1440,10 @@ func (a *App) handleStreamLine(line string) {
 			a.OutputLines = append(a.OutputLines, l)
 		}
 		if len(a.OutputLines) > 2000 {
-			a.OutputLines = a.OutputLines[len(a.OutputLines)-2000:]
+			const keep = 1500
+			copy(a.OutputLines, a.OutputLines[len(a.OutputLines)-keep:])
+			clear(a.OutputLines[keep:])
+			a.OutputLines = a.OutputLines[:keep]
 		}
 		if hasProg && a.Activity.Active {
 			if prog.Package != "" {
@@ -2111,7 +2114,10 @@ func (a *App) ConnectSerial() {
 				}
 				a.SerialLines = append(a.SerialLines, line)
 				if len(a.SerialLines) > 1500 {
-					a.SerialLines = a.SerialLines[len(a.SerialLines)-1500:]
+					const keep = 1000
+					copy(a.SerialLines, a.SerialLines[len(a.SerialLines)-keep:])
+					clear(a.SerialLines[keep:])
+					a.SerialLines = a.SerialLines[:keep]
 				}
 				a.SerialScroll.Y = math.MaxFloat32
 			})
@@ -2230,7 +2236,10 @@ func (a *App) ToggleDebug() {
 			a.updateUI(func() {
 				a.DebugLines = append(a.DebugLines, line)
 				if len(a.DebugLines) > 1500 {
-					a.DebugLines = a.DebugLines[len(a.DebugLines)-1500:]
+					const keep = 1000
+					copy(a.DebugLines, a.DebugLines[len(a.DebugLines)-keep:])
+					clear(a.DebugLines[keep:])
+					a.DebugLines = a.DebugLines[:keep]
 				}
 				a.DebugScroll.Y = math.MaxFloat32
 			})

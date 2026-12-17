@@ -149,14 +149,14 @@ func Save(path string, st AppState) error {
 
 // Clamp normalizes out-of-range values so corrupted configs never break the UI.
 func (s *AppState) Clamp() {
-	if s.SidebarWidth < 180 || s.SidebarWidth > 480 {
+	if s.SidebarWidth < 170 || s.SidebarWidth > 540 {
 		s.SidebarWidth = 248
 	}
-	if s.BottomHeight < 110 || s.BottomHeight > 560 {
+	if s.BottomHeight < 110 || s.BottomHeight > 600 {
 		s.BottomHeight = 215
 	}
-	if s.AgentPanelWidth < 280 || s.AgentPanelWidth > 680 {
-		s.AgentPanelWidth = 370
+	if s.AgentPanelWidth < 260 || s.AgentPanelWidth > 780 {
+		s.AgentPanelWidth = 380
 	}
 	if s.BottomTab < 0 || s.BottomTab > 5 {
 		s.BottomTab = 0

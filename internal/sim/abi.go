@@ -122,7 +122,8 @@ func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks Engi
 	if len(wasmBytes) == 0 {
 		return nil, errors.New("empty WASM engine bytes")
 	}
-	rt := wazero.NewRuntime(ctx)
+	// Disable WASM DWARF debug info retention in wazero to save compiled metadata RAM
+	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig().WithDebugInfoEnabled(false))
 	e := &Engine{rt: rt, hooks: hooks}
 
 	// Register the 9 flat C ABI host imports in module "env" (matching crates/lio-abi/src/lib.rs).

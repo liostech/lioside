@@ -351,10 +351,35 @@ func NewBench(d *Diagram) *Bench {
 	return &Bench{
 		Diagram:     d,
 		Board:       b,
-		OLED:        NewSSD1306(0x3C),
-		TFT:         NewSPITFT(240, 240),
 		WatchedPins: watched,
 	}
+}
+
+// HasOLED reports whether the active circuit diagram includes an I2C OLED display.
+func (b *Bench) HasOLED() bool {
+	if b == nil || b.Diagram == nil {
+		return false
+	}
+	for _, p := range b.Diagram.Parts {
+		if p.Type == "ssd1306" || p.Type == "sh1106" {
+			return true
+		}
+	}
+	return false
+}
+
+// HasTFT reports whether the active circuit diagram includes an SPI TFT display.
+func (b *Bench) HasTFT() bool {
+	if b == nil || b.Diagram == nil {
+		return false
+	}
+	for _, p := range b.Diagram.Parts {
+		switch p.Type {
+		case "st7789", "st7789-320", "ili9341", "ili9341-touch", "st7735":
+			return true
+		}
+	}
+	return false
 }
 
 // AttachEngine binds a loaded Lioslab WASM Engine and wires its peripheral callbacks into Bench.
@@ -380,6 +405,9 @@ func (b *Bench) EngineHooks() EngineHooks {
 		OnI2C: func(_ uint32, op, data uint32, _ uint64) uint32 {
 			b.mu.Lock()
 			defer b.mu.Unlock()
+			if b.OLED == nil && b.HasOLED() {
+				b.OLED = NewSSD1306(0x3C)
+			}
 			if b.OLED != nil {
 				return b.OLED.HandleI2C(op, data)
 			}
@@ -388,6 +416,9 @@ func (b *Bench) EngineHooks() EngineHooks {
 		OnSPI: func(_ uint32, mosi, bits uint32, _ uint64) uint32 {
 			b.mu.Lock()
 			defer b.mu.Unlock()
+			if b.TFT == nil && b.HasTFT() {
+				b.TFT = NewSPITFT(240, 240)
+			}
 			if b.TFT != nil {
 				dcHigh := b.spiDCIsHighLocked()
 				if bits <= 8 {
@@ -410,8 +441,11 @@ func (b *Bench) EngineHooks() EngineHooks {
 				timeUs := (cycle * 1_000_000) / hz
 				lvl := uint8(state & 1)
 				b.Samples = append(b.Samples, LogicSample{TimeUs: timeUs, Pin: bp.Name, Level: lvl})
-				if len(b.Samples) > 4000 {
-					b.Samples = b.Samples[len(b.Samples)-3000:]
+				if len(b.Samples) > 2000 {
+					const keep = 1200
+					copy(b.Samples, b.Samples[len(b.Samples)-keep:])
+					clear(b.Samples[keep:])
+					b.Samples = b.Samples[:keep]
 				}
 			}
 		},

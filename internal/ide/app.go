@@ -33,35 +33,37 @@ func (a *App) View(c *ui.Context) {
 	ui.Column(c).Fill().Background(Colors.EditorBg).Children(func() {
 		a.renderTitleBar(c)
 
-		// Pure Zed workspace: left sidebar + main editor/dock + optional right AI Agent panel
+		// Pure Zed workspace: resizable left sidebar + main editor/dock + resizable right AI Agent panel
 		ui.Box(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
 			renderWorkspaceCenter := func() {
 				if a.ShowAgentPanel {
-					// Split takes width of the first pane, so compute editor share cleanly via SplitPercent or trailing Split
-					if a.AgentPanelWidth < 280 || a.AgentPanelWidth > 680 {
-						a.AgentPanelWidth = 370
+					if a.AgentPanelWidth < 260 || a.AgentPanelWidth > 780 {
+						a.AgentPanelWidth = 380
 					}
-					ui.Row(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
-						ui.Box(c).Grow(1).MinWidth(320).FillHeight().Children(func() {
-							a.renderMainColumn(c)
-						})
-						ui.Box(c).Width(a.AgentPanelWidth).FillHeight().Shrink(0).Children(func() {
-							a.renderAgentPanel(c)
-						})
-					})
+					ui.Split(c, &a.AgentPanelWidth,
+						func() { a.renderMainColumn(c) },
+						func() { a.renderAgentPanel(c) },
+					).SplitSecond().SplitReset(380).SplitLimits(ui.SplitLimits{
+						FirstMin:  300,
+						SecondMin: 260,
+						SecondMax: 780,
+					}).Fill()
 				} else {
 					a.renderMainColumn(c)
 				}
 			}
 
 			if a.ShowSidebar {
+				if a.SidebarWidth < 170 || a.SidebarWidth > 540 {
+					a.SidebarWidth = 248
+				}
 				ui.Split(c, &a.SidebarWidth,
 					func() { a.renderSidebarPanel(c) },
 					renderWorkspaceCenter,
 				).SplitReset(248).SplitLimits(ui.SplitLimits{
-					FirstMin:  190,
-					FirstMax:  440,
-					SecondMin: 420,
+					FirstMin:  170,
+					FirstMax:  540,
+					SecondMin: 360,
 				}).Fill()
 			} else {
 				renderWorkspaceCenter()
