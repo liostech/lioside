@@ -56,6 +56,7 @@ type AppState struct {
 	GatewayBaseURL       string `json:"gateway_base_url,omitempty"`
 	GatewayAPIKey        string `json:"gateway_api_key,omitempty"`
 	GatewayModel         string `json:"gateway_model,omitempty"`
+	GatewayThinkingLevel string `json:"gateway_thinking_level,omitempty"`
 	GatewayTopUpURL      string `json:"gateway_topup_url,omitempty"`
 }
 
@@ -85,6 +86,7 @@ func DefaultState() AppState {
 		AgentAutoApproveRead: true,
 		GatewayBaseURL:       "http://localhost:4000/v1",
 		GatewayModel:         "claude-sonnet-4",
+		GatewayThinkingLevel: "medium",
 	}
 }
 

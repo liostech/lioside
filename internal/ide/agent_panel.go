@@ -115,39 +115,94 @@ func (a *App) renderAgentStatusStrip(c *ui.Context) {
 			}
 			ui.Text(c, status).FontSize(11).TextColor(Colors.TextMuted).NoWrap().Grow(1)
 
-			// Show model badge for LiteLLM or mode switcher for live session
-			if prof.Kind == acp.ProviderLiteLLM {
-				modelLabel := a.Prefs.GatewayModel
-				if modelLabel == "" {
-					modelLabel = "set model"
+			// Show live Model & Thinking Level selectors for both ACP v1 agents and LiteLLM Gateway!
+			a.renderAgentConfigStrip(c, prof)
+		})
+}
+
+func (a *App) renderAgentConfigStrip(c *ui.Context, prof acp.ProviderProfile) {
+	// 1. Live ACP v1 configOptions (model, thought_level, mode, speed) returned by agent
+	if len(a.Agent.ConfigOptions) > 0 {
+		for _, opt := range a.Agent.ConfigOptions {
+			if len(opt.Choices) == 0 {
+				continue
+			}
+			o := opt
+			labels := make([]string, 0, len(o.Choices))
+			labelToVal := make(map[string]string, len(o.Choices))
+			curLabel := o.CurrentValue
+			for _, ch := range o.Choices {
+				lbl := ch.Name
+				if lbl == "" {
+					lbl = ch.Value
 				}
-				mBtn := ui.ButtonBase(c).
-					Height(18).Padding(0, 6).Radius(4).
-					Background(Colors.Dock).
-					Border(1, Colors.Border).
-					AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).
-					Tooltip("Configure LiteLLM Gateway URL, API Key & Model")
-				mBtn.Children(func() {
-					ui.Text(c, modelLabel).Font("monospace").FontSize(10).TextColor(Colors.Accent).NoWrap()
-				})
-				if mBtn.Clicked() {
-					a.Agent.SettingsOpen = true
-				}
-			} else if a.Agent.Session != nil && len(a.Agent.Session.Modes()) > 0 {
-				modes := a.Agent.Session.Modes()
-				cur := a.Agent.Session.CurrentMode()
-				modeNames := make([]string, 0, len(modes))
-				for _, m := range modes {
-					modeNames = append(modeNames, m.ID)
-				}
-				if zedSelect(c, &cur, modeNames, nil, "Switch ACP Agent Mode").Changed() {
-					go func(m string) {
-						_ = a.Agent.Session.SetMode(context.Background(), m)
-					}(cur)
+				labels = append(labels, lbl)
+				labelToVal[lbl] = ch.Value
+				if ch.Value == o.CurrentValue {
+					curLabel = lbl
 				}
 			}
-		})
+			tip := o.Name
+			if o.Description != "" {
+				tip += " — " + o.Description
+			}
+			if zedSelect(c, &curLabel, labels, nil, tip).Changed() {
+				if val, ok := labelToVal[curLabel]; ok {
+					a.SetAgentConfigOption(o.ID, val)
+				}
+			}
+		}
+		return
+	}
+
+	// 2. Pre-connect controls for LiteLLM Gateway (Model + Thinking Level right in the strip!)
+	if prof.Kind == acp.ProviderLiteLLM {
+		modelOpts := append([]string(nil), a.Agent.GatewayModels...)
+		if a.Prefs.GatewayModel != "" && !strings.Contains("\n"+strings.Join(modelOpts, "\n")+"\n", "\n"+a.Prefs.GatewayModel+"\n") {
+			modelOpts = append([]string{a.Prefs.GatewayModel}, modelOpts...)
+		}
+		if len(modelOpts) <= 1 {
+			for _, preset := range []string{"claude-sonnet-4", "gpt-5", "gemini-2.5-pro", "deepseek-r1"} {
+				if preset != a.Prefs.GatewayModel {
+					modelOpts = append(modelOpts, preset)
+				}
+			}
+		}
+		curModel := a.Prefs.GatewayModel
+		if curModel == "" && len(modelOpts) > 0 {
+			curModel = modelOpts[0]
+		}
+		if zedSelect(c, &curModel, modelOpts, nil, "Select Gateway Model (or Fetch Models in Settings)").Changed() {
+			a.Prefs.GatewayModel = curModel
+			a.SaveAppState()
+		}
+
+		thoughtOpts := []string{"off", "low", "medium", "high"}
+		curThought := a.Prefs.GatewayThinkingLevel
+		if curThought == "" {
+			curThought = "medium"
+		}
+		if zedSelect(c, &curThought, thoughtOpts, icSparkles, "Thinking / Reasoning Effort Level").Changed() {
+			a.Prefs.GatewayThinkingLevel = curThought
+			a.SaveAppState()
+		}
+		return
+	}
+
+	// 3. Fallback ACP mode selector when agent advertises modes without configOptions
+	if a.Agent.Session != nil && len(a.Agent.Session.Modes()) > 0 {
+		modes := a.Agent.Session.Modes()
+		cur := a.Agent.Session.CurrentMode()
+		modeNames := make([]string, 0, len(modes))
+		for _, m := range modes {
+			modeNames = append(modeNames, m.ID)
+		}
+		if zedSelect(c, &cur, modeNames, nil, "Switch ACP Agent Mode").Changed() {
+			go func(m string) {
+				_ = a.Agent.Session.SetMode(context.Background(), m)
+			}(cur)
+		}
+	}
 }
 
 func (a *App) renderAgentTimeline(c *ui.Context) {

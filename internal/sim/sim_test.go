@@ -178,3 +178,41 @@ func TestDWARFLineMapLookup(t *testing.T) {
 		t.Fatalf("expected line 15 for PC 0x118, got %+v ok=%v", loc, ok)
 	}
 }
+
+func TestSVGsAndWireRouter(t *testing.T) {
+	// Verify all 12 real Lioslab board SVGs parse cleanly with zero unsupported primitives
+	for _, b := range BoardCatalog() {
+		svg := BoardSVG(b)
+		if svg == nil {
+			t.Fatalf("BoardSVG(%s) returned nil", b.ID)
+		}
+		if unsup := svg.Unsupported(); len(unsup) > 0 {
+			t.Fatalf("BoardSVG(%s) has unsupported SVG primitives: %v", b.ID, unsup)
+		}
+	}
+	// Verify all 15 real Lioslab component SVGs parse cleanly with zero unsupported primitives
+	for _, spec := range PartCatalog() {
+		svg := PartSVG(spec.Type, "green")
+		if svg == nil {
+			t.Fatalf("PartSVG(%s) returned nil", spec.Type)
+		}
+		if unsup := svg.Unsupported(); len(unsup) > 0 {
+			t.Fatalf("PartSVG(%s) has unsupported SVG primitives: %v", spec.Type, unsup)
+		}
+	}
+
+	// Verify obstacle-aware orthogonal routing + parallel lane separation
+	obstacles := []Rect{{X: 20, Y: 20, W: 160, H: 180}}
+	r1 := RouteWire(Pt{X: 180, Y: 60}, "right", Pt{X: 280, Y: 120}, "left", obstacles, nil)
+	if len(r1) < 3 {
+		t.Fatalf("expected multi-segment orthogonal route, got %+v", r1)
+	}
+	occ := SegmentsOf(r1)
+	r2 := RouteWire(Pt{X: 180, Y: 60}, "right", Pt{X: 280, Y: 120}, "left", obstacles, occ)
+	if len(r2) < 3 {
+		t.Fatalf("expected second lane route, got %+v", r2)
+	}
+	if !HitTestWire(r1[0].X+5, r1[0].Y, r1, 6.0) {
+		t.Fatalf("expected HitTestWire to detect click on routed wire")
+	}
+}

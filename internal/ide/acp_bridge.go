@@ -3,6 +3,7 @@ package ide
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,9 @@ import (
 
 	"github.com/liostech/lioside/internal/acp"
 	"github.com/liostech/lioside/internal/pio"
+	"github.com/liostech/lioside/internal/serial"
+	"github.com/liostech/lioside/internal/sim"
+	"github.com/liostech/lioside/pkg/ext"
 )
 
 // AgentMessage represents one chat entry in the AI Assistant panel.
@@ -67,6 +71,12 @@ type AgentState struct {
 	// Active permission prompt awaiting user click
 	PendingPerm *acp.PermissionRequest
 
+	// Live ACP session config options (Model, Thinking Level, Mode, etc.)
+	ConfigOptions []acp.ConfigOption
+
+	// Embedded loopback MCP server exposing PIO/Serial/Simulator tools to ACP agents
+	MCPServer *acp.MCPServer
+
 	// Managed ACP terminals
 	termMu sync.Mutex
 	terms  map[string]*managedTerm
@@ -89,12 +99,13 @@ func newAgentState(prefs acp.PresetConfig, activeID string) *AgentState {
 
 func (a *App) agentPresetConfig() acp.PresetConfig {
 	return acp.PresetConfig{
-		CustomCommand:   a.Prefs.CustomACPCommand,
-		CustomArgs:      a.Prefs.CustomACPArgs,
-		GatewayBaseURL:  a.Prefs.GatewayBaseURL,
-		GatewayAPIKey:   a.Prefs.GatewayAPIKey,
-		GatewayModel:    a.Prefs.GatewayModel,
-		GatewayTopUpURL: a.Prefs.GatewayTopUpURL,
+		CustomCommand:        a.Prefs.CustomACPCommand,
+		CustomArgs:           a.Prefs.CustomACPArgs,
+		GatewayBaseURL:       a.Prefs.GatewayBaseURL,
+		GatewayAPIKey:        a.Prefs.GatewayAPIKey,
+		GatewayModel:         a.Prefs.GatewayModel,
+		GatewayThinkingLevel: a.Prefs.GatewayThinkingLevel,
+		GatewayTopUpURL:      a.Prefs.GatewayTopUpURL,
 	}
 }
 
@@ -135,12 +146,70 @@ func (a *App) DisconnectAgent() {
 		_ = a.Agent.Session.Close()
 		a.Agent.Session = nil
 	}
+	if a.Agent.MCPServer != nil {
+		_ = a.Agent.MCPServer.Close()
+		a.Agent.MCPServer = nil
+	}
 	a.Agent.Connected = false
 	a.Agent.Connecting = false
 	a.Agent.Streaming = false
 	a.Agent.PendingPerm = nil
+	a.Agent.ConfigOptions = nil
 	a.Agent.StatusText = "Disconnected"
 	a.releaseAllAgentTerminals()
+}
+
+// SetAgentConfigOption updates an ACP v1 session config option (Model, Thinking Level, Mode) live.
+func (a *App) SetAgentConfigOption(configID, value string) {
+	if configID == "model" && a.Agent.ActiveID == "litellm" {
+		a.Prefs.GatewayModel = value
+		a.SaveAppState()
+	}
+	if configID == "thought_level" && a.Agent.ActiveID == "litellm" {
+		a.Prefs.GatewayThinkingLevel = value
+		a.SaveAppState()
+	}
+	if a.Agent.Session == nil {
+		return
+	}
+	sess := a.Agent.Session
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		opts, err := sess.SetConfigOption(ctx, configID, value)
+		a.updateUI(func() {
+			if err != nil {
+				a.queueToast("Config Update Failed", err.Error(), true)
+				return
+			}
+			a.Agent.ConfigOptions = opts
+		})
+	}()
+}
+
+// ensureAgentMCPServer starts lioside's loopback MCP server so ACP agents get pio/serial/simulator tools.
+func (a *App) ensureAgentMCPServer() []json.RawMessage {
+	if a.Agent.MCPServer == nil {
+		srv, err := acp.StartMCPServer(a.executeEmbeddedTool)
+		if err != nil {
+			return nil
+		}
+		a.Agent.MCPServer = srv
+	}
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return nil
+	}
+	raw, err := json.Marshal(acp.MCPServerStdio{
+		Name:    "lioside",
+		Command: exe,
+		Args:    []string{"--mcp-bridge", a.Agent.MCPServer.URL()},
+		Env:     []acp.EnvVar{},
+	})
+	if err != nil {
+		return nil
+	}
+	return []json.RawMessage{raw}
 }
 
 // NewAgentThread clears the conversation and starts a fresh session.
@@ -240,8 +309,13 @@ func (a *App) SendAgentPrompt() {
 			var err error
 			callbacks := a.makeACPCallbacks(replyMsg)
 			if profile.Kind == acp.ProviderLiteLLM {
-				sess, err = acp.StartGatewaySession(profile, callbacks)
+				gw, gerr := acp.StartGatewaySession(profile, callbacks)
+				if gerr == nil && len(a.Agent.GatewayModels) > 0 {
+					gw.SetAvailableModels(a.Agent.GatewayModels)
+				}
+				sess, err = gw, gerr
 			} else {
+				profile.MCPServers = a.ensureAgentMCPServer()
 				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 				sess, err = acp.StartStdioSession(ctx, profile, cwd, callbacks)
 				cancel()
@@ -259,6 +333,7 @@ func (a *App) SendAgentPrompt() {
 			}
 			a.updateUI(func() {
 				a.Agent.Session = sess
+				a.Agent.ConfigOptions = sess.ConfigOptions()
 				a.Agent.Connecting = false
 				a.Agent.Connected = true
 				a.Agent.StatusText = "Streaming · " + sess.AgentName()
@@ -326,6 +401,8 @@ func (a *App) makeACPCallbacks(_ *AgentMessage) acp.HostCallbacks {
 					if ev.ToolCall != nil {
 						upsertToolCall(msg, ev.ToolCall)
 					}
+				case acp.UpdateConfigOptions:
+					a.Agent.ConfigOptions = ev.ConfigOptions
 				}
 			})
 		},
@@ -377,15 +454,308 @@ func (a *App) makeACPCallbacks(_ *AgentMessage) acp.HostCallbacks {
 				return "", true
 			}
 		},
-		ReadFile:        a.acpReadFile,
-		WriteFile:       a.acpWriteFile,
-		ListFiles:       a.acpListFiles,
-		TerminalCreate:  a.acpTerminalCreate,
-		TerminalOutput:  a.acpTerminalOutput,
-		TerminalWait:    a.acpTerminalWait,
-		TerminalKill:    a.acpTerminalKill,
-		TerminalRelease: a.acpTerminalRelease,
+		ReadFile:         a.acpReadFile,
+		WriteFile:        a.acpWriteFile,
+		ListFiles:        a.acpListFiles,
+		TerminalCreate:   a.acpTerminalCreate,
+		TerminalOutput:   a.acpTerminalOutput,
+		TerminalWait:     a.acpTerminalWait,
+		TerminalKill:     a.acpTerminalKill,
+		TerminalRelease:  a.acpTerminalRelease,
+		CallEmbeddedTool: a.executeEmbeddedTool,
 	}
+}
+
+// executeEmbeddedTool runs lioside's embedded IDE tools for both ACP (via MCP) and LiteLLM Gateway.
+func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[string]any) (string, error) {
+	strArg := func(k string) string {
+		if v, ok := args[k]; ok && v != nil {
+			return strings.TrimSpace(fmt.Sprint(v))
+		}
+		return ""
+	}
+	numArg := func(k string, def float64) float64 {
+		if v, ok := args[k].(float64); ok {
+			return v
+		}
+		return def
+	}
+
+	switch name {
+	case "pio_build":
+		if a.ProjectDir == "" {
+			return "", errors.New("no PlatformIO workspace is open")
+		}
+		env := strArg("env")
+		if env == "" {
+			env = a.ActiveEnv
+		}
+		a.ensureLVGLIfNeeded(ctx, a.ProjectDir, env)
+		cmdArgs := []string{"run"}
+		if env != "" {
+			cmdArgs = append(cmdArgs, "-e", env)
+		}
+		out, err := a.PIO.RunStreaming(ctx, a.ProjectDir, cmdArgs, func(ln string) {
+			a.appendOutput(ln)
+		})
+		diags := pio.ParseCompilerDiagnostics(a.ProjectDir, out)
+		a.updateUI(func() {
+			a.PublishDiagnostics("compiler", "", nil)
+			grouped := map[string][]ext.Diagnostic{}
+			for _, d := range diags {
+				grouped[d.File] = append(grouped[d.File], d)
+			}
+			for f, list := range grouped {
+				a.PublishDiagnostics("compiler", f, list)
+			}
+		})
+		metrics := pio.ParseBuildMetrics(out)
+		var sb strings.Builder
+		if err != nil {
+			fmt.Fprintf(&sb, "BUILD FAILED: %v\n", err)
+		} else {
+			sb.WriteString("BUILD SUCCEEDED\n")
+		}
+		if metrics.HasRAM || metrics.HasFlash {
+			fmt.Fprintf(&sb, "RAM: %d/%d bytes (%.1f%%) | Flash: %d/%d bytes (%.1f%%)\n",
+				metrics.RAM.UsedBytes, metrics.RAM.MaxBytes, metrics.RAM.Percent,
+				metrics.Flash.UsedBytes, metrics.Flash.MaxBytes, metrics.Flash.Percent)
+		}
+		if len(diags) > 0 {
+			fmt.Fprintf(&sb, "Diagnostics (%d):\n", len(diags))
+			for i, d := range diags {
+				if i >= 20 {
+					break
+				}
+				fmt.Fprintf(&sb, "- %s:%d:%d %s\n", shortRelPath(a.ProjectDir, d.File), d.Line+1, d.Col+1, d.Message)
+			}
+		}
+		tail := out
+		if len(tail) > 3000 {
+			tail = tail[len(tail)-3000:]
+		}
+		sb.WriteString("\n--- Output ---\n" + tail)
+		return sb.String(), nil
+
+	case "pio_upload":
+		if a.ProjectDir == "" {
+			return "", errors.New("no PlatformIO workspace is open")
+		}
+		env := strArg("env")
+		if env == "" {
+			env = a.ActiveEnv
+		}
+		port := strArg("port")
+		if port == "" {
+			port = a.SelectedPort
+		}
+		cmdArgs := []string{"run", "-t", "upload"}
+		if env != "" {
+			cmdArgs = append(cmdArgs, "-e", env)
+		}
+		if port != "" && port != "auto" {
+			cmdArgs = append(cmdArgs, "--upload-port", port)
+		}
+		out, err := a.PIO.RunStreaming(ctx, a.ProjectDir, cmdArgs, func(ln string) {
+			a.appendOutput(ln)
+		})
+		if len(out) > 3000 {
+			out = out[len(out)-3000:]
+		}
+		if err != nil {
+			return fmt.Sprintf("UPLOAD FAILED: %v\n%s", err, out), nil
+		}
+		return "UPLOAD SUCCEEDED\n" + out, nil
+
+	case "pio_test":
+		if a.ProjectDir == "" {
+			return "", errors.New("no PlatformIO workspace is open")
+		}
+		cmdArgs := []string{"test"}
+		if a.ActiveEnv != "" {
+			cmdArgs = append(cmdArgs, "-e", a.ActiveEnv)
+		}
+		if f := strArg("filter"); f != "" {
+			cmdArgs = append(cmdArgs, "-f", f)
+		}
+		out, err := a.PIO.RunStreaming(ctx, a.ProjectDir, cmdArgs, func(ln string) {
+			a.appendOutput(ln)
+		})
+		summary, _ := pio.ParseTestOutput(a.ProjectDir, out)
+		a.updateUI(func() {
+			a.TestSummary = summary
+		})
+		status := "PASSED"
+		if err != nil || summary.Failed > 0 {
+			status = "FAILED"
+		}
+		tail := out
+		if len(tail) > 2500 {
+			tail = tail[len(tail)-2500:]
+		}
+		return fmt.Sprintf("TESTS %s: %d passed, %d failed, %d ignored\n%s", status, summary.Passed, summary.Failed, summary.Ignored, tail), nil
+
+	case "get_diagnostics":
+		diags := a.AllDiagnostics()
+		if len(diags) == 0 {
+			return "No active diagnostics (0 errors, 0 warnings).", nil
+		}
+		var sb strings.Builder
+		for i, d := range diags {
+			if i >= 40 {
+				break
+			}
+			fmt.Fprintf(&sb, "%s:%d:%d [%s] %s\n", shortRelPath(a.ProjectDir, d.File), d.Line+1, d.Col+1, d.Source, d.Message)
+		}
+		return sb.String(), nil
+
+	case "serial_read":
+		limit := int(numArg("limit", 50))
+		if limit <= 0 {
+			limit = 50
+		}
+		if len(a.SerialLines) == 0 {
+			return "(Serial Monitor is empty)", nil
+		}
+		start := max(0, len(a.SerialLines)-limit)
+		var lines []string
+		for _, sl := range a.SerialLines[start:] {
+			lines = append(lines, sl.Text)
+		}
+		return strings.Join(lines, "\n"), nil
+
+	case "serial_send":
+		txt := strArg("text")
+		if txt == "" {
+			return "", errors.New("text is required")
+		}
+		if a.SerialConnected {
+			if err := a.Serial.Send(txt, "\n"); err != nil {
+				return "", err
+			}
+			a.updateUI(func() {
+				a.SerialLines = append(a.SerialLines, serial.Line{Timestamp: time.Now(), Text: "> " + txt, Direction: "tx"})
+			})
+			return "Sent to hardware serial: " + txt, nil
+		}
+		if a.Sim != nil && a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
+			for _, b := range []byte(txt + "\n") {
+				a.Sim.Bench.Engine.SendUartRX(ctx, 0, b)
+			}
+			a.updateUI(func() {
+				a.SerialLines = append(a.SerialLines, serial.Line{Timestamp: time.Now(), Text: "[sim] > " + txt, Direction: "tx"})
+			})
+			return "Sent to simulated UART0: " + txt, nil
+		}
+		return "", errors.New("neither hardware Serial Monitor nor 2D Simulator is running")
+
+	case "sim_status":
+		if a.Sim == nil || a.Sim.Bench == nil {
+			return "Simulator not initialized.", nil
+		}
+		var sb strings.Builder
+		sb.WriteString(a.Sim.Bench.SummaryForAI(a.Sim.VirtualTimeUs))
+		if a.Sim.Bench.Engine != nil {
+			regs := sim.ReadRegisters(ctx, a.Sim.Bench.Engine, a.Sim.Bench.Board)
+			if len(regs) > 0 {
+				sb.WriteString("CPU Registers: ")
+				for i, r := range regs {
+					if i > 0 {
+						sb.WriteString(", ")
+					}
+					fmt.Fprintf(&sb, "%s=0x%X", r.Name, r.Value)
+				}
+				sb.WriteByte('\n')
+			}
+		}
+		return sb.String(), nil
+
+	case "sim_control":
+		if a.Sim == nil || a.Sim.Bench == nil {
+			return "", errors.New("simulator unavailable")
+		}
+		action := strings.ToLower(strArg("action"))
+		switch action {
+		case "start":
+			a.updateUI(func() {
+				a.OpenSimulator()
+				a.StartSimulation()
+			})
+			return "Started Lioslab 2D simulator.", nil
+		case "pause":
+			a.updateUI(func() { a.PauseSimulation() })
+			return "Paused simulator.", nil
+		case "step":
+			a.updateUI(func() { a.StepSimulation() })
+			return fmt.Sprintf("Stepped simulator to %.2f ms.", a.Sim.VirtualTimeUs/1000.0), nil
+		case "rewind":
+			a.updateUI(func() { a.RewindSimulation() })
+			return "Rewound simulator to previous snapshot.", nil
+		case "reset":
+			a.updateUI(func() { a.ResetSimulation() })
+			return "Reset simulated MCU.", nil
+		case "switch_board":
+			boardID := strArg("board")
+			a.updateUI(func() {
+				a.OpenSimulator()
+				a.SwitchSimBoard(boardID)
+			})
+			return "Switched simulator board to " + sim.BoardByID(boardID).Name, nil
+		case "add_part":
+			pt := strArg("partType")
+			var createdID string
+			a.updateUI(func() {
+				a.OpenSimulator()
+				if inst, ok := a.Sim.Bench.Diagram.AddPart(pt); ok {
+					createdID = inst.ID
+					a.Sim.SelectedPart = inst.ID
+					_ = sim.SaveDiagram(a.ProjectDir, a.Sim.Bench.Diagram)
+				}
+			})
+			if createdID == "" {
+				return "", fmt.Errorf("unknown component type %q", pt)
+			}
+			return fmt.Sprintf("Added component %s (%s).", createdID, pt), nil
+		case "remove_part":
+			pid := strArg("partId")
+			a.updateUI(func() { a.RemoveSimComponent(pid) })
+			return "Removed component " + pid, nil
+		case "set_wire":
+			pp, bp, col := strArg("partPin"), strArg("boardPin"), strArg("color")
+			a.updateUI(func() {
+				a.Sim.Bench.Diagram.SetWire(pp, bp, col)
+				_ = sim.SaveDiagram(a.ProjectDir, a.Sim.Bench.Diagram)
+			})
+			if bp == "" {
+				return "Removed wire from " + pp, nil
+			}
+			return fmt.Sprintf("Wired %s <-> %s.", bp, pp), nil
+		case "toggle_button":
+			pid := strArg("partId")
+			a.updateUI(func() {
+				for _, p := range a.Sim.Bench.Diagram.Parts {
+					if p.ID == pid {
+						p.Pressed = !p.Pressed
+					}
+				}
+			})
+			return "Toggled " + pid, nil
+		case "set_value":
+			pid := strArg("partId")
+			val := float32(numArg("value", 50))
+			a.updateUI(func() {
+				for _, p := range a.Sim.Bench.Diagram.Parts {
+					if p.ID == pid {
+						p.Value = val
+					}
+				}
+			})
+			return fmt.Sprintf("Set %s value to %.1f.", pid, val), nil
+		default:
+			return "", fmt.Errorf("unsupported sim_control action %q", action)
+		}
+	}
+	return "", fmt.Errorf("unknown embedded tool: %s", name)
 }
 
 func pickAllowOption(opts []acp.PermissionOption) string {

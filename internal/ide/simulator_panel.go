@@ -41,6 +41,9 @@ type SimState struct {
 	MouseX        float32
 	MouseY        float32
 	MouseInside   bool
+	SelectedWire  int
+	HoverWire     int
+	WireColor     string // optional chosen color from sim.WirePalette
 
 	// DWARF source-line breakpoints & live CPU registers
 	LineMap   *sim.LineMap
@@ -71,6 +74,8 @@ func newSimState() *SimState {
 		Status:       "Idle — click Run to simulate built firmware",
 		SpeedLabel:   "1x",
 		SelectedPart: sel,
+		SelectedWire: -1,
+		HoverWire:    -1,
 	}
 }
 
@@ -630,9 +635,69 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 	const padX float32 = 22
 	const padY float32 = 20
 
-	// Escape cancels active pin-to-pin wiring
-	if a.Sim.WiringFrom != "" && c.KeyDown(ui.KeyEscape) {
+	// Escape cancels active pin-to-pin wiring or wire selection; Backspace/Delete deletes selected wire
+	if c.KeyDown(ui.KeyEscape) {
 		a.Sim.WiringFrom = ""
+		a.Sim.SelectedWire = -1
+	}
+	if a.Sim.SelectedWire >= 0 && a.Sim.SelectedWire < len(d.Wires) && (c.KeyDown(ui.KeyBackspace) || c.KeyDown(ui.KeyDelete)) {
+		d.Wires = append(d.Wires[:a.Sim.SelectedWire], d.Wires[a.Sim.SelectedWire+1:]...)
+		a.Sim.SelectedWire = -1
+		_ = sim.SaveDiagram(a.ProjectDir, d)
+	}
+
+	// Build obstacle rects & terminal lookup in canvas-local coordinates (for both hit-test & Lioslab wire routing)
+	bd := b.Board
+	obstacles := make([]sim.Rect, 0, len(d.Parts)+1)
+	obstacles = append(obstacles, sim.Rect{X: padX + 4, Y: padY + 4, W: bd.Width - 8, H: bd.Height - 8})
+	for _, inst := range d.Parts {
+		if spec, ok := sim.PartSpecByType(inst.Type); ok {
+			obstacles = append(obstacles, sim.Rect{X: padX + inst.X + 3, Y: padY + inst.Y + 3, W: spec.Width - 6, H: spec.Height - 6})
+		}
+	}
+	localTerm := func(term string) (sim.Pt, string, bool) {
+		if strings.HasPrefix(term, "board.") {
+			if bp, ok := bd.FindPin(strings.TrimPrefix(term, "board.")); ok {
+				return sim.Pt{X: padX + bp.X, Y: padY + bp.Y}, bp.Side, true
+			}
+			return sim.Pt{}, "", false
+		}
+		parts := strings.SplitN(term, ".", 2)
+		if len(parts) != 2 {
+			return sim.Pt{}, "", false
+		}
+		for _, inst := range d.Parts {
+			if inst.ID == parts[0] {
+				if spec, ok := sim.PartSpecByType(inst.Type); ok {
+					for _, pp := range spec.Pins {
+						if pp.Name == parts[1] {
+							side := "bottom"
+							if pp.X <= 12 {
+								side = "left"
+							} else if pp.X >= spec.Width-12 {
+								side = "right"
+							}
+							return sim.Pt{X: padX + inst.X + pp.X, Y: padY + inst.Y + pp.Y}, side, true
+						}
+					}
+				}
+			}
+		}
+		return sim.Pt{}, "", false
+	}
+
+	// Route every wire using Lioslab's obstacle-avoiding orthogonal Manhattan lane router
+	routedWires := make([][]sim.Pt, len(d.Wires))
+	var occupied []sim.WireSegment
+	for i, w := range d.Wires {
+		p0, s0, ok0 := localTerm(w.From)
+		p1, s1, ok1 := localTerm(w.To)
+		if !ok0 || !ok1 {
+			continue
+		}
+		pts := sim.RouteWire(p0, s0, p1, s1, obstacles, occupied)
+		routedWires[i] = pts
+		occupied = append(occupied, sim.SegmentsOf(pts)...)
 	}
 
 	canvas := ui.Box(c).
@@ -640,12 +705,12 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		Background(ui.RGB(28, 31, 38)).
 		Cursor(ui.CursorPointer)
 
-	// Direct interactive hit-testing, drag-and-drop components, click pin-to-pin wiring, and button toggle
+	// Direct interactive hit-testing: pin -> wire -> component
 	mx, my, over := canvas.PointerPosition()
 	a.Sim.MouseX, a.Sim.MouseY, a.Sim.MouseInside = mx, my, over
 	hitTerminal := func(x, y float32) string {
 		const hitR float32 = 10
-		for _, bp := range b.Board.Pins {
+		for _, bp := range bd.Pins {
 			dx, dy := x-(padX+bp.X), y-(padY+bp.Y)
 			if dx*dx+dy*dy <= hitR*hitR {
 				return "board." + bp.Name
@@ -666,6 +731,14 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		}
 		return ""
 	}
+	hitWire := func(x, y float32) int {
+		for i := len(routedWires) - 1; i >= 0; i-- {
+			if len(routedWires[i]) >= 2 && sim.HitTestWire(x, y, routedWires[i], 6.5) {
+				return i
+			}
+		}
+		return -1
+	}
 	hitPart := func(x, y float32) *sim.PartInstance {
 		for i := len(d.Parts) - 1; i >= 0; i-- {
 			inst := d.Parts[i]
@@ -683,27 +756,33 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 
 	if over {
 		a.Sim.HoverTerminal = hitTerminal(mx, my)
+		if a.Sim.HoverTerminal == "" {
+			a.Sim.HoverWire = hitWire(mx, my)
+		} else {
+			a.Sim.HoverWire = -1
+		}
 	} else {
 		a.Sim.HoverTerminal = ""
+		a.Sim.HoverWire = -1
 	}
 
-	// Start press: check pin first (for click-to-wire), else part body (for select/drag)
+	// Start press: pin (click-to-wire) -> component (select/drag/toggle) -> wire (select to recolor/delete)
 	pressed := canvas.Pressed()
 	if pressed && !a.Sim.WasPressed && over {
 		if term := hitTerminal(mx, my); term != "" {
+			a.Sim.SelectedWire = -1
 			if a.Sim.WiringFrom == "" {
 				a.Sim.WiringFrom = term
 			} else if a.Sim.WiringFrom == term {
 				a.Sim.WiringFrom = ""
 			} else {
-				// Connect board <-> component pin
 				src, dst := a.Sim.WiringFrom, term
 				if strings.HasPrefix(src, "board.") && !strings.HasPrefix(dst, "board.") {
-					d.SetWire(dst, src, "")
+					d.SetWire(dst, src, a.Sim.WireColor)
 					_ = sim.SaveDiagram(a.ProjectDir, d)
 					a.queueToast("Wire Connected", src+" ↔ "+dst, false)
 				} else if !strings.HasPrefix(src, "board.") && strings.HasPrefix(dst, "board.") {
-					d.SetWire(src, dst, "")
+					d.SetWire(src, dst, a.Sim.WireColor)
 					_ = sim.SaveDiagram(a.ProjectDir, d)
 					a.queueToast("Wire Connected", dst+" ↔ "+src, false)
 				} else {
@@ -713,11 +792,16 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			}
 		} else if inst := hitPart(mx, my); inst != nil {
 			a.Sim.WiringFrom = ""
+			a.Sim.SelectedWire = -1
 			a.Sim.SelectedPart = inst.ID
 			a.Sim.DraggingPart = inst.ID
 			a.Sim.DragMoved = false
+		} else if wi := hitWire(mx, my); wi >= 0 {
+			a.Sim.WiringFrom = ""
+			a.Sim.SelectedWire = wi
 		} else {
 			a.Sim.WiringFrom = ""
+			a.Sim.SelectedWire = -1
 		}
 	}
 
@@ -738,12 +822,10 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		for _, inst := range d.Parts {
 			if inst.ID == a.Sim.DraggingPart {
 				if a.Sim.DragMoved {
-					// Snap to 10px engineering grid on drop
 					inst.X = float32(math.Round(float64(inst.X)/10.0) * 10.0)
 					inst.Y = float32(math.Round(float64(inst.Y)/10.0) * 10.0)
 					_ = sim.SaveDiagram(a.ProjectDir, d)
 				} else if inst.Type == "button" || inst.Type == "switch" {
-					// Quick click without dragging toggles push-button / slide-switch directly on canvas!
 					inst.Pressed = !inst.Pressed
 				}
 				break
@@ -753,6 +835,8 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		a.Sim.DragMoved = false
 	}
 	a.Sim.WasPressed = pressed
+
+	boardSVG := sim.BoardSVG(bd)
 
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 		// 1. Subtle 20px engineering dot grid
@@ -765,81 +849,32 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 
 		bx := r.X + padX
 		by := r.Y + padY
-		bd := b.Board
 
-		// 2. Draw 2D PCB Board
-		pcbCol := ui.RGB(bd.PCBColor[0], bd.PCBColor[1], bd.PCBColor[2])
+		// 2. Render Real Lioslab Vector PCB SVG!
 		pcbRect := ui.Rect{X: bx, Y: by, W: bd.Width, H: bd.Height}
-		p.Fill(pcbRect, pcbCol, 8)
-		p.Stroke(pcbRect, ui.RGBA(255, 255, 255, 0.22), 8, 1.5)
+		p.Image(boardSVG, pcbRect, ui.Contain)
 
-		// USB connector tab
-		usbRect := ui.Rect{X: bx - 6, Y: by + bd.Height/2 - 18, W: 16, H: 36}
-		p.Fill(usbRect, ui.RGB(170, 178, 190), 3)
-		p.Stroke(usbRect, ui.RGB(90, 96, 108), 3, 1)
-
-		// Central MCU silicon package
-		mcuW := bd.Width * 0.34
-		mcuH := bd.Height * 0.28
-		mcuRect := ui.Rect{X: bx + (bd.Width-mcuW)/2, Y: by + (bd.Height-mcuH)/2, W: mcuW, H: mcuH}
-		p.Fill(mcuRect, ui.RGB(26, 29, 35), 4)
-		p.Stroke(mcuRect, ui.RGB(95, 102, 116), 4, 1)
-		p.Text(mcuRect.X+6, mcuRect.Y+6, bd.Name, 10, ui.RGB(235, 240, 248))
-		p.Text(mcuRect.X+6, mcuRect.Y+20, strings.ToUpper(bd.Family), 9, ui.RGB(145, 153, 168))
-
-		// Onboard LED_BUILTIN glow indicator
+		// Board silkscreen title & onboard LED_BUILTIN dynamic glow
+		p.Text(bx+bd.Width*0.28, by+bd.Height*0.44, bd.Name, 9.5, ui.RGBA(240, 244, 250, 0.92))
 		ledLit := b.BuiltInLEDBrightness()
 		ledX := bx + bd.Width - 36
 		ledY := by + 28
 		if ledLit > 0.05 {
-			p.Fill(ui.Rect{X: ledX - 5, Y: ledY - 5, W: 18, H: 18}, ui.RGBA(246, 229, 155, 0.35*ledLit), 9)
+			p.Fill(ui.Rect{X: ledX - 6, Y: ledY - 6, W: 20, H: 20}, ui.RGBA(246, 229, 155, 0.42*ledLit), 10)
 			p.Fill(ui.Rect{X: ledX, Y: ledY, W: 8, H: 8}, ui.RGB(246, 229, 155), 4)
-		} else {
-			p.Fill(ui.Rect{X: ledX, Y: ledY, W: 8, H: 8}, ui.RGB(62, 68, 80), 4)
-		}
-		p.Text(ledX-4, ledY+10, "LED", 8, ui.RGB(210, 218, 230))
-
-		// Helper: lookup absolute canvas coordinate of any terminal "board.<pin>" or "<partID>.<pin>"
-		termPos := func(term string) (float32, float32, bool) {
-			if strings.HasPrefix(term, "board.") {
-				pinName := strings.TrimPrefix(term, "board.")
-				if bp, ok := bd.FindPin(pinName); ok {
-					return bx + bp.X, by + bp.Y, true
-				}
-				return 0, 0, false
-			}
-			parts := strings.SplitN(term, ".", 2)
-			if len(parts) != 2 {
-				return 0, 0, false
-			}
-			for _, inst := range d.Parts {
-				if inst.ID == parts[0] {
-					if spec, ok := sim.PartSpecByType(inst.Type); ok {
-						for _, pp := range spec.Pins {
-							if pp.Name == parts[1] {
-								return bx + inst.X + pp.X, by + inst.Y + pp.Y, true
-							}
-						}
-					}
-				}
-			}
-			return 0, 0, false
 		}
 
-		// 3. Draw Board Header Pins with live logic state ring
+		// 3. Live logic rings & pin hover highlights over SVG header pads
 		for _, bp := range bd.Pins {
 			px, py := bx+bp.X, by+bp.Y
-			pinCol := ui.RGB(216, 194, 122) // gold pad
-			if bp.Kind == sim.PinVCC {
-				pinCol = ui.RGB(224, 108, 117)
-			} else if bp.Kind == sim.PinGND {
-				pinCol = ui.RGB(92, 99, 112)
+			termID := "board." + bp.Name
+			hovered := a.Sim.HoverTerminal == termID || a.Sim.WiringFrom == termID
+			if hovered {
+				p.Fill(ui.Rect{X: px - 6, Y: py - 6, W: 12, H: 12}, ui.RGBA(97, 175, 239, 0.35), 6)
+				p.Stroke(ui.Rect{X: px - 5.5, Y: py - 5.5, W: 11, H: 11}, Colors.Accent, 5.5, 1.5)
 			} else if bp.Pad >= 0 && bp.Pad < len(b.PinSnap) && b.PinSnap[bp.Pad].Level == sim.LevelHigh {
-				pinCol = ui.RGB(152, 195, 121) // live HIGH
+				p.Stroke(ui.Rect{X: px - 5.5, Y: py - 5.5, W: 11, H: 11}, Colors.Success, 5.5, 1.4)
 			}
-			p.Fill(ui.Rect{X: px - 4, Y: py - 4, W: 8, H: 8}, pinCol, 4)
-			p.Fill(ui.Rect{X: px - 1.5, Y: py - 1.5, W: 3, H: 3}, ui.RGB(24, 28, 34), 1.5)
-			// Tiny silkscreen label
 			lblX, lblY := px-6, py+6
 			if bp.Side == "bottom" {
 				lblY = py - 14
@@ -848,162 +883,181 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			} else if bp.Side == "right" {
 				lblX, lblY = px-34, py-5
 			}
-			p.Text(lblX, lblY, bp.Name, 8, ui.RGBA(230, 236, 244, 0.85))
+			p.Text(lblX, lblY, bp.Name, 8, ui.RGBA(230, 236, 244, 0.88))
 		}
 
-		// 4. Draw Colored Orthogonal Routed Wires
-		for idx, w := range d.Wires {
-			x0, y0, ok0 := termPos(w.From)
-			x1, y1, ok1 := termPos(w.To)
-			if !ok0 || !ok1 {
+		// 4. Draw Lioslab Obstacle-Aware Orthogonal Routed Wires (with selection/hover glow)
+		for idx, pts := range routedWires {
+			if len(pts) < 2 {
 				continue
 			}
+			w := d.Wires[idx]
 			wc := parseHexColor(w.Color, Colors.Success)
-			midX := x0 + (x1-x0)*0.5 + float32((idx%5)-2)*6
-			p.Line(x0, y0, midX, y0, 2.0, wc)
-			p.Line(midX, y0, midX, y1, 2.0, wc)
-			p.Line(midX, y1, x1, y1, 2.0, wc)
-			p.Fill(ui.Rect{X: x0 - 2.5, Y: y0 - 2.5, W: 5, H: 5}, wc, 2.5)
-			p.Fill(ui.Rect{X: x1 - 2.5, Y: y1 - 2.5, W: 5, H: 5}, wc, 2.5)
+			isSel := idx == a.Sim.SelectedWire
+			isHov := idx == a.Sim.HoverWire
+			if isSel || isHov {
+				glow := ui.RGBA(97, 175, 239, 0.45)
+				if isHov && !isSel {
+					glow = ui.RGBA(255, 255, 255, 0.25)
+				}
+				for i := 0; i < len(pts)-1; i++ {
+					p.Line(r.X+pts[i].X, r.Y+pts[i].Y, r.X+pts[i+1].X, r.Y+pts[i+1].Y, 6.0, glow)
+				}
+			}
+			// Dark wire outline for realistic contrast over PCB/grid (just like Lioslab)
+			for i := 0; i < len(pts)-1; i++ {
+				p.Line(r.X+pts[i].X, r.Y+pts[i].Y, r.X+pts[i+1].X, r.Y+pts[i+1].Y, 3.6, ui.RGBA(12, 15, 20, 0.7))
+			}
+			for i := 0; i < len(pts)-1; i++ {
+				p.Line(r.X+pts[i].X, r.Y+pts[i].Y, r.X+pts[i+1].X, r.Y+pts[i+1].Y, 2.2, wc)
+			}
+			// Wire endpoint solder dots
+			p0, pn := pts[0], pts[len(pts)-1]
+			p.Fill(ui.Rect{X: r.X + p0.X - 3, Y: r.Y + p0.Y - 3, W: 6, H: 6}, wc, 3)
+			p.Fill(ui.Rect{X: r.X + pn.X - 3, Y: r.Y + pn.Y - 3, W: 6, H: 6}, wc, 3)
 		}
 
-		// 5. Draw Placed 2D Components
+		// 5. Render Placed 2D Components using Real Lioslab Vector SVGs + Live Overlays!
 		for _, inst := range d.Parts {
 			spec, ok := sim.PartSpecByType(inst.Type)
 			if !ok {
 				continue
 			}
 			cr := ui.Rect{X: bx + inst.X, Y: by + inst.Y, W: spec.Width, H: spec.Height}
-			selected := inst.ID == a.Sim.SelectedPart
-			p.Fill(cr, Colors.Surface, 6)
-			borderCol := Colors.Border
-			borderW := float32(1)
-			if selected {
-				borderCol = Colors.Accent
-				borderW = 1.6
-			}
-			if inst.Warning != "" {
-				borderCol = Colors.Danger
-				borderW = 1.6
-			}
-			p.Stroke(cr, borderCol, 6, borderW)
-			p.Text(cr.X+6, cr.Y+4, inst.ID, 9.5, Colors.Text)
+			partSVG := sim.PartSVG(inst.Type, inst.Props["color"])
+			p.Image(partSVG, cr, ui.Contain)
 
-			// Component-specific visual body
+			if inst.ID == a.Sim.SelectedPart {
+				p.Stroke(ui.Rect{X: cr.X - 2, Y: cr.Y - 2, W: cr.W + 4, H: cr.H + 4}, Colors.Accent, 7, 1.4)
+			} else if inst.Warning != "" {
+				p.Stroke(ui.Rect{X: cr.X - 2, Y: cr.Y - 2, W: cr.W + 4, H: cr.H + 4}, Colors.Danger, 7, 1.5)
+			}
+			p.Text(cr.X+2, cr.Y-11, inst.ID, 9, Colors.TextMuted)
+
+			// Dynamic simulation state overlays on top of real vector SVG
 			switch inst.Type {
 			case "led", "rgb-led":
-				ledCol := ledColorForProp(inst.Props["color"])
-				cx, cy := cr.X+cr.W/2, cr.Y+30
 				if inst.Brightness > 0.04 {
-					p.Fill(ui.Rect{X: cx - 15, Y: cy - 15, W: 30, H: 30}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.35*inst.Brightness), 15)
-					p.Fill(ui.Rect{X: cx - 9, Y: cy - 9, W: 18, H: 18}, ledCol, 9)
-				} else {
-					p.Fill(ui.Rect{X: cx - 9, Y: cy - 9, W: 18, H: 18}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.22), 9)
-					p.Stroke(ui.Rect{X: cx - 9, Y: cy - 9, W: 18, H: 18}, ledCol, 9, 1)
+					ledCol := ledColorForProp(inst.Props["color"])
+					cx, cy := cr.X+cr.W/2, cr.Y+24
+					p.Fill(ui.Rect{X: cx - 18, Y: cy - 18, W: 36, H: 36}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.35*inst.Brightness), 18)
+					p.Fill(ui.Rect{X: cx - 10, Y: cy - 10, W: 20, H: 20}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.85*inst.Brightness), 10)
 				}
-			case "button", "switch":
-				capCol := ui.RGB(72, 80, 96)
+			case "button":
 				if inst.Pressed {
-					capCol = Colors.Accent
+					p.Fill(ui.Rect{X: cr.X + 23, Y: cr.Y + 19, W: 18, H: 18}, Colors.Warning, 9)
 				}
-				p.Fill(ui.Rect{X: cr.X + 16, Y: cr.Y + 20, W: cr.W - 32, H: 22}, capCol, 5)
-				lbl := "OFF"
+			case "switch":
+				knobX := cr.X + 18
+				knobCol := Colors.TextMuted
 				if inst.Pressed {
-					lbl = "ON"
+					knobX = cr.X + 36
+					knobCol = Colors.Success
 				}
-				p.Text(cr.X+cr.W/2-8, cr.Y+26, lbl, 9.5, Colors.Text)
+				p.Fill(ui.Rect{X: knobX, Y: cr.Y + 20, W: 14, H: 10}, knobCol, 2)
 			case "potentiometer":
-				cx, cy := cr.X+cr.W/2, cr.Y+34
-				p.Fill(ui.Rect{X: cx - 14, Y: cy - 14, W: 28, H: 28}, ui.RGB(42, 47, 58), 14)
-				p.Stroke(ui.Rect{X: cx - 14, Y: cy - 14, W: 28, H: 28}, Colors.Accent, 14, 1.4)
+				cx, cy := cr.X+37, cr.Y+31
 				ang := (-2.3 + float64(inst.Value)/100.0*4.6)
-				p.Line(cx, cy, cx+float32(math.Sin(ang)*11), cy-float32(math.Cos(ang)*11), 2, Colors.Warning)
-				p.Text(cr.X+10, cr.Y+48, fmt.Sprintf("%.0f%%", inst.Value), 8.5, Colors.TextMuted)
+				p.Line(cx, cy, cx+float32(math.Sin(ang)*11), cy-float32(math.Cos(ang)*11), 2.2, Colors.Warning)
 			case "ssd1306":
-				scr := ui.Rect{X: cr.X + 12, Y: cr.Y + 18, W: 128, H: 64}
-				p.Stroke(scr, Colors.Border, 2, 1)
 				if a.Sim.oledBmp != nil {
-					p.Image(a.Sim.oledBmp, scr, ui.Contain)
+					p.Image(a.Sim.oledBmp, ui.Rect{X: cr.X + 12, Y: cr.Y + 18, W: 128, H: 64}, ui.Contain)
 				}
 			case "st7789":
-				scr := ui.Rect{X: cr.X + 10, Y: cr.Y + 18, W: 140, H: 140}
-				p.Stroke(scr, Colors.Border, 2, 1)
 				if a.Sim.tftBmp != nil {
-					p.Image(a.Sim.tftBmp, scr, ui.Contain)
+					p.Image(a.Sim.tftBmp, ui.Rect{X: cr.X + 10, Y: cr.Y + 18, W: 140, H: 140}, ui.Contain)
 				}
 			case "servo":
-				cx, cy := cr.X+cr.W/2, cr.Y+34
+				cx, cy := cr.X+41, cr.Y+31
 				ang := (float64(inst.Value) - 90.0) * math.Pi / 180.0
-				p.Fill(ui.Rect{X: cx - 10, Y: cy - 10, W: 20, H: 20}, Colors.Chrome, 10)
-				p.Line(cx, cy, cx+float32(math.Sin(ang)*18), cy-float32(math.Cos(ang)*18), 3, Colors.Warning)
-				p.Text(cr.X+8, cr.Y+44, fmt.Sprintf("%.0f°", inst.Value), 8.5, Colors.TextMuted)
+				p.Line(cx, cy, cx+float32(math.Sin(ang)*20), cy-float32(math.Cos(ang)*20), 4, ui.RGB(235, 240, 248))
 			case "buzzer":
-				col := Colors.TextDim
 				if inst.ActiveHz > 0 {
-					col = Colors.Warning
+					p.Stroke(ui.Rect{X: cr.X + 6, Y: cr.Y + 2, W: 52, H: 52}, Colors.Warning, 26, 1.8)
 				}
-				p.Fill(ui.Rect{X: cr.X + 18, Y: cr.Y + 20, W: 28, H: 28}, ui.RGB(28, 31, 38), 14)
-				p.Stroke(ui.Rect{X: cr.X + 18, Y: cr.Y + 20, W: 28, H: 28}, col, 14, 1.5)
 			case "hcsr04":
-				p.Text(cr.X+8, cr.Y+24, fmt.Sprintf("%.0f cm", inst.Value), 11, Colors.Accent)
+				p.Text(cr.X+28, cr.Y+42, fmt.Sprintf("%.0fcm", inst.Value), 9, Colors.Warning)
 			case "dht22":
-				p.Text(cr.X+8, cr.Y+24, fmt.Sprintf("%.1f °C", inst.Value), 11, Colors.Success)
+				p.Text(cr.X+16, cr.Y+42, fmt.Sprintf("%.1f°C", inst.Value), 9, ui.RGB(28, 34, 44))
 			case "bme280":
-				p.Text(cr.X+8, cr.Y+20, fmt.Sprintf("%.1f °C", inst.Value), 10, Colors.Success)
-				p.Text(cr.X+8, cr.Y+34, "1013 hPa", 9, Colors.TextMuted)
+				p.Text(cr.X+10, cr.Y+42, fmt.Sprintf("%.1f°C", inst.Value), 9, Colors.Warning)
 			case "lcd1602":
-				scr := ui.Rect{X: cr.X + 8, Y: cr.Y + 18, W: cr.W - 16, H: 36}
-				p.Fill(scr, ui.RGB(62, 118, 52), 3)
-				p.Stroke(scr, ui.RGB(36, 68, 30), 3, 1)
-				p.Text(scr.X+6, scr.Y+5, inst.Props["line1"], 9.5, ui.RGB(18, 36, 16))
-				p.Text(scr.X+6, scr.Y+19, inst.Props["line2"], 9.5, ui.RGB(18, 36, 16))
+				p.Text(cr.X+18, cr.Y+23, inst.Props["line1"], 9.5, ui.RGB(18, 36, 16))
+				p.Text(cr.X+18, cr.Y+37, inst.Props["line2"], 9.5, ui.RGB(18, 36, 16))
 			case "neopixel":
-				for i := 0; i < 8; i++ {
-					lx := cr.X + 12 + float32(i)*16
-					ly := cr.Y + 22
-					col := ui.RGB(48, 54, 66)
-					if inst.Brightness > 0.05 {
-						palette := []ui.Color{Colors.Danger, Colors.Warning, Colors.Success, Colors.Accent, Colors.Purple}
-						col = palette[i%len(palette)]
+				if inst.Brightness > 0.05 {
+					palette := []ui.Color{Colors.Danger, Colors.Warning, Colors.Success, Colors.Accent, Colors.Purple}
+					for i := 0; i < 8; i++ {
+						p.Fill(ui.Rect{X: cr.X + 12 + float32(i)*16, Y: cr.Y + 20, W: 9, H: 9}, palette[i%len(palette)], 4.5)
 					}
-					p.Fill(ui.Rect{X: lx, Y: ly, W: 11, H: 11}, col, 3)
 				}
-			default:
-				p.Text(cr.X+8, cr.Y+18, inst.Props["ohms"]+"Ω", 10, Colors.Warning)
 			}
 
-			// Component pins (highlighted on hover or active wire)
+			// Component pin hover highlights
 			for _, pp := range spec.Pins {
 				px, py := cr.X+pp.X, cr.Y+pp.Y
 				termID := inst.ID + "." + pp.Name
-				pinR := float32(3.5)
-				pinCol := ui.RGB(216, 194, 122)
 				if a.Sim.HoverTerminal == termID || a.Sim.WiringFrom == termID {
-					pinR = 5.5
-					pinCol = Colors.Accent
+					p.Fill(ui.Rect{X: px - 6, Y: py - 6, W: 12, H: 12}, ui.RGBA(97, 175, 239, 0.35), 6)
+					p.Stroke(ui.Rect{X: px - 5.5, Y: py - 5.5, W: 11, H: 11}, Colors.Accent, 5.5, 1.5)
 				}
-				p.Fill(ui.Rect{X: px - pinR, Y: py - pinR, W: pinR * 2, H: pinR * 2}, pinCol, pinR)
-				p.Text(px-6, py-14, pp.Name, 8, Colors.TextMuted)
+				p.Text(px-6, py-14, pp.Name, 8, ui.RGBA(230, 236, 244, 0.85))
 			}
 		}
 
-		// 6. Live rubber-band wire preview while clicking pin-to-pin + canvas hint
+		// 6. Live routed rubber-band wire preview while wiring pin-to-pin!
 		if a.Sim.WiringFrom != "" {
-			if sx, sy, ok := termPos(a.Sim.WiringFrom); ok && a.Sim.MouseInside {
-				ex, ey := r.X+a.Sim.MouseX, r.Y+a.Sim.MouseY
-				midX := sx + (ex-sx)*0.5
-				p.Line(sx, sy, midX, sy, 2.2, Colors.Accent)
-				p.Line(midX, sy, midX, ey, 2.2, Colors.Accent)
-				p.Line(midX, ey, ex, ey, 2.2, Colors.Accent)
-				p.Fill(ui.Rect{X: sx - 5, Y: sy - 5, W: 10, H: 10}, Colors.Accent, 5)
+			if sp, sSide, ok := localTerm(a.Sim.WiringFrom); ok && a.Sim.MouseInside {
+				previewPts := sim.RouteWire(sp, sSide, sim.Pt{X: a.Sim.MouseX, Y: a.Sim.MouseY}, "left", nil, nil)
+				pCol := Colors.Accent
+				if a.Sim.WireColor != "" {
+					pCol = parseHexColor(a.Sim.WireColor, Colors.Accent)
+				}
+				for i := 0; i < len(previewPts)-1; i++ {
+					p.Line(r.X+previewPts[i].X, r.Y+previewPts[i].Y, r.X+previewPts[i+1].X, r.Y+previewPts[i+1].Y, 2.4, pCol)
+				}
+				p.Fill(ui.Rect{X: r.X + sp.X - 5, Y: r.Y + sp.Y - 5, W: 10, H: 10}, pCol, 5)
 			}
 			p.Text(r.X+10, r.Y+r.H-16, "Wiring from "+a.Sim.WiringFrom+" — click destination pin (Esc to cancel)", 10, Colors.Accent)
 		} else if a.Sim.HoverTerminal != "" {
-			p.Text(r.X+10, r.Y+r.H-16, "Pin: "+a.Sim.HoverTerminal+" — click to start wire · drag parts to move", 10, Colors.Warning)
+			p.Text(r.X+10, r.Y+r.H-16, "Pin: "+a.Sim.HoverTerminal+" — click to route wire", 10, Colors.Warning)
+		} else if a.Sim.HoverWire >= 0 && a.Sim.HoverWire < len(d.Wires) {
+			hw := d.Wires[a.Sim.HoverWire]
+			p.Text(r.X+10, r.Y+r.H-16, "Wire: "+hw.From+" ↔ "+hw.To+" — click to recolor or delete", 10, Colors.Accent)
 		} else {
-			p.Text(r.X+10, r.Y+r.H-16, "Tip: Drag components to arrange · Click any 2 pins to wire · Click button to toggle", 9.5, Colors.TextDim)
+			p.Text(r.X+10, r.Y+r.H-16, "Drag parts · Click 2 pins to route wire · Click wire to recolor/delete · Click button to toggle", 9.5, Colors.TextDim)
 		}
 	})
+
+	// Selected Wire quick bar (recolor with Lioslab 8-color palette or Delete wire)
+	if a.Sim.SelectedWire >= 0 && a.Sim.SelectedWire < len(d.Wires) {
+		w := &d.Wires[a.Sim.SelectedWire]
+		ui.Row(c).
+			FillWidth().Height(26).Padding(0, 10).Gap(6).AlignItems(ui.Center).
+			Background(Colors.TabBar).BorderWidth(1, 0, 0, 0).BorderColor(Colors.Border).Shrink(0).
+			Children(func() {
+				ui.Text(c, fmt.Sprintf("Wire: %s ↔ %s", w.From, w.To)).Font("monospace").FontSize(10.5).TextColor(Colors.Text).NoWrap()
+				ui.Box(c).Grow(1)
+				for _, sw := range sim.WirePalette {
+					swatch := sw
+					col := parseHexColor(swatch.Hex, Colors.Success)
+					btn := ui.ButtonBase(c).Width(15).Height(15).Radius(8).Background(col).Cursor(ui.CursorPointer).Tooltip("Wire Color: " + swatch.Name)
+					if strings.EqualFold(w.Color, swatch.Hex) {
+						btn.Border(2, Colors.Text)
+					}
+					if btn.Clicked() {
+						w.Color = swatch.Hex
+						a.Sim.WireColor = swatch.Hex
+						_ = sim.SaveDiagram(a.ProjectDir, d)
+					}
+				}
+				if zedGhostBtn(c, icTrash, "Delete Wire", false).Tooltip("Remove wire (Backspace/Delete)").Clicked() {
+					d.Wires = append(d.Wires[:a.Sim.SelectedWire], d.Wires[a.Sim.SelectedWire+1:]...)
+					a.Sim.SelectedWire = -1
+					_ = sim.SaveDiagram(a.ProjectDir, d)
+				}
+			})
+	}
 }
 
 func (a *App) renderSimLogicStrip(c *ui.Context, b *sim.Bench) {

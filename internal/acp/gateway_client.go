@@ -22,11 +22,13 @@ type GatewaySession struct {
 	httpClient *http.Client
 	sessionID  string
 
-	mu        sync.Mutex
-	history   []gwMessage
-	cancelFn  context.CancelFunc
-	mode      string
-	maxRounds int
+	mu            sync.Mutex
+	history       []gwMessage
+	cancelFn      context.CancelFunc
+	mode          string
+	thinkingLevel string
+	modelList     []string
+	maxRounds     int
 }
 
 type gwMessage struct {
@@ -57,18 +59,24 @@ func StartGatewaySession(profile ProviderProfile, host HostCallbacks) (*GatewayS
 	if strings.TrimSpace(profile.Model) == "" {
 		profile.Model = "claude-sonnet-4"
 	}
-	sysPrompt := "You are the embedded firmware AI assistant inside lioside (a lightweight PlatformIO IDE). " +
-		"Help the user write, debug, and optimize C/C++/Arduino/ESP-IDF/PlatformIO firmware. " +
-		"Use the provided workspace tools (list_files, read_file, write_file, run_command) when inspecting or editing project files. " +
+	thought := strings.TrimSpace(profile.ThinkingLevel)
+	if thought == "" {
+		thought = "medium"
+	}
+	sysPrompt := "You are the embedded firmware AI assistant inside lioside (a lightweight PlatformIO + Lioslab 2D Simulator IDE). " +
+		"Help the user write, build, simulate, debug, and optimize C/C++/Arduino/ESP-IDF/PlatformIO firmware. " +
+		"Use workspace tools (list_files, read_file, write_file, run_command) and embedded IDE tools (pio_build, pio_upload, pio_test, get_diagnostics, serial_read, serial_send, sim_status, sim_control) directly whenever helpful. " +
 		"Keep explanations concise and practical."
 
 	return &GatewaySession{
-		profile:    profile,
-		host:       host,
-		httpClient: &http.Client{Timeout: 5 * time.Minute},
-		sessionID:  fmt.Sprintf("gw-%d", time.Now().UnixNano()),
-		mode:       "code",
-		maxRounds:  8,
+		profile:       profile,
+		host:          host,
+		httpClient:    &http.Client{Timeout: 5 * time.Minute},
+		sessionID:     fmt.Sprintf("gw-%d", time.Now().UnixNano()),
+		mode:          "code",
+		thinkingLevel: thought,
+		modelList:     []string{profile.Model},
+		maxRounds:     10,
 		history: []gwMessage{
 			{Role: "system", Content: sysPrompt},
 		},
@@ -96,6 +104,73 @@ func (g *GatewaySession) SetMode(_ context.Context, modeID string) error {
 	g.mode = modeID
 	g.mu.Unlock()
 	return nil
+}
+
+// SetAvailableModels updates the selectable model choices returned by ConfigOptions().
+func (g *GatewaySession) SetAvailableModels(models []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	seen := map[string]bool{}
+	out := make([]string, 0, len(models)+1)
+	if g.profile.Model != "" {
+		seen[g.profile.Model] = true
+		out = append(out, g.profile.Model)
+	}
+	for _, m := range models {
+		if m != "" && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	g.modelList = out
+}
+
+func (g *GatewaySession) ConfigOptions() []ConfigOption {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	modelChoices := make([]ConfigChoice, 0, len(g.modelList))
+	for _, m := range g.modelList {
+		modelChoices = append(modelChoices, ConfigChoice{Value: m, Name: m})
+	}
+	return []ConfigOption{
+		{
+			ID:           "model",
+			Name:         "Model",
+			Category:     "model",
+			Type:         "select",
+			CurrentValue: g.profile.Model,
+			Choices:      modelChoices,
+		},
+		{
+			ID:           "thought_level",
+			Name:         "Thinking",
+			Category:     "thought_level",
+			Type:         "select",
+			CurrentValue: g.thinkingLevel,
+			Choices: []ConfigChoice{
+				{Value: "off", Name: "Off"},
+				{Value: "low", Name: "Low"},
+				{Value: "medium", Name: "Medium"},
+				{Value: "high", Name: "High"},
+			},
+		},
+	}
+}
+
+func (g *GatewaySession) SetConfigOption(_ context.Context, configID, value string) ([]ConfigOption, error) {
+	g.mu.Lock()
+	switch configID {
+	case "model":
+		if value != "" {
+			g.profile.Model = value
+		}
+	case "thought_level":
+		if value != "" {
+			g.thinkingLevel = value
+		}
+	}
+	g.mu.Unlock()
+	return g.ConfigOptions(), nil
 }
 
 func (g *GatewaySession) Cancel() error {
@@ -173,12 +248,17 @@ func (g *GatewaySession) Prompt(ctx context.Context, blocks []ContentBlock) (str
 func (g *GatewaySession) streamCompletion(ctx context.Context, mode string) (gwMessage, error) {
 	g.mu.Lock()
 	msgs := append([]gwMessage(nil), g.history...)
+	thought := g.thinkingLevel
+	model := g.profile.Model
 	g.mu.Unlock()
 
 	payload := map[string]any{
-		"model":    g.profile.Model,
+		"model":    model,
 		"messages": msgs,
 		"stream":   true,
+	}
+	if thought != "" && thought != "off" {
+		payload["reasoning_effort"] = thought
 	}
 	if tools := g.toolDefs(mode); len(tools) > 0 {
 		payload["tools"] = tools
@@ -348,6 +428,22 @@ func (g *GatewaySession) toolDefs(mode string) []map[string]any {
 			},
 		)
 	}
+	// Append embedded IDE tools (PIO build/upload/test, diagnostics, serial monitor, Lioslab 2D simulator)
+	if g.host.CallEmbeddedTool != nil {
+		for _, et := range EmbeddedToolCatalog() {
+			if mode == "ask" && (et.Name == "pio_upload" || et.Name == "sim_control" || et.Name == "serial_send") {
+				continue
+			}
+			tools = append(tools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        et.Name,
+					"description": et.Description,
+					"parameters":  et.InputSchema,
+				},
+			})
+		}
+	}
 	return tools
 }
 
@@ -497,6 +593,38 @@ func (g *GatewaySession) executeTool(ctx context.Context, tc gwToolCall) string 
 		return res.Output
 
 	default:
+		// Dispatch to unified embedded IDE tools (pio_build, pio_upload, pio_test, serial_*, sim_*, get_diagnostics)
+		if g.host.CallEmbeddedTool != nil {
+			var args map[string]any
+			_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+			if args == nil {
+				args = map[string]any{}
+			}
+			state.Title = tc.Function.Name
+			if tc.Function.Name == "pio_upload" {
+				state.Kind = "execute"
+				emit(state)
+				if !g.askPermission(ctx, state.ID, "Upload Firmware (pio_upload)", "execute", tc.Function.Arguments) {
+					state.Status = "failed"
+					state.Output = "rejected by user"
+					emit(state)
+					return "error: user rejected pio_upload"
+				}
+			} else {
+				emit(state)
+			}
+			out, err := g.host.CallEmbeddedTool(ctx, tc.Function.Name, args)
+			if err != nil {
+				state.Status = "failed"
+				state.Output = err.Error()
+				emit(state)
+				return "error: " + err.Error()
+			}
+			state.Status = "completed"
+			state.Output = out
+			emit(state)
+			return out
+		}
 		state.Status = "failed"
 		state.Output = "unknown tool: " + tc.Function.Name
 		emit(state)

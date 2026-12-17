@@ -7,12 +7,13 @@ import (
 
 // PresetConfig carries user-configured overrides for provider discovery.
 type PresetConfig struct {
-	CustomCommand   string
-	CustomArgs      string
-	GatewayBaseURL  string
-	GatewayAPIKey   string
-	GatewayModel    string
-	GatewayTopUpURL string
+	CustomCommand        string
+	CustomArgs           string
+	GatewayBaseURL       string
+	GatewayAPIKey        string
+	GatewayModel         string
+	GatewayThinkingLevel string
+	GatewayTopUpURL      string
 }
 
 // DiscoverProviders returns the built-in AI assistant presets with live PATH detection.
@@ -40,17 +41,22 @@ func buildLiteLLMProfile(cfg PresetConfig) ProviderProfile {
 	if strings.TrimSpace(cfg.GatewayAPIKey) == "" {
 		note = "Set API Key & Base URL in Agent Settings"
 	}
+	thought := strings.TrimSpace(cfg.GatewayThinkingLevel)
+	if thought == "" {
+		thought = "medium"
+	}
 	return ProviderProfile{
-		ID:          "litellm",
-		Name:        "Lios AI Gateway (LiteLLM)",
-		Description: "Your own OpenRouter-style LiteLLM / OpenAI-compatible gateway with built-in tool calling",
-		Kind:        ProviderLiteLLM,
-		Available:   true,
-		StatusNote:  note,
-		BaseURL:     base,
-		APIKey:      strings.TrimSpace(cfg.GatewayAPIKey),
-		Model:       model,
-		TopUpURL:    strings.TrimSpace(cfg.GatewayTopUpURL),
+		ID:            "litellm",
+		Name:          "Lios AI Gateway (LiteLLM)",
+		Description:   "Your own OpenRouter-style LiteLLM / OpenAI-compatible gateway with built-in embedded IDE tools",
+		Kind:          ProviderLiteLLM,
+		Available:     true,
+		StatusNote:    note,
+		BaseURL:       base,
+		APIKey:        strings.TrimSpace(cfg.GatewayAPIKey),
+		Model:         model,
+		ThinkingLevel: thought,
+		TopUpURL:      strings.TrimSpace(cfg.GatewayTopUpURL),
 	}
 }
 

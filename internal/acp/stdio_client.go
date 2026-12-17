@@ -26,13 +26,15 @@ type StdioSession struct {
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcMessage
 
-	mu          sync.RWMutex
-	agentName   string
-	sessionID   string
-	modes       []SessionMode
-	currentMode string
-	closed      bool
-	doneCh      chan struct{}
+	mu            sync.RWMutex
+	agentName     string
+	sessionID     string
+	modes         []SessionMode
+	currentMode   string
+	configOptions []ConfigOption
+	legacyModel   bool
+	closed        bool
+	doneCh        chan struct{}
 }
 
 // StartStdioSession spawns an ACP v1 agent process, negotiates capabilities, and opens a session.
@@ -111,10 +113,14 @@ func StartStdioSession(ctx context.Context, profile ProviderProfile, cwd string,
 		}
 	}
 
+	mcpServers := profile.MCPServers
+	if mcpServers == nil {
+		mcpServers = []json.RawMessage{}
+	}
 	var sessRes SessionNewResult
 	err = s.call(initCtx, "session/new", SessionNewParams{
 		Cwd:        cwd,
-		MCPServers: []json.RawMessage{},
+		MCPServers: mcpServers,
 	}, &sessRes)
 	if err != nil {
 		_ = s.Close()
@@ -125,6 +131,30 @@ func StartStdioSession(ctx context.Context, profile ProviderProfile, cwd string,
 	if sessRes.Modes != nil {
 		s.modes = sessRes.Modes.AvailableModes
 		s.currentMode = sessRes.Modes.CurrentModeID
+	}
+	if len(sessRes.ConfigOptions) > 0 {
+		for i := range sessRes.ConfigOptions {
+			sessRes.ConfigOptions[i].HydrateChoices()
+		}
+		s.configOptions = sessRes.ConfigOptions
+	} else if sessRes.Models != nil && len(sessRes.Models.AvailableModels) > 0 {
+		// Adapt legacy ACP session/new `models` payload into a standard ConfigOption
+		opt := ConfigOption{
+			ID:           "model",
+			Name:         "Model",
+			Category:     "model",
+			Type:         "select",
+			CurrentValue: sessRes.Models.CurrentModelID,
+		}
+		for _, m := range sessRes.Models.AvailableModels {
+			name := m.Name
+			if name == "" {
+				name = m.ModelID
+			}
+			opt.Choices = append(opt.Choices, ConfigChoice{Value: m.ModelID, Name: name, Description: m.Description})
+		}
+		s.configOptions = []ConfigOption{opt}
+		s.legacyModel = true
 	}
 	s.mu.Unlock()
 	return s, nil
@@ -164,6 +194,64 @@ func (s *StdioSession) SetMode(ctx context.Context, modeID string) error {
 	s.currentMode = modeID
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *StdioSession) ConfigOptions() []ConfigOption {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]ConfigOption, len(s.configOptions))
+	copy(out, s.configOptions)
+	return out
+}
+
+func (s *StdioSession) SetConfigOption(ctx context.Context, configID, value string) ([]ConfigOption, error) {
+	s.mu.RLock()
+	useLegacy := s.legacyModel && configID == "model"
+	s.mu.RUnlock()
+
+	if useLegacy {
+		var ignored json.RawMessage
+		if err := s.call(ctx, "session/set_model", map[string]any{
+			"sessionId": s.SessionID(),
+			"modelId":   value,
+		}, &ignored); err != nil {
+			return s.ConfigOptions(), err
+		}
+		s.mu.Lock()
+		for i := range s.configOptions {
+			if s.configOptions[i].ID == "model" {
+				s.configOptions[i].CurrentValue = value
+			}
+		}
+		out := append([]ConfigOption(nil), s.configOptions...)
+		s.mu.Unlock()
+		return out, nil
+	}
+
+	var res SetConfigOptionResult
+	if err := s.call(ctx, "session/set_config_option", SetConfigOptionParams{
+		SessionID: s.SessionID(),
+		ConfigID:  configID,
+		Value:     value,
+	}, &res); err != nil {
+		return s.ConfigOptions(), err
+	}
+	for i := range res.ConfigOptions {
+		res.ConfigOptions[i].HydrateChoices()
+	}
+	s.mu.Lock()
+	if len(res.ConfigOptions) > 0 {
+		s.configOptions = res.ConfigOptions
+	} else {
+		for i := range s.configOptions {
+			if s.configOptions[i].ID == configID {
+				s.configOptions[i].CurrentValue = value
+			}
+		}
+	}
+	out := append([]ConfigOption(nil), s.configOptions...)
+	s.mu.Unlock()
+	return out, nil
 }
 
 func (s *StdioSession) Prompt(ctx context.Context, blocks []ContentBlock) (string, error) {
@@ -377,6 +465,14 @@ func (s *StdioSession) handleSessionUpdate(raw json.RawMessage) {
 		s.currentMode = env.CurrentModeID
 		s.mu.Unlock()
 		s.host.OnUpdate(UpdateEvent{Kind: UpdateMode, ModeID: env.CurrentModeID})
+	case "config_option_update":
+		for i := range env.ConfigOptions {
+			env.ConfigOptions[i].HydrateChoices()
+		}
+		s.mu.Lock()
+		s.configOptions = env.ConfigOptions
+		s.mu.Unlock()
+		s.host.OnUpdate(UpdateEvent{Kind: UpdateConfigOptions, ConfigOptions: env.ConfigOptions})
 	}
 }
 

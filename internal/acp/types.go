@@ -29,10 +29,13 @@ type ProviderProfile struct {
 	Available   bool
 	StatusNote  string
 	// LiteLLM / OpenAI-compatible gateway settings
-	BaseURL  string
-	APIKey   string
-	Model    string
-	TopUpURL string
+	BaseURL       string
+	APIKey        string
+	Model         string
+	ThinkingLevel string // "off", "low", "medium", "high"
+	TopUpURL      string
+	// MCP servers forwarded into ACP session/new
+	MCPServers []json.RawMessage
 }
 
 // --- JSON-RPC 2.0 Wire Envelope ---
@@ -108,8 +111,97 @@ type SessionModeState struct {
 }
 
 type SessionNewResult struct {
-	SessionID string            `json:"sessionId"`
-	Modes     *SessionModeState `json:"modes,omitempty"`
+	SessionID     string             `json:"sessionId"`
+	Modes         *SessionModeState  `json:"modes,omitempty"`
+	ConfigOptions []ConfigOption     `json:"configOptions,omitempty"`
+	Models        *LegacyModelsState `json:"models,omitempty"`
+}
+
+// LegacyModelsState supports older ACP agents that advertise models outside configOptions.
+type LegacyModelsState struct {
+	CurrentModelID  string `json:"currentModelId"`
+	AvailableModels []struct {
+		ModelID     string `json:"modelId"`
+		Name        string `json:"name"`
+		Description string `json:"description,omitempty"`
+	} `json:"availableModels,omitempty"`
+}
+
+// ConfigChoice is one selectable value inside an ACP SessionConfigOption.
+type ConfigChoice struct {
+	Value       string `json:"value"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Group       string `json:"-"`
+}
+
+// ConfigOption models ACP v1 SessionConfigOption (model, thought_level, mode, speed, etc.).
+type ConfigOption struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	Category     string          `json:"category,omitempty"` // "model", "thought_level", "mode", "speed"
+	Type         string          `json:"type,omitempty"`     // "select", "boolean"
+	CurrentValue string          `json:"currentValue"`
+	RawOptions   json.RawMessage `json:"options,omitempty"`
+	Choices      []ConfigChoice  `json:"-"`
+}
+
+// HydrateChoices parses either flat []ConfigChoice or grouped []{group,name,options} into Choices.
+func (o *ConfigOption) HydrateChoices() {
+	if len(o.Choices) > 0 || len(o.RawOptions) == 0 {
+		return
+	}
+	var flat []ConfigChoice
+	if err := json.Unmarshal(o.RawOptions, &flat); err == nil && len(flat) > 0 && flat[0].Value != "" {
+		o.Choices = flat
+		return
+	}
+	var grouped []struct {
+		Group   string         `json:"group"`
+		Name    string         `json:"name"`
+		Options []ConfigChoice `json:"options"`
+	}
+	if err := json.Unmarshal(o.RawOptions, &grouped); err == nil {
+		for _, g := range grouped {
+			for _, c := range g.Options {
+				c.Group = g.Name
+				o.Choices = append(o.Choices, c)
+			}
+		}
+	}
+}
+
+type SetConfigOptionParams struct {
+	SessionID string `json:"sessionId"`
+	ConfigID  string `json:"configId"`
+	Value     string `json:"value"`
+}
+
+type SetConfigOptionResult struct {
+	ConfigOptions []ConfigOption `json:"configOptions"`
+}
+
+// MCPServerStdio represents an ACP v1 stdio MCP server entry in session/new.
+type MCPServerStdio struct {
+	Name    string   `json:"name"`
+	Command string   `json:"command"`
+	Args    []string `json:"args"`
+	Env     []EnvVar `json:"env"`
+}
+
+// MCPHeader represents an HTTP header for an ACP HTTP MCP server.
+type MCPHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// MCPServerHTTP represents an ACP v1 HTTP MCP server entry in session/new.
+type MCPServerHTTP struct {
+	Type    string      `json:"type"` // "http"
+	Name    string      `json:"name"`
+	URL     string      `json:"url"`
+	Headers []MCPHeader `json:"headers"`
 }
 
 type ContentBlock struct {
@@ -156,6 +248,7 @@ type sessionUpdateEnvelope struct {
 	RawOutput     json.RawMessage   `json:"rawOutput,omitempty"`
 	Entries       []PlanEntry       `json:"entries,omitempty"`
 	CurrentModeID string            `json:"currentModeId,omitempty"`
+	ConfigOptions []ConfigOption    `json:"configOptions,omitempty"`
 	Locations     []ToolCallLoc     `json:"locations,omitempty"`
 	ToolContent   []ToolCallContent `json:"-"`
 }
@@ -270,12 +363,13 @@ type TerminalOutputResult struct {
 type UpdateKind string
 
 const (
-	UpdateTextChunk    UpdateKind = "text_chunk"
-	UpdateThoughtChunk UpdateKind = "thought_chunk"
-	UpdateToolCall     UpdateKind = "tool_call"
-	UpdatePlan         UpdateKind = "plan"
-	UpdateMode         UpdateKind = "mode"
-	UpdateStatus       UpdateKind = "status"
+	UpdateTextChunk     UpdateKind = "text_chunk"
+	UpdateThoughtChunk  UpdateKind = "thought_chunk"
+	UpdateToolCall      UpdateKind = "tool_call"
+	UpdatePlan          UpdateKind = "plan"
+	UpdateMode          UpdateKind = "mode"
+	UpdateConfigOptions UpdateKind = "config_options"
+	UpdateStatus        UpdateKind = "status"
 )
 
 // ToolCallState tracks a single tool execution card in the Agent panel.
@@ -292,11 +386,12 @@ type ToolCallState struct {
 
 // UpdateEvent is emitted by both ACP stdio and LiteLLM backends to update the UI.
 type UpdateEvent struct {
-	Kind     UpdateKind
-	Text     string
-	ToolCall *ToolCallState
-	Plan     []PlanEntry
-	ModeID   string
+	Kind          UpdateKind
+	Text          string
+	ToolCall      *ToolCallState
+	Plan          []PlanEntry
+	ModeID        string
+	ConfigOptions []ConfigOption
 }
 
 // PermissionRequest is delivered to the UI when an agent asks approval for a tool.
@@ -324,6 +419,8 @@ type HostCallbacks struct {
 	TerminalWait      func(ctx context.Context, terminalID string) (TerminalExitStatus, error)
 	TerminalKill      func(terminalID string) error
 	TerminalRelease   func(terminalID string) error
+	// Embedded IDE tools shared with both ACP (via MCP server) and LiteLLM Gateway
+	CallEmbeddedTool func(ctx context.Context, name string, args map[string]any) (string, error)
 }
 
 // Session represents a live AI assistant session (either ACP stdio or LiteLLM Gateway).
@@ -334,6 +431,8 @@ type Session interface {
 	Modes() []SessionMode
 	CurrentMode() string
 	SetMode(ctx context.Context, modeID string) error
+	ConfigOptions() []ConfigOption
+	SetConfigOption(ctx context.Context, configID, value string) ([]ConfigOption, error)
 	Prompt(ctx context.Context, blocks []ContentBlock) (string, error)
 	Cancel() error
 	Close() error

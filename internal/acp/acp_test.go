@@ -47,6 +47,39 @@ func TestHelperMockACPAgent(t *testing.T) {
 						{ID: "ask", Name: "Ask"},
 					},
 				},
+				ConfigOptions: []ConfigOption{
+					{
+						ID:           "model",
+						Name:         "Model",
+						Category:     "model",
+						Type:         "select",
+						CurrentValue: "claude-sonnet-4",
+						RawOptions:   json.RawMessage(`[{"value":"claude-sonnet-4","name":"Claude Sonnet 4"},{"value":"claude-opus-4","name":"Claude Opus 4"}]`),
+					},
+					{
+						ID:           "thought_level",
+						Name:         "Thinking",
+						Category:     "thought_level",
+						Type:         "select",
+						CurrentValue: "medium",
+						RawOptions:   json.RawMessage(`[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]`),
+					},
+				},
+			})
+			write(rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: res})
+
+		case "session/set_config_option":
+			var p SetConfigOptionParams
+			_ = json.Unmarshal(msg.Params, &p)
+			res, _ := json.Marshal(SetConfigOptionResult{
+				ConfigOptions: []ConfigOption{
+					{
+						ID:           p.ConfigID,
+						Name:         p.ConfigID,
+						CurrentValue: p.Value,
+						RawOptions:   json.RawMessage(`[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]`),
+					},
+				},
 			})
 			write(rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: res})
 
@@ -150,6 +183,14 @@ func TestStdioACPLifecycleAndCallbacks(t *testing.T) {
 	if sess.SessionID() != "sess-42" {
 		t.Fatalf("unexpected session id: %q", sess.SessionID())
 	}
+	opts := sess.ConfigOptions()
+	if len(opts) != 2 || opts[0].ID != "model" || opts[1].ID != "thought_level" {
+		t.Fatalf("expected model & thought_level configOptions, got %+v", opts)
+	}
+	updatedOpts, err := sess.SetConfigOption(ctx, "thought_level", "high")
+	if err != nil || len(updatedOpts) == 0 || updatedOpts[0].CurrentValue != "high" {
+		t.Fatalf("SetConfigOption failed: opts=%+v err=%v", updatedOpts, err)
+	}
 
 	reason, err := sess.Prompt(ctx, []ContentBlock{{Type: "text", Text: "Fix blink"}})
 	if err != nil {
@@ -239,5 +280,41 @@ func TestLiteLLMGatewayStreamAndTools(t *testing.T) {
 	}
 	if text.String() != "Updated src/main.cpp!" {
 		t.Fatalf("unexpected text output: %q", text.String())
+	}
+}
+
+func TestEmbeddedMCPServerTools(t *testing.T) {
+	calledTool := ""
+	srv, err := StartMCPServer(func(_ context.Context, name string, args map[string]any) (string, error) {
+		calledTool = name
+		return fmt.Sprintf("ran %s with %v", name, args["action"]), nil
+	})
+	if err != nil {
+		t.Fatalf("StartMCPServer failed: %v", err)
+	}
+	defer srv.Close()
+
+	// 1. tools/list
+	resp, err := http.Post(srv.URL(), "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatalf("tools/list HTTP error: %v", err)
+	}
+	var listMsg rpcMessage
+	_ = json.NewDecoder(resp.Body).Decode(&listMsg)
+	_ = resp.Body.Close()
+	if !strings.Contains(string(listMsg.Result), "pio_build") || !strings.Contains(string(listMsg.Result), "sim_control") {
+		t.Fatalf("expected pio_build and sim_control in tools/list, got %s", string(listMsg.Result))
+	}
+
+	// 2. tools/call
+	resp2, err := http.Post(srv.URL(), "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sim_control","arguments":{"action":"start"}}}`))
+	if err != nil {
+		t.Fatalf("tools/call HTTP error: %v", err)
+	}
+	var callMsg rpcMessage
+	_ = json.NewDecoder(resp2.Body).Decode(&callMsg)
+	_ = resp2.Body.Close()
+	if calledTool != "sim_control" || !strings.Contains(string(callMsg.Result), "ran sim_control with start") {
+		t.Fatalf("unexpected tools/call result: tool=%q body=%s", calledTool, string(callMsg.Result))
 	}
 }

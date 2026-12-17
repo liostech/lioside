@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/liostech/lioside/assets"
+	"github.com/liostech/lioside/internal/acp"
 	"github.com/liostech/lioside/internal/extensions"
 	"github.com/liostech/lioside/internal/ide"
 	"github.com/liostech/lioside/internal/pio"
@@ -25,6 +26,13 @@ func main() {
 	if len(os.Args) == 3 && os.Args[1] == "--export-icon" {
 		if err := os.WriteFile(os.Args[2], assets.IconPNG(512), 0o644); err != nil {
 			fmt.Fprintf(os.Stderr, "export icon: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "--mcp-bridge" {
+		if err := acp.RunMCPStdioBridge(os.Args[2]); err != nil {
+			fmt.Fprintf(os.Stderr, "mcp bridge: %v\n", err)
 			os.Exit(1)
 		}
 		return
