@@ -1,0 +1,159 @@
+package sim
+
+import (
+	"context"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestBoardMappingAndDiagramPersistence(t *testing.T) {
+	if got := MapPlatformIOBoard("esp32-s3-devkitc-1"); got != "esp32s3" {
+		t.Fatalf("expected esp32s3, got %q", got)
+	}
+	if got := MapPlatformIOBoard("uno"); got != "uno" {
+		t.Fatalf("expected uno, got %q", got)
+	}
+	if got := MapPlatformIOBoard("rpipico"); got != "pico" {
+		t.Fatalf("expected pico, got %q", got)
+	}
+
+	dir := t.TempDir()
+	d := DefaultDiagram("esp32s3")
+	part, ok := d.AddPart("ssd1306")
+	if !ok || part.ID != "ssd13061" {
+		t.Fatalf("failed to add ssd1306: ok=%v part=%+v", ok, part)
+	}
+	d.SetWire(part.ID+".SDA", "board.GPIO8", "")
+	d.SetWire(part.ID+".SCL", "board.GPIO9", "")
+
+	if err := SaveDiagram(dir, d); err != nil {
+		t.Fatalf("SaveDiagram failed: %v", err)
+	}
+	loaded := LoadDiagram(dir, "uno")
+	if loaded.Board != "esp32s3" || len(loaded.Parts) != 2 {
+		t.Fatalf("unexpected loaded diagram: board=%s parts=%d", loaded.Board, len(loaded.Parts))
+	}
+	if got := loaded.ConnectedBoardPin("ssd13061.SDA"); got != "board.GPIO8" {
+		t.Fatalf("expected SDA wired to board.GPIO8, got %q", got)
+	}
+
+	loaded.RemovePart("ssd13061")
+	if got := loaded.ConnectedBoardPin("ssd13061.SDA"); got != "" {
+		t.Fatalf("expected wire removed when part deleted, got %q", got)
+	}
+}
+
+func TestFirmwareParsersHexAndUF2(t *testing.T) {
+	hexData := []byte(":040000001122334452\n:00000001FF\n")
+	segs, err := ParseIntelHEX(hexData)
+	if err != nil || len(segs) != 1 || len(segs[0].Data) != 4 || segs[0].Data[0] != 0x11 {
+		t.Fatalf("ParseIntelHEX failed: segs=%+v err=%v", segs, err)
+	}
+
+	blk := make([]byte, 512)
+	binary.LittleEndian.PutUint32(blk[0:4], 0x0A324655)
+	binary.LittleEndian.PutUint32(blk[4:8], 0x9E5D5157)
+	binary.LittleEndian.PutUint32(blk[12:16], 0x10000100)
+	binary.LittleEndian.PutUint32(blk[16:20], 4)
+	copy(blk[32:36], []byte{0xDE, 0xAD, 0xBE, 0xEF})
+	binary.LittleEndian.PutUint32(blk[508:512], 0x0AB16F30)
+
+	uf2Segs, err := ParseUF2(blk)
+	if err != nil || len(uf2Segs) != 1 || uf2Segs[0].Addr != 0x10000100 || uf2Segs[0].Data[0] != 0xDE {
+		t.Fatalf("ParseUF2 failed: segs=%+v err=%v", uf2Segs, err)
+	}
+
+	// Verify FindPlatformIOFirmware prefers built files
+	proj := t.TempDir()
+	buildDir := filepath.Join(proj, ".pio", "build", "uno")
+	_ = os.MkdirAll(buildDir, 0o755)
+	hexPath := filepath.Join(buildDir, "firmware.hex")
+	_ = os.WriteFile(hexPath, hexData, 0o644)
+	found, err := FindPlatformIOFirmware(proj, "uno")
+	if err != nil || found != hexPath {
+		t.Fatalf("FindPlatformIOFirmware failed: found=%q err=%v", found, err)
+	}
+}
+
+func TestPeripheralsOLEDTFTAndVCD(t *testing.T) {
+	// 1. SSD1306 I2C OLED pixel draw
+	oled := NewSSD1306(0x3C)
+	if ack := oled.HandleI2C(I2COpStart, 0x3C<<1); ack != 1 {
+		t.Fatalf("expected ACK for 0x3C, got %d", ack)
+	}
+	oled.HandleI2C(I2COpWrite, 0x40) // data mode
+	oled.HandleI2C(I2COpWrite, 0x01) // pixel (0,0) ON
+	oled.HandleI2C(I2COpStop, 0)
+	img := oled.RenderRGBA(nil)
+	if img.RGBAAt(0, 0).B < 200 || img.RGBAAt(0, 1).B > 50 {
+		t.Fatalf("unexpected OLED pixels: (0,0)=%v (0,1)=%v", img.RGBAAt(0, 0), img.RGBAAt(0, 1))
+	}
+
+	// 2. ST7789 SPI TFT RGB565 pure red pixel at (0,0)
+	tft := NewSPITFT(240, 240)
+	tft.TransferByte(0x2C, false) // RAMWR
+	tft.TransferByte(0xF8, true)  // 0xF800 = pure red
+	tft.TransferByte(0x00, true)
+	px := tft.Pixels.RGBAAt(0, 0)
+	if px.R < 240 || px.G > 10 || px.B > 10 {
+		t.Fatalf("expected red TFT pixel, got %v", px)
+	}
+
+	// 3. VCD export
+	vcd := ExportVCD("Arduino Uno", []string{"D13"}, []LogicSample{
+		{TimeUs: 100, Pin: "D13", Level: 1},
+		{TimeUs: 200, Pin: "D13", Level: 0},
+	})
+	if !strings.Contains(vcd, "$var wire 1 ! D13 $end") || !strings.Contains(vcd, "#100\n1!") {
+		t.Fatalf("unexpected VCD output:\n%s", vcd)
+	}
+}
+
+func TestLiveLioslabAVRWasmBoot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cache := DefaultCache()
+	board := BoardByID("uno")
+	wasmBytes, _, _, err := cache.EnsureBoardAssets(ctx, board, nil)
+	if err != nil {
+		t.Skipf("skipping live Lioslab WASM test (offline or unreachable): %v", err)
+	}
+
+	bench := NewBench(DefaultDiagram("uno"))
+	eng, err := NewEngine(ctx, wasmBytes, board.Variant, bench.EngineHooks())
+	if err != nil {
+		t.Fatalf("NewEngine(avr.wasm) failed: %v", err)
+	}
+	defer eng.Close(ctx)
+	bench.AttachEngine(eng)
+
+	if eng.ClockHz() == 0 || eng.PinCount() < 14 {
+		t.Fatalf("unexpected avr.wasm metadata: clock=%d pins=%d", eng.ClockHz(), eng.PinCount())
+	}
+	// Load minimal AVR NOP loop (0x0000 = NOP) and execute 10,000 cycles + test snapshot/rewind
+	nops := make([]byte, 64)
+	if err := eng.WriteRegion(ctx, RegionFlash, 0, nops); err != nil {
+		t.Fatalf("WriteRegion(flash) failed: %v", err)
+	}
+	if err := eng.Reset(ctx); err != nil {
+		t.Fatalf("Reset failed: %v", err)
+	}
+	bench.CaptureSnapshot()
+	if _, err := bench.SyncStep(ctx, 10000); err != nil {
+		t.Fatalf("SyncStep failed: %v", err)
+	}
+	if eng.Cycles(ctx) == 0 {
+		t.Fatalf("expected non-zero virtual cycles after SyncStep")
+	}
+	if !bench.Rewind() {
+		t.Fatalf("expected Rewind() to restore linear-memory snapshot")
+	}
+	if eng.Cycles(ctx) != 0 {
+		t.Fatalf("expected cycles rewound to 0, got %d", eng.Cycles(ctx))
+	}
+}

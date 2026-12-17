@@ -37,12 +37,17 @@ THIRD-PARTY SOFTWARE AND ASSET NOTICES
    Note: The bundled font files are governed by the SIL OFL-1.1 license and
    are not relicensed under AGPL-3.0.
 
-6. PlatformIO Core (external / optional sidecar CLI)
+6. wazero WebAssembly Runtime (github.com/tetratelabs/wazero)
+   License: Apache License 2.0
+   Copyright (c) Tetrate Labs
+   https://github.com/tetratelabs/wazero
+
+7. PlatformIO Core (external / optional sidecar CLI)
    License: Apache License 2.0
    Copyright (c) 2014-present PlatformIO
    https://platformio.org
 
-7. Lioslab Simulation Engines & Assets (planned / sibling integration)
+8. Lioslab Simulation Engines & Assets (on-demand cached runtime)
    License: GNU Affero General Public License v3.0 (AGPL-3.0)
    https://github.com/liostech/lioslab
    (Upstream boot ROMs/loaders where bundled carry their own permissive

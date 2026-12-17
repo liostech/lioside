@@ -33,19 +33,38 @@ func (a *App) View(c *ui.Context) {
 	ui.Column(c).Fill().Background(Colors.EditorBg).Children(func() {
 		a.renderTitleBar(c)
 
-		// Pure Zed workspace: no VS Code left icon rail — full horizontal breathing room
+		// Pure Zed workspace: left sidebar + main editor/dock + optional right AI Agent panel
 		ui.Box(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+			renderWorkspaceCenter := func() {
+				if a.ShowAgentPanel {
+					// Split takes width of the first pane, so compute editor share cleanly via SplitPercent or trailing Split
+					if a.AgentPanelWidth < 280 || a.AgentPanelWidth > 680 {
+						a.AgentPanelWidth = 370
+					}
+					ui.Row(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
+						ui.Box(c).Grow(1).MinWidth(320).FillHeight().Children(func() {
+							a.renderMainColumn(c)
+						})
+						ui.Box(c).Width(a.AgentPanelWidth).FillHeight().Shrink(0).Children(func() {
+							a.renderAgentPanel(c)
+						})
+					})
+				} else {
+					a.renderMainColumn(c)
+				}
+			}
+
 			if a.ShowSidebar {
 				ui.Split(c, &a.SidebarWidth,
 					func() { a.renderSidebarPanel(c) },
-					func() { a.renderMainColumn(c) },
+					renderWorkspaceCenter,
 				).SplitReset(248).SplitLimits(ui.SplitLimits{
 					FirstMin:  190,
 					FirstMax:  440,
 					SecondMin: 420,
 				}).Fill()
 			} else {
-				a.renderMainColumn(c)
+				renderWorkspaceCenter()
 			}
 		})
 
@@ -159,6 +178,9 @@ func (a *App) handleShortcuts(c *ui.Context) {
 	if match("pio.test") {
 		a.RunTests("")
 	}
+	if match("pio.simulate") {
+		a.ToggleSimulate()
+	}
 	if match("serial.toggle") {
 		a.ToggleSerial()
 	}
@@ -178,6 +200,12 @@ func (a *App) handleShortcuts(c *ui.Context) {
 	if match("view.sidebar") {
 		a.ShowSidebar = !a.ShowSidebar
 		a.SaveAppState()
+	}
+	if match("view.agent") {
+		a.ToggleAgentPanel()
+	}
+	if a.ShowAgentPanel && !a.Agent.SettingsOpen && c.Shortcut(ui.Cmd, ui.KeyEnter) && strings.TrimSpace(a.Agent.Input) != "" {
+		a.SendAgentPrompt()
 	}
 	if match("view.libraries") {
 		a.OpenLibrariesQuick()
@@ -368,11 +396,17 @@ func (a *App) renderTitleBar(c *ui.Context) {
 					}
 				}
 
+				if zedGhostBtn(c, icCpu, "Sim", a.Sim != nil && a.Sim.Running).Label("Toggle 2D Simulator").Tooltip(a.TipWithShortcut("Simulate Firmware in Lioslab 2D Workbench", "pio.simulate")).Clicked() {
+					a.ToggleSimulate()
+				}
 				if zedGhostBtn(c, icTerminal, "Serial", a.SerialConnected).Label("Toggle Serial Monitor").Tooltip(a.TipWithShortcut("Toggle Serial Monitor", "serial.toggle")).Clicked() {
 					a.ToggleSerial()
 				}
 				if zedGhostBtn(c, icBug, "Debug", a.DebugRunning).Label("Toggle Debugger").Tooltip(a.TipWithShortcut("Start / Stop Hardware GDB Debugger", "debug.toggle")).Clicked() {
 					a.ToggleDebug()
+				}
+				if zedGhostBtn(c, icSparkles, "AI", a.ShowAgentPanel).Label("Toggle AI Assistant").Tooltip(a.TipWithShortcut("Toggle AI Assistant (ACP / LiteLLM)", "view.agent")).Clicked() {
+					a.ToggleAgentPanel()
 				}
 				if zedIconBtn(c, icCommand, a.TipWithShortcut("Command Palette", "palette.open"), a.Palette.Open).Clicked() {
 					a.Palette.Open = true
@@ -543,6 +577,9 @@ func (a *App) renderStatusBar(c *ui.Context) {
 				a.ShowBottom = !a.ShowBottom
 				a.SaveAppState()
 			}
+			if zedIconBtn(c, icPanelRight, a.TipWithShortcut("Toggle AI Assistant Panel", "view.agent"), a.ShowAgentPanel).Clicked() {
+				a.ToggleAgentPanel()
+			}
 		})
 }
 
@@ -554,6 +591,11 @@ func (a *App) paletteItems() []command.Item {
 		{ID: "app.settings", Title: "Open Settings & Font Preferences…", Detail: "Font family, size, line height, tab size, startup", Keywords: "settings preferences font size theme config", Shortcut: a.CmdShortcut("app.settings")},
 		{ID: "app.keybindings", Title: "Configure Keybindings / Shortcuts…", Detail: "Customize any keyboard shortcut", Keywords: "shortcuts keybindings hotkeys remap keys"},
 		{ID: "app.pio_install", Title: "PlatformIO: Install / Configure PlatformIO Core…", Detail: "1-click isolated installer or custom pio binary path", Keywords: "install setup platformio core runtime python pio"},
+		{ID: "view.agent", Title: "AI: Toggle AI Assistant Panel (ACP / LiteLLM)", Detail: "Antigravity, Claude Code, Codex, or LiteLLM Gateway", Keywords: "ai agent acp claude codex antigravity litellm assistant chat", Shortcut: a.CmdShortcut("view.agent")},
+		{ID: "agent.settings", Title: "AI: Configure ACP Agents & LiteLLM Gateway…", Detail: "Set Base URL, API Key, Model, or custom ACP CLI", Keywords: "ai acp litellm openrouter gateway api key model"},
+		{ID: "pio.simulate", Title: "Simulator: Run / Toggle Lioslab 2D Workbench", Detail: "Emulate MCU firmware with 2D board, parts, wiring & OLED/TFT", Keywords: "simulator sim lioslab wasm emulate board led oled tft", Shortcut: a.CmdShortcut("pio.simulate")},
+		{ID: "sim.add_part", Title: "Simulator: Add 2D Component…", Detail: "Place LED, Button, Potentiometer, OLED, TFT, or Sensor", Keywords: "sim component part led button oled tft wire"},
+		{ID: "sim.export_vcd", Title: "Simulator: Export Logic Analyzer VCD", Detail: "Write sim_trace.vcd for GTKWave / PulseView", Keywords: "sim vcd logic analyzer waveform"},
 		{ID: "app.zoom_in", Title: "Editor: Increase Font Size", Detail: fmt.Sprintf("Current: %.0f px", a.Prefs.EditorFontSize), Keywords: "font zoom larger", Shortcut: a.CmdShortcut("editor.zoom_in")},
 		{ID: "app.zoom_out", Title: "Editor: Decrease Font Size", Detail: fmt.Sprintf("Current: %.0f px", a.Prefs.EditorFontSize), Keywords: "font zoom smaller", Shortcut: a.CmdShortcut("editor.zoom_out")},
 		{ID: "app.lvgl_fix", Title: "LVGL: Generate include/lv_conf.h & Build Flags", Detail: "Enable LVGL configuration automatically", Keywords: "lvgl lv_conf.h fix setup", Disabled: !hasProj},
@@ -707,6 +749,19 @@ func (a *App) dispatchCommand(id string) {
 		a.ShowSidebar = !a.ShowSidebar
 	case "view.bottom":
 		a.ShowBottom = !a.ShowBottom
+	case "view.agent":
+		a.ToggleAgentPanel()
+	case "agent.settings":
+		a.ShowAgentPanel = true
+		a.RefreshAgentProviders()
+		a.Agent.SettingsOpen = true
+	case "pio.simulate":
+		a.ToggleSimulate()
+	case "sim.add_part":
+		a.OpenSimulator()
+		a.Sim.AddModalOpen = true
+	case "sim.export_vcd":
+		a.ExportSimVCD()
 	case "view.minimap":
 		a.ShowMinimap = !a.ShowMinimap
 	case "view.diff":

@@ -14,6 +14,8 @@ A lightweight, GPU-accelerated native desktop IDE for embedded firmware developm
 - **Automated Project Provisioning** — Create projects for ESP32, ESP32-S3, RP2040/Pico, Arduino, STM32, Teensy, and nRF52 with a live 4-step pipeline: scaffold → `pio pkg install` → `compile_commands.json` + sanitizer → `clangd` LSP indexing.
 - **Boards, Platforms, Libraries & Devices Hub** — Live search against the PlatformIO Registry v3 API, 1-click install/uninstall for libraries & platforms (with automatic `include/lv_conf.h` setup for LVGL), board/environment management, and connected USB/serial device inspection.
 - **Pure-Go Serial Monitor, Upload, GDB Debug & Unit Tests** — Native termios serial I/O with arbitrary baud rates (including `74880` & `921600`) and hardware RTS/DTR reset; 1-click Build (`⌘B`), Upload (`⌘U`), PlatformIO Unit Test Runner (`⌘T`), and hardware GDB debugging (`⌘⇧D`) with clickable gutter breakpoints.
+- **2D Interactive Lioslab Simulator (`⌘⇧R`)** — Emulate Arduino, ESP32/C3/S3, RP2040 Pico, STM32 Blue Pill, and micro:bit V2 firmware natively in pure Go (`wazero`, `CGO_ENABLED=0`) using on-demand cached [Lioslab](https://github.com/liostech/lioslab) Rust→WASM engines (`lio-abi` v6). Place & wire 2D components (LEDs, RGB, Buttons, Switches, Potentiometers, Resistors, Buzzer, SSD1306 OLED, ST7789 SPI TFT, Servo, HC-SR04, DHT22), save circuits to `lioslab.json`, pipe virtual UART to Serial Monitor, rewind time-travel snapshots, and export Logic Analyzer `.vcd` traces.
+- **AI Assistant via ACP v1 & LiteLLM Gateway (`⌘⇧A`)** — Zed-style right dock AI panel supporting **Agent Client Protocol (ACP v1)** over `stdio` (**Antigravity**, **Claude Code**, **Codex**, or custom ACP CLIs) plus a built-in OpenAI-compatible / **LiteLLM Proxy** agentic gateway with streaming SSE, workspace-scoped tool calling, approval gates, and 1-click embedded context chips (`+ File`, `+ Problems`, `+ pio.ini`, `+ Serial`, `+ Sim`).
 - **Language Intelligence & Diagnostics** — C/C++/Arduino (`.ino`) syntax highlighting + `clangd` JSON-RPC 2.0 LSP (`compile_commands.json` sanitizer eliminates cross-compiler GCC flag false positives), plus built-in `platformio.ini` syntax highlighting, autocomplete, hover docs, go-to-definition, and live diagnostics.
 - **Seamless PlatformIO Onboarding** — Detects system, Devbox, or bundled sidecar PlatformIO Core installations, or installs an isolated managed PlatformIO Core in 1 click directly from the IDE.
 - **Configurable Settings & Keybindings** — Customize editor font, font size, line height, tab size, UI scale, soft wrap, relative line numbers, and record custom keyboard shortcuts (`⌘,`).
@@ -25,14 +27,16 @@ A lightweight, GPU-accelerated native desktop IDE for embedded firmware developm
 cmd/lioside/          Application entrypoint, icon export, & window setup
 assets/               Embedded SVG/PNG icon & JetBrains Mono TTF font family
 internal/
+  acp/                ACP v1 JSON-RPC stdio client & LiteLLM/OpenAI-compatible agent gateway
   config/             Persistent app state (state.json) & configurable keybindings
   debug/              PlatformIO GDB/MI debug session manager
   extensions/         Built-in extensions (platformio.ini linter, firmware stats)
-  ide/                Zed-style GPU UI (titlebar, file explorer, editor, dock, dialogs)
+  ide/                Zed-style GPU UI (titlebar, explorer, editor, dock, ACP panel, 2D simulator)
   lang/               C/C++/Arduino & platformio.ini language definitions & lexer
   lsp/                clangd JSON-RPC 2.0 client, embedded fallback, & platformio.ini LSP
   pio/                PlatformIO CLI wrapper, Registry v3 client, compileDB sanitizer, test runner, installer
   serial/             Pure-Go termios serial monitor & port discovery (macOS/Linux/other)
+  sim/                Pure-Go wazero Lioslab WASM runtime, on-demand cache, 2D bench, OLED/TFT & VCD
 pkg/ext/              Public extension SDK (commands, hooks, diagnostics, event bus)
 ```
 
@@ -66,6 +70,8 @@ All shortcuts can be customized in **Settings → Keybindings** (`⌘,`).
 | Build Firmware | `⌘B` |
 | Upload / Flash | `⌘U` |
 | Run PlatformIO Tests | `⌘T` |
+| Run / Toggle 2D Simulator | `⌘⇧R` |
+| Toggle AI Assistant (ACP / LiteLLM) | `⌘⇧A` |
 | Toggle Serial Monitor | `⌘J` |
 | Start / Stop Debugger | `⌘⇧D` |
 | Toggle Sidebar | `⌘\` |

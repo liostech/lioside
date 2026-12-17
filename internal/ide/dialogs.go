@@ -263,6 +263,12 @@ func (a *App) renderDialogs(c *ui.Context) {
 				a.renderPIOInstallModal(c)
 			})
 	})
+
+	// 6. AI Assistant Settings (ACP v1 & LiteLLM Gateway)
+	a.renderAgentSettingsDialog(c)
+
+	// 7. 2D Simulator Add Component Dialog
+	a.renderAddSimComponentDialog(c)
 }
 
 func (a *App) renderPIOInstallModal(c *ui.Context) {

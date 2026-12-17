@@ -19,6 +19,7 @@ import (
 	"github.com/egoist/mygo/ui/command"
 	"github.com/egoist/mygo/ui/editor"
 
+	"github.com/liostech/lioside/internal/acp"
 	"github.com/liostech/lioside/internal/config"
 	"github.com/liostech/lioside/internal/debug"
 	"github.com/liostech/lioside/internal/lang"
@@ -43,11 +44,12 @@ const (
 )
 
 const (
-	BottomOutput   = 0
-	BottomSerial   = 1
-	BottomDebug    = 2
-	BottomTests    = 3
-	BottomProblems = 4
+	BottomOutput    = 0
+	BottomSerial    = 1
+	BottomDebug     = 2
+	BottomTests     = 3
+	BottomProblems  = 4
+	BottomSimulator = 5
 )
 
 // TaskActivity tracks any long-running background task (build, upload, install, compiledb)
@@ -235,11 +237,19 @@ type App struct {
 	DiagsBySource map[string]map[string][]ext.Diagnostic
 
 	// Layout
-	ShowSidebar  bool
-	SidebarWidth float32
-	ShowBottom   bool
-	BottomHeight float32
-	BottomTab    int
+	ShowSidebar     bool
+	SidebarWidth    float32
+	ShowBottom      bool
+	BottomHeight    float32
+	BottomTab       int
+	ShowAgentPanel  bool
+	AgentPanelWidth float32
+
+	// AI Assistant (ACP v1 + LiteLLM Gateway)
+	Agent *AgentState
+
+	// Lioslab 2D WASM Simulator
+	Sim *SimState
 
 	// Persisted user preferences & recent projects
 	Prefs               config.AppState
@@ -317,6 +327,8 @@ func NewApp() *App {
 		ShowBottom:       prefs.ShowBottom,
 		BottomHeight:     prefs.BottomHeight,
 		BottomTab:        BottomOutput,
+		ShowAgentPanel:   prefs.ShowAgentPanel,
+		AgentPanelWidth:  prefs.AgentPanelWidth,
 		SoftWrap:         prefs.SoftWrap,
 		ShowMinimap:      prefs.RelativeLines,
 		Prefs:            prefs,
@@ -333,6 +345,16 @@ func NewApp() *App {
 			Height:      340,
 		},
 	}
+
+	a.Agent = newAgentState(acp.PresetConfig{
+		CustomCommand:   prefs.CustomACPCommand,
+		CustomArgs:      prefs.CustomACPArgs,
+		GatewayBaseURL:  prefs.GatewayBaseURL,
+		GatewayAPIKey:   prefs.GatewayAPIKey,
+		GatewayModel:    prefs.GatewayModel,
+		GatewayTopUpURL: prefs.GatewayTopUpURL,
+	}, prefs.ActiveAgentID)
+	a.Sim = newSimState()
 
 	a.Serial = serial.NewMonitor(pioClient)
 	a.Debug = debug.NewSession(pioClient)
@@ -390,6 +412,12 @@ func (a *App) Shutdown() {
 	if a.BuildCancel != nil {
 		a.BuildCancel()
 	}
+	if a.Agent != nil {
+		a.DisconnectAgent()
+	}
+	if a.Sim != nil {
+		a.StopSimulation()
+	}
 	if a.Serial != nil {
 		a.Serial.Disconnect()
 	}
@@ -410,6 +438,11 @@ func (a *App) SaveAppState() {
 	a.Prefs.SidebarWidth = a.SidebarWidth
 	a.Prefs.ShowBottom = a.ShowBottom
 	a.Prefs.BottomHeight = a.BottomHeight
+	a.Prefs.ShowAgentPanel = a.ShowAgentPanel
+	a.Prefs.AgentPanelWidth = a.AgentPanelWidth
+	if a.Agent != nil && a.Agent.ActiveID != "" {
+		a.Prefs.ActiveAgentID = a.Agent.ActiveID
+	}
 	a.Prefs.SoftWrap = a.SoftWrap
 	a.Prefs.RelativeLines = a.ShowMinimap
 	a.Prefs.LastEnv = a.ActiveEnv
@@ -756,6 +789,7 @@ func (a *App) OpenProject(dir string) {
 	a.diagMu.Unlock()
 
 	a.ReloadWorkspace()
+	a.SyncSimDiagramForWorkspace()
 	a.appendOutput("=== Opened workspace: " + dir + " ===")
 
 	// Auto-open main source or platformio.ini
@@ -1982,6 +2016,21 @@ func (a *App) SendSerial() {
 		ending = "\r"
 	case "None":
 		ending = ""
+	}
+	// If hardware serial is disconnected but the 2D Lioslab simulator is running, pipe straight to virtual UART0!
+	if !a.SerialConnected && a.Sim != nil && a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
+		payload := []byte(txt + ending)
+		ctx := context.Background()
+		for _, ch := range payload {
+			a.Sim.Bench.Engine.SendUartRX(ctx, 0, ch)
+		}
+		a.SerialLines = append(a.SerialLines, serial.Line{
+			Timestamp: time.Now(),
+			Text:      "[sim] > " + txt,
+			Direction: "tx",
+		})
+		a.SerialInput = ""
+		return
 	}
 	if err := a.Serial.Send(txt, ending); err != nil {
 		a.queueToast("Serial Write Failed", err.Error(), true)

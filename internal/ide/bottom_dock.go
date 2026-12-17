@@ -43,6 +43,7 @@ func (a *App) renderBottomDock(c *ui.Context) {
 						{icPlug, "Serial Monitor", BottomSerial, a.SerialConnected},
 						{icBug, "Debug", BottomDebug, a.DebugRunning},
 						{icFlask, testLbl, BottomTests, (a.Activity.Active && a.Activity.Kind == "test") || a.TestSummary.Failed > 0},
+						{icCpu, "Simulator", BottomSimulator, a.Sim != nil && a.Sim.Running},
 						{icErrorCircle, probLbl, BottomProblems, errs > 0},
 					}
 					for _, dt := range dockTabs {
@@ -197,6 +198,8 @@ func (a *App) renderBottomDock(c *ui.Context) {
 				a.renderDebugTab(c)
 			case BottomTests:
 				a.renderTestsTab(c)
+			case BottomSimulator:
+				a.renderSimulatorTab(c)
 			case BottomProblems:
 				a.renderProblemsDockTab(c)
 			}

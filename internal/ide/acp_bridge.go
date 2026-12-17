@@ -1,0 +1,770 @@
+package ide
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/liostech/lioside/internal/acp"
+	"github.com/liostech/lioside/internal/pio"
+)
+
+// AgentMessage represents one chat entry in the AI Assistant panel.
+type AgentMessage struct {
+	ID           string
+	Role         string // "user", "assistant", "system", "error"
+	Text         string
+	Thought      string
+	ShowThought  bool
+	ToolCalls    []*acp.ToolCallState
+	Plan         []acp.PlanEntry
+	ContextChips []string
+	CreatedAt    time.Time
+}
+
+// managedTerm backs ACP terminal/* requests safely inside the workspace.
+type managedTerm struct {
+	id     string
+	cmd    *exec.Cmd
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	limit  int
+	trunc  bool
+	done   chan struct{}
+	exitSt *acp.TerminalExitStatus
+}
+
+// AgentState holds all UI & runtime state for the ACP / LiteLLM AI Assistant panel.
+type AgentState struct {
+	Providers       []acp.ProviderProfile
+	ActiveID        string
+	Session         acp.Session
+	Connected       bool
+	Connecting      bool
+	Streaming       bool
+	StatusText      string
+	Messages        []*AgentMessage
+	Input           string
+	SettingsOpen    bool
+	GatewayModels   []string
+	FetchingModels  bool
+	AutoAllowAlways bool
+
+	// Embedded context chips attached to the next prompt
+	AttachFile     bool
+	AttachProblems bool
+	AttachINI      bool
+	AttachSerial   bool
+	AttachSim      bool
+
+	// Active permission prompt awaiting user click
+	PendingPerm *acp.PermissionRequest
+
+	// Managed ACP terminals
+	termMu sync.Mutex
+	terms  map[string]*managedTerm
+	termN  int
+}
+
+func newAgentState(prefs acp.PresetConfig, activeID string) *AgentState {
+	providers := acp.DiscoverProviders(prefs)
+	if activeID == "" {
+		activeID = "litellm"
+	}
+	return &AgentState{
+		Providers:  providers,
+		ActiveID:   activeID,
+		StatusText: "Disconnected",
+		AttachFile: true,
+		terms:      make(map[string]*managedTerm),
+	}
+}
+
+func (a *App) agentPresetConfig() acp.PresetConfig {
+	return acp.PresetConfig{
+		CustomCommand:   a.Prefs.CustomACPCommand,
+		CustomArgs:      a.Prefs.CustomACPArgs,
+		GatewayBaseURL:  a.Prefs.GatewayBaseURL,
+		GatewayAPIKey:   a.Prefs.GatewayAPIKey,
+		GatewayModel:    a.Prefs.GatewayModel,
+		GatewayTopUpURL: a.Prefs.GatewayTopUpURL,
+	}
+}
+
+// RefreshAgentProviders re-scans PATH for Antigravity, Claude Code, Codex, Custom ACP, and LiteLLM config.
+func (a *App) RefreshAgentProviders() {
+	a.Agent.Providers = acp.DiscoverProviders(a.agentPresetConfig())
+	if a.Agent.ActiveID == "" {
+		a.Agent.ActiveID = a.Prefs.ActiveAgentID
+	}
+}
+
+// ToggleAgentPanel opens or closes the right-side Zed-style AI Assistant panel.
+func (a *App) ToggleAgentPanel() {
+	a.ShowAgentPanel = !a.ShowAgentPanel
+	a.Prefs.ShowAgentPanel = a.ShowAgentPanel
+	if a.ShowAgentPanel {
+		a.RefreshAgentProviders()
+	}
+	a.SaveAppState()
+}
+
+// SelectAgentProvider switches the active AI backend and resets the current session cleanly.
+func (a *App) SelectAgentProvider(id string) {
+	if id == a.Agent.ActiveID && a.Agent.Session != nil {
+		return
+	}
+	a.DisconnectAgent()
+	a.Agent.ActiveID = id
+	a.Prefs.ActiveAgentID = id
+	a.Agent.AutoAllowAlways = false
+	a.RefreshAgentProviders()
+	a.SaveAppState()
+}
+
+// DisconnectAgent closes any running ACP process or LiteLLM session.
+func (a *App) DisconnectAgent() {
+	if a.Agent.Session != nil {
+		_ = a.Agent.Session.Close()
+		a.Agent.Session = nil
+	}
+	a.Agent.Connected = false
+	a.Agent.Connecting = false
+	a.Agent.Streaming = false
+	a.Agent.PendingPerm = nil
+	a.Agent.StatusText = "Disconnected"
+	a.releaseAllAgentTerminals()
+}
+
+// NewAgentThread clears the conversation and starts a fresh session.
+func (a *App) NewAgentThread() {
+	a.DisconnectAgent()
+	a.Agent.Messages = nil
+	a.Agent.AutoAllowAlways = false
+	a.Agent.StatusText = "New thread ready"
+}
+
+// CancelAgentTurn stops an in-flight streaming response.
+func (a *App) CancelAgentTurn() {
+	if a.Agent.PendingPerm != nil && a.Agent.PendingPerm.Respond != nil {
+		a.Agent.PendingPerm.Respond("", true)
+		a.Agent.PendingPerm = nil
+	}
+	if a.Agent.Session != nil {
+		_ = a.Agent.Session.Cancel()
+	}
+	a.Agent.Streaming = false
+	a.Agent.StatusText = "Cancelled"
+}
+
+// FetchGatewayModelsAsync queries GET /v1/models on the configured LiteLLM / OpenAI-compatible gateway.
+func (a *App) FetchGatewayModelsAsync() {
+	if a.Agent.FetchingModels {
+		return
+	}
+	baseURL := strings.TrimSpace(a.Prefs.GatewayBaseURL)
+	apiKey := strings.TrimSpace(a.Prefs.GatewayAPIKey)
+	if baseURL == "" {
+		a.queueToast("Gateway URL Missing", "Enter your LiteLLM / OpenAI Base URL first.", true)
+		return
+	}
+	a.Agent.FetchingModels = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		models, err := acp.FetchGatewayModels(ctx, baseURL, apiKey)
+		a.updateUI(func() {
+			a.Agent.FetchingModels = false
+			if err != nil {
+				a.queueToast("Fetch Models Failed", err.Error(), true)
+				return
+			}
+			a.Agent.GatewayModels = models
+			if len(models) > 0 && a.Prefs.GatewayModel == "" {
+				a.Prefs.GatewayModel = models[0]
+			}
+			a.queueToast("Models Loaded", fmt.Sprintf("Loaded %d model(s) from gateway.", len(models)), false)
+		})
+	}()
+}
+
+// SendAgentPrompt builds embedded context blocks, ensures a live ACP/LiteLLM session, and streams the reply.
+func (a *App) SendAgentPrompt() {
+	promptText := strings.TrimSpace(a.Agent.Input)
+	if promptText == "" || a.Agent.Streaming || a.Agent.Connecting {
+		return
+	}
+	a.Agent.Input = ""
+
+	blocks, chips := a.buildAgentPromptBlocks(promptText)
+	a.Agent.Messages = append(a.Agent.Messages, &AgentMessage{
+		ID:           fmt.Sprintf("u-%d", time.Now().UnixNano()),
+		Role:         "user",
+		Text:         promptText,
+		ContextChips: chips,
+		CreatedAt:    time.Now(),
+	})
+
+	replyMsg := &AgentMessage{
+		ID:        fmt.Sprintf("a-%d", time.Now().UnixNano()),
+		Role:      "assistant",
+		CreatedAt: time.Now(),
+	}
+	a.Agent.Messages = append(a.Agent.Messages, replyMsg)
+
+	a.RefreshAgentProviders()
+	profile := acp.FindProvider(a.Agent.Providers, a.Agent.ActiveID)
+	cwd := a.ProjectDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+
+	a.Agent.Streaming = true
+	if a.Agent.Session == nil {
+		a.Agent.Connecting = true
+		a.Agent.StatusText = "Connecting to " + profile.Name + "…"
+	} else {
+		a.Agent.StatusText = "Thinking…"
+	}
+
+	go func() {
+		sess := a.Agent.Session
+		if sess == nil {
+			var err error
+			callbacks := a.makeACPCallbacks(replyMsg)
+			if profile.Kind == acp.ProviderLiteLLM {
+				sess, err = acp.StartGatewaySession(profile, callbacks)
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				sess, err = acp.StartStdioSession(ctx, profile, cwd, callbacks)
+				cancel()
+			}
+			if err != nil {
+				a.updateUI(func() {
+					a.Agent.Connecting = false
+					a.Agent.Streaming = false
+					a.Agent.Connected = false
+					a.Agent.StatusText = "Connection failed"
+					replyMsg.Role = "error"
+					replyMsg.Text = err.Error()
+				})
+				return
+			}
+			a.updateUI(func() {
+				a.Agent.Session = sess
+				a.Agent.Connecting = false
+				a.Agent.Connected = true
+				a.Agent.StatusText = "Streaming · " + sess.AgentName()
+			})
+		} else {
+			// Ensure callbacks point to the newest assistant message for this turn
+			a.rebindAgentReply(replyMsg)
+		}
+
+		ctx := context.Background()
+		reason, err := sess.Prompt(ctx, blocks)
+		a.updateUI(func() {
+			a.Agent.Streaming = false
+			a.Agent.PendingPerm = nil
+			if err != nil {
+				if replyMsg.Text == "" {
+					replyMsg.Role = "error"
+					replyMsg.Text = err.Error()
+				} else {
+					replyMsg.Text += "\n\n[Error: " + err.Error() + "]"
+				}
+				a.Agent.StatusText = "Error"
+				return
+			}
+			if reason == "cancelled" {
+				a.Agent.StatusText = "Cancelled"
+			} else {
+				a.Agent.StatusText = "Ready · " + sess.AgentName()
+			}
+		})
+	}()
+}
+
+// activeReplyTarget lets the long-lived ACP StdioSession stream into whichever message is active for the current turn.
+func (a *App) currentAgentReply() *AgentMessage {
+	for i := len(a.Agent.Messages) - 1; i >= 0; i-- {
+		if a.Agent.Messages[i].Role == "assistant" {
+			return a.Agent.Messages[i]
+		}
+	}
+	return nil
+}
+
+func (a *App) rebindAgentReply(_ *AgentMessage) {
+	// Callbacks resolve currentAgentReply() dynamically on the UI thread.
+}
+
+func (a *App) makeACPCallbacks(_ *AgentMessage) acp.HostCallbacks {
+	return acp.HostCallbacks{
+		WorkspaceDir: func() string { return a.ProjectDir },
+		OnUpdate: func(ev acp.UpdateEvent) {
+			a.updateUI(func() {
+				msg := a.currentAgentReply()
+				if msg == nil {
+					return
+				}
+				switch ev.Kind {
+				case acp.UpdateTextChunk:
+					msg.Text += ev.Text
+				case acp.UpdateThoughtChunk:
+					msg.Thought += ev.Text
+				case acp.UpdatePlan:
+					msg.Plan = ev.Plan
+				case acp.UpdateToolCall:
+					if ev.ToolCall != nil {
+						upsertToolCall(msg, ev.ToolCall)
+					}
+				}
+			})
+		},
+		OnStderr: func(line string) {
+			if strings.TrimSpace(line) != "" {
+				a.appendOutput("[acp] " + line)
+			}
+		},
+		RequestPermission: func(ctx context.Context, req acp.PermissionRequest) (string, bool) {
+			// Auto-approve read-only tools when enabled, or if user clicked "Allow Always" for this thread
+			if (req.Kind == "read" || req.Kind == "search") && a.Prefs.AgentAutoApproveRead {
+				return pickAllowOption(req.Options), false
+			}
+			if a.Agent.AutoAllowAlways {
+				return pickAllowOption(req.Options), false
+			}
+			type permAns struct {
+				optID     string
+				cancelled bool
+			}
+			ansCh := make(chan permAns, 1)
+			var once sync.Once
+			req.Respond = func(optionID string, cancelled bool) {
+				once.Do(func() {
+					if !cancelled {
+						for _, o := range req.Options {
+							if o.OptionID == optionID && o.Kind == "allow_always" {
+								a.Agent.AutoAllowAlways = true
+							}
+						}
+					}
+					ansCh <- permAns{optID: optionID, cancelled: cancelled}
+				})
+			}
+			a.updateUI(func() {
+				cp := req
+				a.Agent.PendingPerm = &cp
+				a.Agent.StatusText = "Awaiting approval…"
+			})
+			select {
+			case ans := <-ansCh:
+				a.updateUI(func() {
+					a.Agent.PendingPerm = nil
+					a.Agent.StatusText = "Streaming…"
+				})
+				return ans.optID, ans.cancelled
+			case <-ctx.Done():
+				a.updateUI(func() { a.Agent.PendingPerm = nil })
+				return "", true
+			}
+		},
+		ReadFile:        a.acpReadFile,
+		WriteFile:       a.acpWriteFile,
+		ListFiles:       a.acpListFiles,
+		TerminalCreate:  a.acpTerminalCreate,
+		TerminalOutput:  a.acpTerminalOutput,
+		TerminalWait:    a.acpTerminalWait,
+		TerminalKill:    a.acpTerminalKill,
+		TerminalRelease: a.acpTerminalRelease,
+	}
+}
+
+func pickAllowOption(opts []acp.PermissionOption) string {
+	for _, o := range opts {
+		if o.Kind == "allow_once" || o.Kind == "allow_always" {
+			return o.OptionID
+		}
+	}
+	if len(opts) > 0 {
+		return opts[0].OptionID
+	}
+	return "allow_once"
+}
+
+func upsertToolCall(msg *AgentMessage, incoming *acp.ToolCallState) {
+	for _, existing := range msg.ToolCalls {
+		if existing.ID == incoming.ID && incoming.ID != "" {
+			if incoming.Title != "" {
+				existing.Title = incoming.Title
+			}
+			if incoming.Kind != "" {
+				existing.Kind = incoming.Kind
+			}
+			if incoming.Status != "" {
+				existing.Status = incoming.Status
+			}
+			if incoming.Input != "" {
+				existing.Input = incoming.Input
+			}
+			if incoming.Output != "" {
+				existing.Output = incoming.Output
+			}
+			if incoming.Path != "" {
+				existing.Path = incoming.Path
+			}
+			return
+		}
+	}
+	cp := *incoming
+	msg.ToolCalls = append(msg.ToolCalls, &cp)
+}
+
+func (a *App) buildAgentPromptBlocks(userText string) ([]acp.ContentBlock, []string) {
+	var ctxParts []string
+	var chips []string
+
+	if a.ProjectDir != "" {
+		header := fmt.Sprintf("Workspace: %s", a.ProjectName)
+		if a.ActiveEnv != "" {
+			header += fmt.Sprintf(" | Env: %s", a.ActiveEnv)
+		}
+		if a.SelectedPort != "" {
+			header += fmt.Sprintf(" | Port: %s @ %s", a.SelectedPort, a.SelectedBaud)
+		}
+		ctxParts = append(ctxParts, header)
+	}
+
+	if a.Agent.AttachFile {
+		if tab := a.CurrentTab(); tab != nil && tab.Editor != nil {
+			content := tab.Editor.Buffer.String()
+			if len(content) > 12000 {
+				content = content[:12000] + "\n... (truncated)"
+			}
+			ctxParts = append(ctxParts, fmt.Sprintf("--- Active File: %s ---\n%s", tab.RelPath, content))
+			chips = append(chips, tab.Name)
+		}
+	}
+
+	if a.Agent.AttachINI && a.ProjectDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(a.ProjectDir, "platformio.ini")); err == nil {
+			ctxParts = append(ctxParts, "--- platformio.ini ---\n"+string(raw))
+			chips = append(chips, "platformio.ini")
+		}
+	}
+
+	if a.Agent.AttachProblems {
+		diags := a.AllDiagnostics()
+		if len(diags) > 0 {
+			var sb strings.Builder
+			sb.WriteString("--- Current Diagnostics ---\n")
+			limit := min(len(diags), 25)
+			for i := 0; i < limit; i++ {
+				d := diags[i]
+				fmt.Fprintf(&sb, "- %s:%d:%d [%s] %s\n", shortRelPath(a.ProjectDir, d.File), d.Line+1, d.Col+1, d.Source, d.Message)
+			}
+			ctxParts = append(ctxParts, sb.String())
+			chips = append(chips, fmt.Sprintf("Problems (%d)", len(diags)))
+		}
+	}
+
+	if a.Agent.AttachSerial && len(a.SerialLines) > 0 {
+		start := max(0, len(a.SerialLines)-40)
+		var lines []string
+		for _, sl := range a.SerialLines[start:] {
+			lines = append(lines, sl.Text)
+		}
+		ctxParts = append(ctxParts, "--- Recent Serial Monitor Output ---\n"+strings.Join(lines, "\n"))
+		chips = append(chips, "Serial Log")
+	}
+
+	if a.Agent.AttachSim && a.Sim != nil && a.Sim.Bench != nil {
+		ctxParts = append(ctxParts, "--- Lioslab 2D Simulator State ---\n"+a.Sim.Bench.SummaryForAI(a.Sim.VirtualTimeUs))
+		chips = append(chips, "Sim State")
+	}
+
+	blocks := make([]acp.ContentBlock, 0, 2)
+	if len(ctxParts) > 0 {
+		blocks = append(blocks, acp.ContentBlock{
+			Type: "text",
+			Text: "<ide_context>\n" + strings.Join(ctxParts, "\n\n") + "\n</ide_context>",
+		})
+	}
+	blocks = append(blocks, acp.ContentBlock{Type: "text", Text: userText})
+	return blocks, chips
+}
+
+// --- Workspace FS & Terminal Bridge Implementations ---
+
+func (a *App) resolveACPPath(rawPath string) (string, error) {
+	if a.ProjectDir == "" {
+		return "", errors.New("no workspace folder is open")
+	}
+	root := filepath.Clean(a.ProjectDir)
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return "", errors.New("empty path")
+	}
+	var target string
+	if filepath.IsAbs(p) {
+		target = filepath.Clean(p)
+	} else {
+		target = filepath.Clean(filepath.Join(root, filepath.FromSlash(p)))
+	}
+	if target != root && !strings.HasPrefix(target, root+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace root", rawPath)
+	}
+	return target, nil
+}
+
+func (a *App) acpReadFile(rawPath string, line, limit int) (string, error) {
+	target, err := a.resolveACPPath(rawPath)
+	if err != nil {
+		return "", err
+	}
+	// Prefer live open editor buffer content so unsaved edits are visible to the agent
+	var text string
+	foundOpen := false
+	for _, tab := range a.Tabs {
+		if tab.Path == target && tab.Editor != nil {
+			text = tab.Editor.Buffer.String()
+			foundOpen = true
+			break
+		}
+	}
+	if !foundOpen {
+		raw, err := os.ReadFile(target)
+		if err != nil {
+			return "", err
+		}
+		text = string(raw)
+	}
+	if line > 0 || limit > 0 {
+		lines := strings.Split(text, "\n")
+		start := max(0, line-1)
+		if start > len(lines) {
+			return "", nil
+		}
+		end := len(lines)
+		if limit > 0 && start+limit < end {
+			end = start + limit
+		}
+		text = strings.Join(lines[start:end], "\n")
+	}
+	return text, nil
+}
+
+func (a *App) acpWriteFile(rawPath, content string) error {
+	target, err := a.resolveACPPath(rawPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+		return err
+	}
+	a.updateUI(func() {
+		// Sync open tab buffer if open; otherwise refresh file tree
+		updatedOpen := false
+		for _, tab := range a.Tabs {
+			if tab.Path == target && tab.Editor != nil {
+				tab.Editor.Buffer.Reset(content)
+				tab.Original.Reset(content)
+				tab.Editor.Buffer.MarkSaved()
+				a.runBufferDiagnostics(tab)
+				updatedOpen = true
+				break
+			}
+		}
+		if !updatedOpen {
+			a.expandAncestors(target)
+			a.ReloadWorkspace()
+			a.OpenFile(target)
+		}
+		a.queueToast("Agent Updated File", shortRelPath(a.ProjectDir, target), false)
+	})
+	return nil
+}
+
+func (a *App) acpListFiles() ([]string, error) {
+	if a.ProjectDir == "" {
+		return nil, errors.New("no workspace open")
+	}
+	nodes, err := pio.ScanWorkspaceFiles(a.ProjectDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	var walk func(list []*pio.FileNode)
+	walk = func(list []*pio.FileNode) {
+		for _, n := range list {
+			if n.IsDir {
+				walk(n.Kids)
+			} else {
+				out = append(out, n.Rel)
+			}
+		}
+	}
+	walk(nodes)
+	return out, nil
+}
+
+func (a *App) acpTerminalCreate(params acp.TerminalCreateParams) (string, error) {
+	cwd := a.ProjectDir
+	if params.Cwd != "" {
+		if resolved, err := a.resolveACPPath(params.Cwd); err == nil {
+			cwd = resolved
+		}
+	}
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	cmd := exec.Command(params.Command, params.Args...)
+	cmd.Dir = cwd
+	env := os.Environ()
+	for _, kv := range params.Env {
+		env = append(env, kv.Name+"="+kv.Value)
+	}
+	cmd.Env = env
+
+	limit := 64 * 1024
+	if params.OutputByteLimit != nil && *params.OutputByteLimit > 0 {
+		limit = *params.OutputByteLimit
+	}
+	mt := &managedTerm{
+		cmd:   cmd,
+		limit: limit,
+		done:  make(chan struct{}),
+	}
+	cmd.Stdout = mt
+	cmd.Stderr = mt
+
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+
+	a.Agent.termMu.Lock()
+	a.Agent.termN++
+	id := fmt.Sprintf("term-%d", a.Agent.termN)
+	mt.id = id
+	a.Agent.terms[id] = mt
+	a.Agent.termMu.Unlock()
+
+	go func() {
+		err := cmd.Wait()
+		code := 0
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else {
+				code = 1
+			}
+		}
+		mt.mu.Lock()
+		mt.exitSt = &acp.TerminalExitStatus{ExitCode: &code}
+		mt.mu.Unlock()
+		close(mt.done)
+	}()
+	return id, nil
+}
+
+func (m *managedTerm) Write(p []byte) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.buf.Len()+len(p) <= m.limit {
+		_, _ = m.buf.Write(p)
+	} else {
+		rem := m.limit - m.buf.Len()
+		if rem > 0 {
+			_, _ = m.buf.Write(p[:rem])
+		}
+		m.trunc = true
+	}
+	return len(p), nil
+}
+
+func (a *App) getAgentTerm(id string) (*managedTerm, error) {
+	a.Agent.termMu.Lock()
+	defer a.Agent.termMu.Unlock()
+	t, ok := a.Agent.terms[id]
+	if !ok {
+		return nil, fmt.Errorf("unknown terminal %q", id)
+	}
+	return t, nil
+}
+
+func (a *App) acpTerminalOutput(id string) (acp.TerminalOutputResult, error) {
+	t, err := a.getAgentTerm(id)
+	if err != nil {
+		return acp.TerminalOutputResult{}, err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return acp.TerminalOutputResult{
+		Output:     t.buf.String(),
+		Truncated:  t.trunc,
+		ExitStatus: t.exitSt,
+	}, nil
+}
+
+func (a *App) acpTerminalWait(ctx context.Context, id string) (acp.TerminalExitStatus, error) {
+	t, err := a.getAgentTerm(id)
+	if err != nil {
+		return acp.TerminalExitStatus{}, err
+	}
+	select {
+	case <-t.done:
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.exitSt != nil {
+			return *t.exitSt, nil
+		}
+		return acp.TerminalExitStatus{}, nil
+	case <-ctx.Done():
+		return acp.TerminalExitStatus{}, ctx.Err()
+	}
+}
+
+func (a *App) acpTerminalKill(id string) error {
+	t, err := a.getAgentTerm(id)
+	if err != nil {
+		return err
+	}
+	if t.cmd != nil && t.cmd.Process != nil {
+		_ = t.cmd.Process.Kill()
+	}
+	return nil
+}
+
+func (a *App) acpTerminalRelease(id string) error {
+	a.Agent.termMu.Lock()
+	t, ok := a.Agent.terms[id]
+	delete(a.Agent.terms, id)
+	a.Agent.termMu.Unlock()
+	if ok && t.cmd != nil && t.cmd.Process != nil {
+		_ = t.cmd.Process.Kill()
+	}
+	return nil
+}
+
+func (a *App) releaseAllAgentTerminals() {
+	a.Agent.termMu.Lock()
+	terms := a.Agent.terms
+	a.Agent.terms = make(map[string]*managedTerm)
+	a.Agent.termMu.Unlock()
+	for _, t := range terms {
+		if t.cmd != nil && t.cmd.Process != nil {
+			_ = t.cmd.Process.Kill()
+		}
+	}
+}

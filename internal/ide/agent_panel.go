@@ -1,0 +1,636 @@
+package ide
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/liostech/lioside/internal/acp"
+)
+
+// renderAgentPanel renders the Zed-style Right Dock AI Assistant (ACP v1 + LiteLLM Gateway).
+func (a *App) renderAgentPanel(c *ui.Context) {
+	ui.Column(c).
+		Fill().
+		MinWidth(0).
+		MinHeight(0).
+		Background(Colors.Dock).
+		BorderWidth(0, 0, 0, 1).
+		BorderColor(Colors.Border).
+		Children(func() {
+			a.renderAgentHeader(c)
+			a.renderAgentStatusStrip(c)
+			a.renderAgentTimeline(c)
+			if a.Agent.PendingPerm != nil {
+				a.renderAgentPermissionCard(c, a.Agent.PendingPerm)
+			}
+			a.renderAgentComposer(c)
+		})
+}
+
+func (a *App) renderAgentHeader(c *ui.Context) {
+	ui.Row(c).
+		FillWidth().
+		Height(32).
+		Padding(0, 8).
+		Gap(5).
+		AlignItems(ui.Center).
+		Background(Colors.Chrome).
+		BorderWidth(0, 0, 1, 0).
+		BorderColor(Colors.Border).
+		Shrink(0).
+		Children(func() {
+			ui.Icon(c, icSparkles).FontSize(13).TextColor(Colors.Accent)
+
+			// Provider dropdown (Lios AI Gateway / Antigravity / Claude Code / Codex / Custom ACP)
+			providerNames := make([]string, 0, len(a.Agent.Providers))
+			nameToID := make(map[string]string, len(a.Agent.Providers))
+			activeName := ""
+			for _, p := range a.Agent.Providers {
+				providerNames = append(providerNames, p.Name)
+				nameToID[p.Name] = p.ID
+				if p.ID == a.Agent.ActiveID {
+					activeName = p.Name
+				}
+			}
+			if activeName == "" && len(providerNames) > 0 {
+				activeName = providerNames[0]
+			}
+			selName := activeName
+			if zedSelect(c, &selName, providerNames, nil, "Select AI Provider (ACP Agent or LiteLLM Gateway)").Changed() {
+				if id, ok := nameToID[selName]; ok {
+					a.SelectAgentProvider(id)
+				}
+			}
+
+			ui.Box(c).Grow(1)
+
+			if zedIconBtn(c, icPlus, "New AI Conversation Thread", false).Clicked() {
+				a.NewAgentThread()
+			}
+			if zedIconBtn(c, icFileConfig, "Configure AI Providers, LiteLLM Gateway & ACP CLI", a.Agent.SettingsOpen).Clicked() {
+				a.RefreshAgentProviders()
+				a.Agent.SettingsOpen = true
+			}
+			if zedIconBtn(c, icClose, a.TipWithShortcut("Close AI Agent Panel", "view.agent"), false).Clicked() {
+				a.ToggleAgentPanel()
+			}
+		})
+}
+
+func (a *App) renderAgentStatusStrip(c *ui.Context) {
+	prof := acp.FindProvider(a.Agent.Providers, a.Agent.ActiveID)
+	dotCol := Colors.TextDim
+	if a.Agent.Streaming || a.Agent.Connecting {
+		dotCol = Colors.Accent
+	} else if a.Agent.Connected {
+		dotCol = Colors.Success
+	} else if !prof.Available {
+		dotCol = Colors.Warning
+	}
+
+	ui.Row(c).
+		FillWidth().
+		Height(26).
+		Padding(0, 10).
+		Gap(6).
+		AlignItems(ui.Center).
+		Background(Colors.Surface).
+		BorderWidth(0, 0, 1, 0).
+		BorderColor(Colors.BorderSub).
+		Shrink(0).
+		Children(func() {
+			if a.Agent.Streaming || a.Agent.Connecting {
+				ui.Spinner(c).FontSize(10).TextColor(Colors.Accent).Label("Agent active")
+			} else {
+				ui.Box(c).Width(6).Height(6).Radius(3).Background(dotCol)
+			}
+			status := a.Agent.StatusText
+			if status == "" || status == "Disconnected" {
+				status = prof.StatusNote
+			}
+			ui.Text(c, status).FontSize(11).TextColor(Colors.TextMuted).NoWrap().Grow(1)
+
+			// Show model badge for LiteLLM or mode switcher for live session
+			if prof.Kind == acp.ProviderLiteLLM {
+				modelLabel := a.Prefs.GatewayModel
+				if modelLabel == "" {
+					modelLabel = "set model"
+				}
+				mBtn := ui.ButtonBase(c).
+					Height(18).Padding(0, 6).Radius(4).
+					Background(Colors.Dock).
+					Border(1, Colors.Border).
+					AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).
+					Tooltip("Configure LiteLLM Gateway URL, API Key & Model")
+				mBtn.Children(func() {
+					ui.Text(c, modelLabel).Font("monospace").FontSize(10).TextColor(Colors.Accent).NoWrap()
+				})
+				if mBtn.Clicked() {
+					a.Agent.SettingsOpen = true
+				}
+			} else if a.Agent.Session != nil && len(a.Agent.Session.Modes()) > 0 {
+				modes := a.Agent.Session.Modes()
+				cur := a.Agent.Session.CurrentMode()
+				modeNames := make([]string, 0, len(modes))
+				for _, m := range modes {
+					modeNames = append(modeNames, m.ID)
+				}
+				if zedSelect(c, &cur, modeNames, nil, "Switch ACP Agent Mode").Changed() {
+					go func(m string) {
+						_ = a.Agent.Session.SetMode(context.Background(), m)
+					}(cur)
+				}
+			}
+		})
+}
+
+func (a *App) renderAgentTimeline(c *ui.Context) {
+	ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Padding(10).Children(func() {
+		if len(a.Agent.Messages) == 0 {
+			a.renderAgentEmptyState(c)
+			return
+		}
+		ui.Column(c).FillWidth().Gap(10).Children(func() {
+			for _, msg := range a.Agent.Messages {
+				a.renderAgentMessage(c, msg)
+			}
+		})
+	})
+}
+
+func (a *App) renderAgentEmptyState(c *ui.Context) {
+	prof := acp.FindProvider(a.Agent.Providers, a.Agent.ActiveID)
+	ui.Column(c).FillWidth().Padding(18, 12).Gap(10).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, icSparkles).FontSize(18).TextColor(Colors.Accent)
+			ui.Text(c, "Embedded AI Assistant").FontSize(14).FontWeight(600).TextColor(Colors.Text)
+		})
+		ui.Text(c, "Chat via ACP (Antigravity, Claude Code, Codex) or your own LiteLLM / OpenAI-compatible gateway. Attach active code, compiler errors, platformio.ini, or serial logs with one click.").
+			FontSize(11.5).TextColor(Colors.TextMuted)
+
+		// Active provider card
+		ui.Column(c).FillWidth().Padding(10).Gap(6).Radius(6).Background(Colors.Surface).Border(1, Colors.Border).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Text(c, prof.Name).FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+				if zedGhostBtn(c, icFileConfig, "Configure", false).Tooltip("Open AI Provider & LiteLLM Settings").Clicked() {
+					a.Agent.SettingsOpen = true
+				}
+			})
+			ui.Text(c, prof.Description).FontSize(11).TextColor(Colors.TextMuted)
+			ui.Text(c, prof.StatusNote).Font("monospace").FontSize(10.5).TextColor(Colors.Accent)
+		})
+
+		// Quick starter prompts for embedded dev
+		ui.Text(c, "QUICK PROMPTS").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).PaddingTop(4)
+		starters := []struct {
+			label  string
+			prompt string
+		}{
+			{"Fix current build errors", "Inspect my current diagnostics and platformio.ini, then fix the firmware build errors."},
+			{"Explain active firmware file", "Explain what the active file does, including pin assignments and timing."},
+			{"Add unit test for active env", "Write a PlatformIO Unity test under test/ for this project's main logic."},
+		}
+		for _, st := range starters {
+			btn := ui.ButtonBase(c).
+				FillWidth().Padding(7, 10).Radius(5).
+				Background(Colors.Surface).Border(1, Colors.BorderSub).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			if btn.Hovered() {
+				btn.Background(Colors.SurfaceHov).Border(1, Colors.Border)
+			}
+			btn.Children(func() {
+				ui.Text(c, st.label).FontSize(11.5).TextColor(Colors.Text)
+			})
+			if btn.Clicked() {
+				a.Agent.Input = st.prompt
+				if st.label == "Fix current build errors" {
+					a.Agent.AttachProblems = true
+					a.Agent.AttachINI = true
+				}
+				a.SendAgentPrompt()
+			}
+		}
+	})
+}
+
+func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
+	switch msg.Role {
+	case "user":
+		ui.Column(c).
+			FillWidth().
+			Padding(8, 10).
+			Gap(5).
+			Radius(6).
+			Background(Colors.Surface).
+			Border(1, Colors.Border).
+			Children(func() {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "You").FontSize(10.5).FontWeight(600).TextColor(Colors.Accent)
+					for _, chip := range msg.ContextChips {
+						ui.Box(c).Padding(1, 5).Radius(3).Background(Colors.Dock).Children(func() {
+							ui.Text(c, chip).Font("monospace").FontSize(9.5).TextColor(Colors.TextMuted)
+						})
+					}
+				})
+				ui.Text(c, msg.Text).FontSize(12).TextColor(Colors.Text)
+			})
+
+	case "error":
+		ui.Column(c).
+			FillWidth().
+			Padding(8, 10).
+			Gap(4).
+			Radius(6).
+			Background(Colors.DangerBg).
+			Border(1, ui.RGBA(224, 108, 117, 0.45)).
+			Children(func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, icErrorCircle).FontSize(12).TextColor(Colors.Danger)
+					ui.Text(c, "Agent Error").FontSize(11).FontWeight(600).TextColor(Colors.Danger)
+				})
+				ui.Text(c, msg.Text).Font("monospace").FontSize(11).TextColor(Colors.Text)
+			})
+
+	default:
+		ui.Column(c).FillWidth().Gap(6).Padding(2, 2).Children(func() {
+			// Collapsible Thinking block
+			if msg.Thought != "" {
+				thBtn := ui.ButtonBase(c).
+					FillWidth().Padding(4, 6).Gap(5).Radius(4).
+					Background(Colors.Surface).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				thBtn.Children(func() {
+					chev := icChevronRight
+					if msg.ShowThought {
+						chev = icChevronDown
+					}
+					ui.Icon(c, chev).FontSize(10).TextColor(Colors.TextMuted)
+					ui.Text(c, "Thinking").FontSize(11).FontWeight(500).TextColor(Colors.TextMuted)
+				})
+				if thBtn.Clicked() {
+					msg.ShowThought = !msg.ShowThought
+				}
+				if msg.ShowThought {
+					ui.Box(c).FillWidth().Padding(6, 8).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
+						ui.Text(c, msg.Thought).Font("monospace").FontSize(10.5).TextColor(Colors.TextDim)
+					})
+				}
+			}
+
+			// Plan checklist
+			if len(msg.Plan) > 0 {
+				ui.Column(c).FillWidth().Padding(7, 9).Gap(3).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+					ui.Text(c, "PLAN").FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim)
+					for _, step := range msg.Plan {
+						col := Colors.TextMuted
+						prefix := "○ "
+						switch step.Status {
+						case "completed":
+							col = Colors.Success
+							prefix = "✓ "
+						case "in_progress":
+							col = Colors.Accent
+							prefix = "▸ "
+						}
+						ui.Text(c, prefix+step.Content).FontSize(11).TextColor(col)
+					}
+				})
+			}
+
+			// Tool Call rows
+			for _, tc := range msg.ToolCalls {
+				tcCol := Colors.Accent
+				tcIcon := icTerminal
+				switch tc.Status {
+				case "completed":
+					tcCol = Colors.Success
+					tcIcon = icCheck
+				case "failed":
+					tcCol = Colors.Danger
+					tcIcon = icErrorCircle
+				}
+				row := ui.ButtonBase(c).
+					FillWidth().Padding(5, 8).Gap(6).Radius(4).
+					Background(Colors.Surface).Border(1, Colors.BorderSub).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				if row.Hovered() {
+					row.Background(Colors.SurfaceHov)
+				}
+				row.Children(func() {
+					if tc.Status == "in_progress" || tc.Status == "pending" {
+						ui.Spinner(c).FontSize(10).TextColor(Colors.Accent).Label(tc.Title)
+					} else {
+						ui.Icon(c, tcIcon).FontSize(11).TextColor(tcCol)
+					}
+					title := tc.Title
+					if title == "" {
+						title = tc.Kind
+					}
+					ui.Text(c, title).Font("monospace").FontSize(11).TextColor(Colors.Text).NoWrap().Grow(1)
+					if tc.Status != "" {
+						ui.Text(c, tc.Status).FontSize(10).TextColor(tcCol).NoWrap()
+					}
+				})
+				if row.Clicked() {
+					tc.Expanded = !tc.Expanded
+				}
+				if tc.Expanded && (tc.Input != "" || tc.Output != "") {
+					ui.Column(c).FillWidth().Padding(6, 8).Gap(4).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
+						if tc.Input != "" {
+							ui.Text(c, "In: "+tc.Input).Font("monospace").FontSize(10).TextColor(Colors.TextDim)
+						}
+						if tc.Output != "" {
+							out := tc.Output
+							if len(out) > 600 {
+								out = out[:600] + "\n…"
+							}
+							ui.Text(c, out).Font("monospace").FontSize(10).TextColor(Colors.TextMuted)
+						}
+					})
+				}
+			}
+
+			// Assistant main response body
+			if msg.Text != "" {
+				ui.Box(c).FillWidth().Padding(2, 4).Children(func() {
+					ui.Text(c, msg.Text).FontSize(12).TextColor(Colors.Text)
+				})
+			} else if a.Agent.Streaming && msg == a.currentAgentReply() {
+				ui.Row(c).Gap(6).Padding(4).AlignItems(ui.Center).Children(func() {
+					ui.Spinner(c).FontSize(11).TextColor(Colors.Accent).Label("Waiting for agent")
+					ui.Text(c, "Waiting for response…").FontSize(11.5).TextColor(Colors.TextMuted)
+				})
+			}
+		})
+	}
+}
+
+func (a *App) renderAgentPermissionCard(c *ui.Context, req *acp.PermissionRequest) {
+	ui.Column(c).
+		FillWidth().
+		Padding(9, 10).
+		Gap(6).
+		Background(Colors.WarningBg).
+		BorderWidth(1, 0, 0, 0).
+		BorderColor(Colors.Warning).
+		Shrink(0).
+		Children(func() {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, icWarnTri).FontSize(13).TextColor(Colors.Warning)
+				ui.Text(c, "Permission Required").FontSize(11.5).FontWeight(600).TextColor(Colors.Warning)
+			})
+			ui.Text(c, req.Title).Font("monospace").FontSize(11.5).TextColor(Colors.Text)
+			if req.Detail != "" {
+				ui.Text(c, req.Detail).Font("monospace").FontSize(10.5).TextColor(Colors.TextMuted)
+			}
+			ui.Row(c).FillWidth().Gap(6).PaddingTop(2).Children(func() {
+				for _, opt := range req.Options {
+					bg := Colors.Surface
+					fg := Colors.Text
+					if opt.Kind == "allow_once" || opt.Kind == "allow_always" {
+						bg = Colors.AccentBg
+						fg = Colors.Accent
+					} else if strings.HasPrefix(opt.Kind, "reject") {
+						bg = Colors.DangerBg
+						fg = Colors.Danger
+					}
+					btn := ui.ButtonBase(c).
+						Height(24).Padding(0, 9).Radius(4).
+						Background(bg).Border(1, Colors.Border).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					btn.Children(func() {
+						ui.Text(c, opt.Name).FontSize(11).FontWeight(500).TextColor(fg).NoWrap()
+					})
+					if btn.Clicked() && req.Respond != nil {
+						cancelled := strings.HasPrefix(opt.Kind, "reject")
+						req.Respond(opt.OptionID, cancelled)
+					}
+				}
+			})
+		})
+}
+
+func (a *App) renderAgentComposer(c *ui.Context) {
+	ui.Column(c).
+		FillWidth().
+		Padding(8).
+		Gap(6).
+		Background(Colors.Chrome).
+		BorderWidth(1, 0, 0, 0).
+		BorderColor(Colors.Border).
+		Shrink(0).
+		Children(func() {
+			// Embedded context attachment pills
+			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+				ctxToggle := func(label string, tip string, active *bool) {
+					bg := Colors.Surface
+					fg := Colors.TextMuted
+					border := Colors.BorderSub
+					if *active {
+						bg = Colors.AccentBg
+						fg = Colors.Accent
+						border = ui.RGBA(97, 175, 239, 0.45)
+					}
+					b := ui.ButtonBase(c).
+						Height(20).Padding(0, 6).Radius(4).
+						Background(bg).Border(1, border).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).
+						Tooltip(tip)
+					b.Children(func() {
+						ui.Text(c, label).FontSize(10).FontWeight(500).TextColor(fg).NoWrap()
+					})
+					if b.Clicked() {
+						*active = !*active
+					}
+				}
+				ctxToggle("+ File", "Attach active editor file", &a.Agent.AttachFile)
+				ctxToggle("+ Problems", "Attach current compiler & clangd diagnostics", &a.Agent.AttachProblems)
+				ctxToggle("+ pio.ini", "Attach platformio.ini", &a.Agent.AttachINI)
+				ctxToggle("+ Serial", "Attach recent Serial Monitor output", &a.Agent.AttachSerial)
+				ctxToggle("+ Sim", "Attach live Lioslab 2D simulator board, parts, wiring & pin states", &a.Agent.AttachSim)
+			})
+
+			// Prompt textarea
+			ta := ui.TextArea(c, &a.Agent.Input).
+				Placeholder("Ask AI about your firmware, pins, errors… (Cmd+Enter to send)").
+				FillWidth().
+				Height(68)
+			if ta.Submitted() {
+				a.SendAgentPrompt()
+			}
+
+			// Footer actions
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "Cmd+Enter to send").FontSize(10).TextColor(Colors.TextDim).Grow(1)
+				if a.Agent.Streaming {
+					stopBtn := ui.ButtonBase(c).
+						Height(24).Padding(0, 10).Gap(5).Radius(4).
+						Background(Colors.DangerBg).Border(1, Colors.Danger).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					stopBtn.Children(func() {
+						ui.Icon(c, icStop).FontSize(10).TextColor(Colors.Danger)
+						ui.Text(c, "Stop").FontSize(11).FontWeight(500).TextColor(Colors.Danger)
+					})
+					if stopBtn.Clicked() {
+						a.CancelAgentTurn()
+					}
+				} else {
+					sendBtn := ui.ButtonBase(c).
+						Height(24).Padding(0, 10).Gap(5).Radius(4).
+						Background(Colors.Accent).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					sendBtn.Children(func() {
+						ui.Icon(c, icSend).FontSize(11).TextColor(Colors.EditorBg)
+						ui.Text(c, "Send").FontSize(11).FontWeight(600).TextColor(Colors.EditorBg)
+					})
+					if sendBtn.Clicked() {
+						a.SendAgentPrompt()
+					}
+				}
+			})
+		})
+}
+
+// renderAgentSettingsDialog configures LiteLLM / OpenAI-compatible Gateway & ACP CLI agents.
+func (a *App) renderAgentSettingsDialog(c *ui.Context) {
+	if !a.Agent.SettingsOpen {
+		return
+	}
+	ui.DialogBase(c, &a.Agent.SettingsOpen, func(backdrop ui.Element, panel ui.Element) {
+		backdrop.Background(ui.RGBA(0, 0, 0, 0.55)).AlignItems(ui.Center).Justify(ui.Center)
+		panel.
+			Width(540).
+			MaxHeight(640).
+			Background(Colors.Dock).
+			Border(1, Colors.Border).
+			Radius(8).
+			Padding(16).
+			Gap(12).
+			Shadow(0, 16, 40, 0, ui.RGBA(0, 0, 0, 0.55)).
+			Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Icon(c, icSparkles).FontSize(15).TextColor(Colors.Accent)
+					ui.Text(c, "AI Assistant Settings (ACP & LiteLLM Gateway)").FontSize(14).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					if zedIconBtn(c, icClose, "Close", false).Clicked() {
+						a.Agent.SettingsOpen = false
+					}
+				})
+
+				ui.Scroll(c).FillWidth().MaxHeight(490).Children(func() {
+					ui.Column(c).FillWidth().Gap(12).Children(func() {
+						// Section 1: Own LiteLLM / OpenRouter-style Gateway
+						ui.Column(c).FillWidth().Padding(10).Gap(8).Radius(6).Background(Colors.Surface).Border(1, Colors.Border).Children(func() {
+							ui.Text(c, "Lios AI Gateway (LiteLLM / OpenAI-Compatible)").FontSize(12).FontWeight(600).TextColor(Colors.Text)
+							ui.Text(c, "Point to your own LiteLLM Proxy or OpenRouter-compatible endpoint. Built-in tool calling & workspace permissions work out of the box.").FontSize(11).TextColor(Colors.TextMuted)
+
+							ui.Column(c).FillWidth().Gap(3).Children(func() {
+								ui.Text(c, "Base URL").FontSize(11).TextColor(Colors.TextMuted)
+								ui.TextInput(c, &a.Prefs.GatewayBaseURL).Placeholder("https://api.yourdomain.com/v1").FillWidth()
+							})
+							ui.Column(c).FillWidth().Gap(3).Children(func() {
+								ui.Text(c, "API Key").FontSize(11).TextColor(Colors.TextMuted)
+								ui.TextInput(c, &a.Prefs.GatewayAPIKey).Placeholder("sk-...").FillWidth()
+							})
+							ui.Column(c).FillWidth().Gap(3).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+									ui.Text(c, "Model ID").FontSize(11).TextColor(Colors.TextMuted).Grow(1)
+									label := "Fetch Models"
+									if a.Agent.FetchingModels {
+										label = "Fetching…"
+									}
+									if zedGhostBtn(c, icRefresh, label, false).Tooltip("Query GET /v1/models from Gateway").Clicked() {
+										a.FetchGatewayModelsAsync()
+									}
+								})
+								ui.TextInput(c, &a.Prefs.GatewayModel).Placeholder("claude-sonnet-4").FillWidth()
+								if len(a.Agent.GatewayModels) > 0 {
+									ui.Row(c).FillWidth().Gap(4).Wrap().PaddingTop(2).Children(func() {
+										limit := min(len(a.Agent.GatewayModels), 8)
+										for i := 0; i < limit; i++ {
+											m := a.Agent.GatewayModels[i]
+											if zedGhostBtn(c, nil, m, a.Prefs.GatewayModel == m).Clicked() {
+												a.Prefs.GatewayModel = m
+											}
+										}
+									})
+								}
+							})
+							ui.Column(c).FillWidth().Gap(3).Children(func() {
+								ui.Text(c, "Top-Up / Billing URL (optional, for future credit top-up)").FontSize(11).TextColor(Colors.TextMuted)
+								ui.TextInput(c, &a.Prefs.GatewayTopUpURL).Placeholder("https://billing.yourdomain.com/topup").FillWidth()
+							})
+						})
+
+						// Section 2: Detected ACP CLI Agents
+						ui.Column(c).FillWidth().Padding(10).Gap(6).Radius(6).Background(Colors.Surface).Border(1, Colors.Border).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+								ui.Text(c, "ACP v1 Local Agents (Antigravity, Claude Code, Codex)").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+								if zedGhostBtn(c, icRefresh, "Rescan PATH", false).Clicked() {
+									a.RefreshAgentProviders()
+								}
+							})
+							for _, p := range a.Agent.Providers {
+								if p.Kind != acp.ProviderACPStdio {
+									continue
+								}
+								ui.Row(c).FillWidth().Padding(4, 6).Gap(8).Radius(4).Background(Colors.Dock).AlignItems(ui.Center).Children(func() {
+									dot := Colors.Warning
+									if p.Available {
+										dot = Colors.Success
+									}
+									ui.Box(c).Width(7).Height(7).Radius(4).Background(dot)
+									ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+										ui.Text(c, p.Name).FontSize(11.5).FontWeight(500).TextColor(Colors.Text)
+										ui.Text(c, p.StatusNote).Font("monospace").FontSize(10).TextColor(Colors.TextDim).NoWrap()
+									})
+								})
+							}
+						})
+
+						// Section 3: Custom ACP Command
+						ui.Column(c).FillWidth().Padding(10).Gap(6).Radius(6).Background(Colors.Surface).Border(1, Colors.Border).Children(func() {
+							ui.Text(c, "Custom ACP v1 Command").FontSize(12).FontWeight(600).TextColor(Colors.Text)
+							ui.Row(c).FillWidth().Gap(8).Children(func() {
+								ui.Column(c).Grow(1).Gap(3).Children(func() {
+									ui.Text(c, "Executable").FontSize(11).TextColor(Colors.TextMuted)
+									ui.TextInput(c, &a.Prefs.CustomACPCommand).Placeholder("e.g. gemini, opencode, agy").FillWidth()
+								})
+								ui.Column(c).Grow(1).Gap(3).Children(func() {
+									ui.Text(c, "Arguments").FontSize(11).TextColor(Colors.TextMuted)
+									ui.TextInput(c, &a.Prefs.CustomACPArgs).Placeholder("e.g. --experimental-acp").FillWidth()
+								})
+							})
+						})
+
+						// Section 4: Permissions
+						ui.Row(c).FillWidth().Padding(8, 10).Radius(6).Background(Colors.Surface).Border(1, Colors.Border).AlignItems(ui.Center).Children(func() {
+							ui.Column(c).Grow(1).Children(func() {
+								ui.Text(c, "Auto-approve read-only workspace tools").FontSize(12).FontWeight(500).TextColor(Colors.Text)
+								ui.Text(c, "File writes and terminal commands still prompt for approval.").FontSize(11).TextColor(Colors.TextMuted)
+							})
+							ui.Switch(c, &a.Prefs.AgentAutoApproveRead)
+						})
+					})
+				})
+
+				ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
+					saveBtn := ui.ButtonBase(c).
+						Height(28).Padding(0, 14).Radius(5).
+						Background(Colors.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					saveBtn.Children(func() {
+						ui.Text(c, "Save & Apply").FontSize(12).FontWeight(600).TextColor(Colors.EditorBg)
+					})
+					if saveBtn.Clicked() {
+						a.RefreshAgentProviders()
+						a.DisconnectAgent()
+						a.SaveAppState()
+						a.Agent.SettingsOpen = false
+						a.queueToast("AI Settings Saved", fmt.Sprintf("Active provider: %s", acp.FindProvider(a.Agent.Providers, a.Agent.ActiveID).Name), false)
+					}
+				})
+			})
+	})
+}

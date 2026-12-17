@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/egoist/mygo v0.11.1
+	github.com/tetratelabs/wazero v1.12.0
 	golang.org/x/sys v0.51.0
 )
 

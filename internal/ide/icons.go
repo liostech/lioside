@@ -47,6 +47,8 @@ var (
 	icFlask        = svgIcon(`<path d="M6 2.2h4M6.8 2.2v3.6L3.2 12a1.4 1.4 0 0 0 1.2 2.1h7.2a1.4 1.4 0 0 0 1.2-2.1L9.2 5.8V2.2M5 9.8h6"/>`)
 	icEdit         = svgIcon(`<path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.7-7.5Z"/>`)
 	icFilePlus     = svgIcon(`<path d="M4 2h5.2L12.5 5.3V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z"/><path d="M8 7v4M6 9h4"/>`)
+	icSend         = svgIcon(`<path d="M13.8 2.2 7.2 8.8M13.8 2.2 9.6 13.8 7.2 8.8 2.2 6.4 13.8 2.2Z"/>`)
+	icPanelRight   = svgIcon(`<rect x="1.8" y="2.4" width="12.4" height="11.2" rx="1.6"/><path d="M10.4 2.4v11.2"/>`)
 )
 
 func fileIconFor(name string) (*ui.SVG, ui.Color) {

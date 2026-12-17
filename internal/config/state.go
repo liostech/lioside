@@ -20,10 +20,12 @@ type AppState struct {
 	LastBaud       string   `json:"last_baud"`
 
 	// Layout
-	ShowSidebar  bool    `json:"show_sidebar"`
-	SidebarWidth float32 `json:"sidebar_width"`
-	ShowBottom   bool    `json:"show_bottom"`
-	BottomHeight float32 `json:"bottom_height"`
+	ShowSidebar     bool    `json:"show_sidebar"`
+	SidebarWidth    float32 `json:"sidebar_width"`
+	ShowBottom      bool    `json:"show_bottom"`
+	BottomHeight    float32 `json:"bottom_height"`
+	ShowAgentPanel  bool    `json:"show_agent_panel"`
+	AgentPanelWidth float32 `json:"agent_panel_width"`
 
 	// Editor & Typography
 	EditorFont     string  `json:"editor_font"`      // "" uses system monospace
@@ -45,28 +47,44 @@ type AppState struct {
 
 	// Optional custom PlatformIO CLI path override (e.g. custom venv, Nix, or bundled sidecar)
 	PIOPath string `json:"pio_path,omitempty"`
+
+	// AI Assistant (ACP v1 + LiteLLM / OpenAI-compatible Gateway)
+	ActiveAgentID        string `json:"active_agent_id,omitempty"`
+	AgentAutoApproveRead bool   `json:"agent_auto_approve_read"`
+	CustomACPCommand     string `json:"custom_acp_command,omitempty"`
+	CustomACPArgs        string `json:"custom_acp_args,omitempty"`
+	GatewayBaseURL       string `json:"gateway_base_url,omitempty"`
+	GatewayAPIKey        string `json:"gateway_api_key,omitempty"`
+	GatewayModel         string `json:"gateway_model,omitempty"`
+	GatewayTopUpURL      string `json:"gateway_topup_url,omitempty"`
 }
 
 // DefaultState returns sensible Zed-compact defaults with embedded JetBrains Mono.
 func DefaultState() AppState {
 	return AppState{
-		LastPort:         "auto",
-		LastBaud:         "115200",
-		ShowSidebar:      true,
-		SidebarWidth:     248,
-		ShowBottom:       true,
-		BottomHeight:     215,
-		EditorFont:       "JetBrains Mono",
-		EditorFontSize:   13,
-		LineHeight:       1.5,
-		TabSize:          4,
-		SoftWrap:         false,
-		RelativeLines:    false,
-		UIFontSize:       12,
-		AutoOpenLast:     true,
-		SerialShowTime:   true,
-		SerialShowHex:    false,
-		SerialLineEnding: "NL (\\n)",
+		LastPort:             "auto",
+		LastBaud:             "115200",
+		ShowSidebar:          true,
+		SidebarWidth:         248,
+		ShowBottom:           true,
+		BottomHeight:         215,
+		ShowAgentPanel:       false,
+		AgentPanelWidth:      370,
+		EditorFont:           "JetBrains Mono",
+		EditorFontSize:       13,
+		LineHeight:           1.5,
+		TabSize:              4,
+		SoftWrap:             false,
+		RelativeLines:        false,
+		UIFontSize:           12,
+		AutoOpenLast:         true,
+		SerialShowTime:       true,
+		SerialShowHex:        false,
+		SerialLineEnding:     "NL (\\n)",
+		ActiveAgentID:        "litellm",
+		AgentAutoApproveRead: true,
+		GatewayBaseURL:       "http://localhost:4000/v1",
+		GatewayModel:         "claude-sonnet-4",
 	}
 }
 
@@ -122,6 +140,15 @@ func (s *AppState) Clamp() {
 	}
 	if s.BottomHeight < 110 || s.BottomHeight > 560 {
 		s.BottomHeight = 215
+	}
+	if s.AgentPanelWidth < 280 || s.AgentPanelWidth > 680 {
+		s.AgentPanelWidth = 370
+	}
+	if s.ActiveAgentID == "" {
+		s.ActiveAgentID = "litellm"
+	}
+	if s.GatewayBaseURL == "" {
+		s.GatewayBaseURL = "http://localhost:4000/v1"
 	}
 	if s.EditorFont == "" {
 		s.EditorFont = "JetBrains Mono"
