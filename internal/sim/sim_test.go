@@ -501,3 +501,74 @@ func TestBrowserParityPeripheralsAndBreadboard(t *testing.T) {
 		t.Fatalf("expected 7-segment mask 0x%x, got 0x%x", wantSeg, seg.SegMask)
 	}
 }
+
+func TestAnimatedSVGLayersAndDrivers(t *testing.T) {
+	// 1. Every animated component splits cleanly into BaseSVG + MovingSVG for MyGo GPU Transform
+	for _, typ := range []string{"motor", "servo", "stepper", "a4988", "potentiometer", "slide-switch"} {
+		layer := PartAnimatedLayers(typ)
+		if layer == nil || layer.BaseSVG == nil || layer.MovingSVG == nil {
+			t.Fatalf("expected valid split GPU animation layers for %q, got %+v", typ, layer)
+		}
+	}
+
+	// 2. L298N H-bridge drives DC motor forward & reverse
+	d := &Diagram{Version: 1, Board: "uno"}
+	drv, _ := d.AddPart("l298n")
+	mot, _ := d.AddPart("motor")
+	d.AddWire("board.D2", drv.ID+".IN1", "")
+	d.AddWire("board.D3", drv.ID+".IN2", "")
+	d.AddWire(drv.ID+".OUT1", mot.ID+".+", "")
+	d.AddWire(drv.ID+".OUT2", mot.ID+".-", "")
+
+	// 3. A4988 stepper driver advances angle on STEP rising edge
+	a49, _ := d.AddPart("a4988")
+	d.AddWire("board.D4", a49.ID+".STEP", "")
+	d.AddWire("board.D5", a49.ID+".DIR", "")
+
+	// 4. 74HC595 shift register clocks in bit 1 and latches onto QA -> LED
+	sr, _ := d.AddPart("74hc595")
+	led, _ := d.AddPart("led")
+	d.AddWire("board.D6", sr.ID+".DS", "")
+	d.AddWire("board.D7", sr.ID+".SHCP", "")
+	d.AddWire("board.D8", sr.ID+".STCP", "")
+	d.AddWire(sr.ID+".QA", led.ID+".A", "")
+	d.AddWire(led.ID+".K", "board.GND", "")
+
+	bench := NewBench(d)
+	bench.PinSnap = make([]PinState, 32)
+	setPin := func(name string, lvl uint8) {
+		bp, _ := bench.Board.FindPin(name)
+		bench.PinSnap[bp.Pad] = PinState{Level: lvl, Mode: ModeOutput, Duty: 255}
+	}
+
+	// L298N Forward (IN1=HIGH, IN2=LOW)
+	setPin("D2", LevelHigh)
+	setPin("D3", LevelLow)
+	// A4988 rising edge STEP with DIR=HIGH
+	setPin("D4", LevelHigh)
+	setPin("D5", LevelHigh)
+	// 74HC595 shift in 1 (DS=HIGH, SHCP rising)
+	setPin("D6", LevelHigh)
+	setPin("D7", LevelHigh)
+	bench.evaluatePartsLocked()
+
+	if mot.Speed <= 0 {
+		t.Fatalf("expected L298N to spin motor CW, got speed=%.2f", mot.Speed)
+	}
+	if a49.Value <= 0 {
+		t.Fatalf("expected A4988 STEP rising edge to rotate shaft, got angle=%.2f", a49.Value)
+	}
+
+	// Latch 74HC595 (STCP rising) + reverse L298N (IN1=LOW, IN2=HIGH)
+	setPin("D2", LevelLow)
+	setPin("D3", LevelHigh)
+	setPin("D8", LevelHigh)
+	bench.evaluatePartsLocked()
+
+	if mot.Speed >= 0 {
+		t.Fatalf("expected L298N to reverse motor CCW, got speed=%.2f", mot.Speed)
+	}
+	if led.Brightness < 0.9 {
+		t.Fatalf("expected 74HC595 QA latched HIGH to light LED, got brightness=%.2f", led.Brightness)
+	}
+}

@@ -40,17 +40,22 @@ type PartInstance struct {
 	Y     float32           `json:"y"`
 	Props map[string]string `json:"props,omitempty"`
 	// Live interactive state (not persisted)
-	Pressed    bool    `json:"-"` // button / switch / relay energized / transistor conducting / digital sensor triggered
-	Value      float32 `json:"-"` // 0..100 for pot/sensors, cm for hcsr04, temp for dht22, angle 0..360 for servo/motor/stepper
-	Brightness float32 `json:"-"` // 0..1 computed LED brightness
-	R, G, B    float32 `json:"-"` // independent color channels (RGB LED: R/G/B; Traffic Light: R/G/Yellow)
-	SegMask    uint16  `json:"-"` // 7-segment (bits 0..7 = A..G,DP) or LED bar graph (bits 0..9)
-	Speed      float32 `json:"-"` // DC motor speed (-1..+1, sign = direction)
-	ActiveHz   float32 `json:"-"` // buzzer tone estimate
-	ProbeLevel uint8   `json:"-"` // logic-probe / multimeter live level
-	ProbeMV    uint16  `json:"-"` // logic-probe / multimeter live millivolts
-	Warning    string  `json:"-"` // overcurrent / contention alert
-	stepPhase  int     `json:"-"` // last stepper 4-phase excitation index (-1 = unknown)
+	Pressed    bool                `json:"-"` // button / switch / relay energized / transistor conducting / digital sensor triggered
+	Value      float32             `json:"-"` // 0..100 for pot/sensors, cm for hcsr04, temp for dht22, angle 0..360 for servo/motor/stepper
+	Brightness float32             `json:"-"` // 0..1 computed LED brightness
+	R, G, B    float32             `json:"-"` // independent color channels (RGB LED: R/G/B; Traffic Light: R/G/Yellow)
+	SegMask    uint16              `json:"-"` // 7-segment (bits 0..7 = A..G,DP) or LED bar graph (bits 0..9)
+	Speed      float32             `json:"-"` // DC motor speed (-1..+1, sign = direction)
+	ActiveHz   float32             `json:"-"` // buzzer tone estimate
+	ProbeLevel uint8               `json:"-"` // logic-probe / multimeter live level
+	ProbeMV    uint16              `json:"-"` // logic-probe / multimeter live millivolts
+	Warning    string              `json:"-"` // overcurrent / contention alert
+	DrivenPins map[string]PinState `json:"-"` // output pins driven by active drivers/ICs (L298N, DRV8833, 74HC595, logic gates)
+	stepPhase  int                 `json:"-"` // last stepper 4-phase excitation index / coil mask
+	prevClk    bool                `json:"-"` // previous clock edge (A4988 STEP / 74HC595 SHCP)
+	prevLatch  bool                `json:"-"` // previous latch edge (74HC595 STCP)
+	shiftReg   uint8               `json:"-"` // 74HC595 shift register state
+	latchReg   uint8               `json:"-"` // 74HC595 latched output state
 }
 
 // Wire connects two terminals formatted as "<owner>.<pin>" (e.g. "board.GPIO2" -> "led1.A").
@@ -669,7 +674,7 @@ func (b *Bench) netNeighborsLocked(term string, traversePassives bool) []string 
 					}
 				}
 			}
-		case "transistor":
+		case "transistor", "pnp":
 			if traversePassives && p.Pressed {
 				if pin == "C" {
 					out = append(out, pid+".E")
@@ -833,6 +838,16 @@ func (b *Bench) resolveTerminalLevelLocked(startTerm string) (level uint8, duty 
 			}
 			return LevelLow, 0, 0, FaultNone, true
 		}
+		// Check active IC / driver output pins (L298N OUT1..4, DRV8833 OUT1..4, 74HC595 QA..QH, logic-gate Y)
+		if cur != startTerm {
+			if ps, ok := b.drivenPinLocked(cur); ok {
+				d := ps.Duty
+				if d == 0 && ps.Level == LevelHigh {
+					d = 255
+				}
+				return ps.Level, d, ps.Millivolts, ps.Fault, true
+			}
+		}
 		for _, nxt := range b.netNeighborsLocked(cur, true) {
 			if !visited[nxt] {
 				visited[nxt] = true
@@ -843,8 +858,39 @@ func (b *Bench) resolveTerminalLevelLocked(startTerm string) (level uint8, duty 
 	return LevelZ, 0, 0, FaultNone, false
 }
 
+func (b *Bench) drivenPinLocked(term string) (PinState, bool) {
+	parts := strings.SplitN(term, ".", 2)
+	if len(parts) != 2 || parts[0] == "board" {
+		return PinState{}, false
+	}
+	for _, p := range b.Diagram.Parts {
+		if p.ID == parts[0] && len(p.DrivenPins) > 0 {
+			if ps, ok := p.DrivenPins[parts[1]]; ok {
+				return ps, true
+			}
+		}
+	}
+	return PinState{}, false
+}
+
 func (b *Bench) evaluatePartsLocked() {
-	// Pass 1: evaluate active switching elements (relays, transistors, MOSFETs) so downstream loads see updated contacts immediately!
+	vcc := b.Board.VCCmV
+	if vcc == 0 {
+		vcc = 5000
+	}
+	setDriven := func(p *PartInstance, pin string, level uint8, duty uint8) {
+		if p.DrivenPins == nil {
+			p.DrivenPins = map[string]PinState{}
+		}
+		mv := uint16(0)
+		if level == LevelHigh {
+			mv = vcc
+		}
+		p.DrivenPins[pin] = PinState{Level: level, Mode: ModeOutput, Duty: duty, Millivolts: mv}
+	}
+
+	// Pass 1: evaluate active switching elements & driver/logic ICs (relays, transistors, MOSFETs,
+	// L298N, DRV8833, 74HC595, logic gates) so downstream motors/LEDs see updated outputs on the same tick!
 	for _, p := range b.Diagram.Parts {
 		switch p.Type {
 		case "relay":
@@ -853,9 +899,127 @@ func (b *Bench) evaluatePartsLocked() {
 		case "transistor":
 			bLvl, _, _, _, bOk := b.resolveTerminalLevelLocked(p.ID + ".B")
 			p.Pressed = bOk && bLvl == LevelHigh
+		case "pnp":
+			bLvl, _, _, _, bOk := b.resolveTerminalLevelLocked(p.ID + ".B")
+			p.Pressed = bOk && bLvl == LevelLow
 		case "mosfet":
 			gLvl, _, _, _, gOk := b.resolveTerminalLevelLocked(p.ID + ".G")
 			p.Pressed = gOk && gLvl == LevelHigh
+		case "l298n":
+			evalChannel := func(enPin, in1Pin, in2Pin, out1Pin, out2Pin string) {
+				enLvl, enDuty, _, _, enOk := b.resolveTerminalLevelLocked(p.ID + "." + enPin)
+				in1Lvl, in1Duty, _, _, in1Ok := b.resolveTerminalLevelLocked(p.ID + "." + in1Pin)
+				in2Lvl, in2Duty, _, _, in2Ok := b.resolveTerminalLevelLocked(p.ID + "." + in2Pin)
+				// On real L298N modules ENA/ENB have a jumper to 5V if unwired -> enabled by default unless explicitly LOW
+				enabled := !enOk || enLvl == LevelHigh || enDuty > 0
+				duty := uint8(255)
+				if enOk && enDuty > 0 {
+					duty = enDuty
+				}
+				if !enabled {
+					setDriven(p, out1Pin, LevelZ, 0)
+					setDriven(p, out2Pin, LevelZ, 0)
+					return
+				}
+				if in1Ok && in1Lvl == LevelHigh {
+					d := duty
+					if in1Duty > 0 && in1Duty < d {
+						d = in1Duty
+					}
+					setDriven(p, out1Pin, LevelHigh, d)
+				} else {
+					setDriven(p, out1Pin, LevelLow, 0)
+				}
+				if in2Ok && in2Lvl == LevelHigh {
+					d := duty
+					if in2Duty > 0 && in2Duty < d {
+						d = in2Duty
+					}
+					setDriven(p, out2Pin, LevelHigh, d)
+				} else {
+					setDriven(p, out2Pin, LevelLow, 0)
+				}
+			}
+			evalChannel("ENA", "IN1", "IN2", "OUT1", "OUT2")
+			evalChannel("ENB", "IN3", "IN4", "OUT3", "OUT4")
+		case "drv8833":
+			for i := 1; i <= 4; i++ {
+				inPin := fmt.Sprintf("IN%d", i)
+				outPin := fmt.Sprintf("OUT%d", i)
+				lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + "." + inPin)
+				if ok && lvl == LevelHigh {
+					if duty == 0 {
+						duty = 255
+					}
+					setDriven(p, outPin, LevelHigh, duty)
+				} else {
+					setDriven(p, outPin, LevelLow, 0)
+				}
+			}
+		case "74hc595":
+			mrLvl, _, _, _, mrOk := b.resolveTerminalLevelLocked(p.ID + ".MR")
+			if mrOk && mrLvl == LevelLow {
+				p.shiftReg = 0
+			}
+			shLvl, _, _, _, shOk := b.resolveTerminalLevelLocked(p.ID + ".SHCP")
+			shHigh := shOk && shLvl == LevelHigh
+			if shHigh && !p.prevClk {
+				dsLvl, _, _, _, dsOk := b.resolveTerminalLevelLocked(p.ID + ".DS")
+				p.shiftReg <<= 1
+				if dsOk && dsLvl == LevelHigh {
+					p.shiftReg |= 1
+				}
+			}
+			p.prevClk = shHigh
+
+			stLvl, _, _, _, stOk := b.resolveTerminalLevelLocked(p.ID + ".STCP")
+			stHigh := stOk && stLvl == LevelHigh
+			if stHigh && !p.prevLatch {
+				p.latchReg = p.shiftReg
+			}
+			p.prevLatch = stHigh
+
+			oeLvl, _, _, _, oeOk := b.resolveTerminalLevelLocked(p.ID + ".OE")
+			outEnabled := !oeOk || oeLvl == LevelLow
+			qPins := []string{"QA", "QB", "QC", "QD", "QE", "QF", "QG", "QH"}
+			for i, qp := range qPins {
+				if !outEnabled {
+					setDriven(p, qp, LevelZ, 0)
+				} else if (p.latchReg & (1 << uint(i))) != 0 {
+					setDriven(p, qp, LevelHigh, 255)
+				} else {
+					setDriven(p, qp, LevelLow, 0)
+				}
+			}
+		case "gate", "logic-gate":
+			aLvl, _, _, _, aOk := b.resolveTerminalLevelLocked(p.ID + ".A")
+			bLvl, _, _, _, bOk := b.resolveTerminalLevelLocked(p.ID + ".B")
+			aH := aOk && aLvl == LevelHigh
+			bH := bOk && bLvl == LevelHigh
+			kind := strings.ToUpper(p.Props["gate"])
+			if kind == "" {
+				kind = "AND"
+			}
+			var y bool
+			switch kind {
+			case "OR":
+				y = aH || bH
+			case "XOR":
+				y = aH != bH
+			case "NAND":
+				y = !(aH && bH)
+			case "NOR":
+				y = !(aH || bH)
+			case "NOT":
+				y = !aH
+			default: // AND
+				y = aH && bH
+			}
+			if y {
+				setDriven(p, "Y", LevelHigh, 255)
+			} else {
+				setDriven(p, "Y", LevelLow, 0)
+			}
 		}
 	}
 
@@ -997,6 +1161,7 @@ func (b *Bench) evaluatePartsLocked() {
 					bits |= 1 << uint(i)
 				}
 			}
+			p.SegMask = uint16(bits) // drive the 4 ULN2003AN coil LEDs A/B/C/D!
 			phase := -1
 			switch bits {
 			case 0b0001, 0b0011:
@@ -1025,6 +1190,29 @@ func (b *Bench) evaluatePartsLocked() {
 				}
 				p.stepPhase = phase
 			}
+		case "a4988":
+			enLvl, _, _, _, enOk := b.resolveTerminalLevelLocked(p.ID + ".EN")
+			enabled := !enOk || enLvl == LevelLow // EN is active-low on A4988
+			stepLvl, _, _, _, stepOk := b.resolveTerminalLevelLocked(p.ID + ".STEP")
+			stepHigh := stepOk && stepLvl == LevelHigh
+			if enabled && stepHigh && !p.prevClk {
+				dirLvl, _, _, _, dirOk := b.resolveTerminalLevelLocked(p.ID + ".DIR")
+				delta := float32(7.5)
+				if dirOk && dirLvl == LevelLow {
+					delta = -7.5
+				}
+				p.Value += delta
+				for p.Value >= 360 {
+					p.Value -= 360
+				}
+				for p.Value < 0 {
+					p.Value += 360
+				}
+				p.Speed = delta
+			} else if !enabled {
+				p.Speed = 0
+			}
+			p.prevClk = stepHigh
 		case "ws2812", "neopixel", "neoring", "neomatrix":
 			lvl, duty, _, _, ok := b.resolveTerminalLevelLocked(p.ID + ".DIN")
 			if ok && (lvl == LevelHigh || duty > 0) {

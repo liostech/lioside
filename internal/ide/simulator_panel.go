@@ -85,6 +85,10 @@ type SimState struct {
 	oledBmp  *ui.Bitmap
 	tftBmp   *ui.Bitmap
 
+	// Native MyGo 60/120 Hz GPU animation state (per-part smooth angle/slide interpolation)
+	lastAnimTime time.Time
+	animState    map[string]float32
+
 	// Virtual UART chunk buffer -> flushed every 33ms frame into Serial Monitor (supports partial lines without \n!)
 	uartBuf     strings.Builder
 	uartPartial bool
@@ -135,6 +139,8 @@ func (a *App) resetSimTransientState() {
 	a.Sim.oledRGBA = nil
 	a.Sim.oledBmp = nil
 	a.Sim.tftBmp = nil
+	a.Sim.animState = nil
+	a.Sim.lastAnimTime = time.Time{}
 	a.Sim.mu.Lock()
 	a.Sim.uartBuf.Reset()
 	a.Sim.mu.Unlock()
@@ -1363,15 +1369,113 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			p.Fill(ui.Rect{X: sx(pn.X) - dotR, Y: sy(pn.Y) - dotR, W: dotR * 2, H: dotR * 2}, wc, dotR)
 		}
 
-		// 5. Render Placed 2D Components using Real Lioslab Vector SVGs + Live Overlays!
+		// 5. Render Placed 2D Components using Real Lioslab Vector SVGs + Native MyGo GPU Animations!
+		now := p.Now()
+		var dt float32
+		if !a.Sim.lastAnimTime.IsZero() {
+			dt = float32(now.Sub(a.Sim.lastAnimTime).Seconds())
+			if dt < 0 {
+				dt = 0
+			} else if dt > 0.05 {
+				dt = 0.05
+			}
+		}
+		a.Sim.lastAnimTime = now
+		if a.Sim.animState == nil {
+			a.Sim.animState = map[string]float32{}
+		}
+		needsAnim := false
+		lerpAngle := func(id string, target float32) float32 {
+			cur, ok := a.Sim.animState[id]
+			if !ok {
+				a.Sim.animState[id] = target
+				return target
+			}
+			diff := target - cur
+			if math.Abs(float64(diff)) < 0.2 {
+				a.Sim.animState[id] = target
+				return target
+			}
+			step := diff * min(1.0, dt*16.0)
+			if dt == 0 {
+				step = diff * 0.25
+			}
+			cur += step
+			a.Sim.animState[id] = cur
+			needsAnim = true
+			return cur
+		}
+
 		for _, inst := range d.Parts {
 			spec, ok := sim.PartSpecByType(inst.Type)
 			if !ok {
 				continue
 			}
 			cr := ui.Rect{X: sx(inst.X), Y: sy(inst.Y), W: spec.Width * z, H: spec.Height * z}
-			partSVG := sim.PartSVG(inst.Type, inst.Props["color"])
-			p.Image(partSVG, cr, ui.Contain)
+
+			// If this component has a split Lioslab vector animation layer (motor rotor, servo horn,
+			// stepper/A4988 shaft, pot mark, slide-switch knob), animate it natively with MyGo GPU Transform!
+			if layer := sim.PartAnimatedLayers(inst.Type); layer != nil && layer.BaseSVG != nil && layer.MovingSVG != nil {
+				p.Image(layer.BaseSVG, cr, ui.Contain)
+				mRect := cr
+				if layer.MovingRect[2] > 0 && layer.MovingRect[3] > 0 {
+					mRect = ui.Rect{
+						X: cr.X + layer.MovingRect[0]*z,
+						Y: cr.Y + layer.MovingRect[1]*z,
+						W: layer.MovingRect[2] * z,
+						H: layer.MovingRect[3] * z,
+					}
+				}
+				pivX := cr.X + layer.PivotX*z
+				pivY := cr.Y + layer.PivotY*z
+
+				switch inst.Type {
+				case "motor":
+					ang := a.Sim.animState[inst.ID]
+					if inst.Speed != 0 {
+						// Smooth native 60/120 FPS continuous rotation via p.Now() + p.AnimationFrame()
+						ang += inst.Speed * 420.0 * dt
+						for ang >= 360 {
+							ang -= 360
+						}
+						for ang < 0 {
+							ang += 360
+						}
+						a.Sim.animState[inst.ID] = ang
+						needsAnim = true
+					}
+					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
+						p.Image(layer.MovingSVG, mRect, ui.Contain)
+					})
+				case "servo":
+					ang := lerpAngle(inst.ID, inst.Value-90.0)
+					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
+						p.Image(layer.MovingSVG, mRect, ui.Contain)
+					})
+				case "stepper", "a4988":
+					ang := lerpAngle(inst.ID, inst.Value)
+					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
+						p.Image(layer.MovingSVG, mRect, ui.Contain)
+					})
+				case "potentiometer":
+					ang := lerpAngle(inst.ID, -135.0+inst.Value/100.0*270.0)
+					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
+						p.Image(layer.MovingSVG, mRect, ui.Contain)
+					})
+				case "slide-switch":
+					targetX := float32(0)
+					if inst.Pressed {
+						targetX = 7.7
+					}
+					dx := lerpAngle(inst.ID, targetX)
+					p.Transform(ui.Translation(dx*z, 0), cr.X, cr.Y, func() {
+						p.Image(layer.MovingSVG, mRect, ui.Contain)
+					})
+				}
+			} else {
+				partSVG := sim.PartSVG(inst.Type, inst.Props["color"])
+				p.Image(partSVG, cr, ui.Contain)
+			}
 
 			if inst.ID == a.Sim.SelectedPart {
 				p.Stroke(ui.Rect{X: cr.X - 2, Y: cr.Y - 2, W: cr.W + 4, H: cr.H + 4}, Colors.Accent, 7, 1.4)
@@ -1380,7 +1484,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			}
 			p.Text(cr.X+2, cr.Y-11*z, inst.ID, max(7.5, 9*z), Colors.TextMuted)
 
-			// Dynamic simulation state overlays on top of real vector SVG (scaled by z)
+			// Dynamic simulation state overlays on top of real vector SVG (exact SVG coordinates, scaled by z)
 			switch inst.Type {
 			case "led":
 				if inst.Brightness > 0.04 {
@@ -1399,120 +1503,87 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 					p.Fill(ui.Rect{X: cx - 11*z, Y: cy - 11*z, W: 22 * z, H: 22 * z}, ui.RGBA(rCol, gCol, bCol, 0.88*inst.Brightness), 11*z)
 				}
 			case "traffic-light":
-				cx := cr.X + cr.W/2
+				// Exact SVG lamp centers: R=(42,27), Y=(42,75), G=(42,123), r=15.7
+				cx := cr.X + 42*z
 				lamps := []struct {
 					y   float32
 					val float32
 					col ui.Color
 				}{
-					{cr.Y + 46*z, inst.R, ui.RGB(239, 68, 68)},
-					{cr.Y + 104*z, inst.B, ui.RGB(250, 204, 21)},
-					{cr.Y + 162*z, inst.G, ui.RGB(34, 197, 94)},
+					{cr.Y + 27*z, inst.R, ui.RGB(255, 59, 48)},
+					{cr.Y + 75*z, inst.B, ui.RGB(255, 204, 0)},
+					{cr.Y + 123*z, inst.G, ui.RGB(52, 199, 89)},
 				}
 				for _, lm := range lamps {
 					if lm.val > 0.05 {
-						p.Fill(ui.Rect{X: cx - 22*z, Y: lm.y - 22*z, W: 44 * z, H: 44 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.38), 22*z)
-						p.Fill(ui.Rect{X: cx - 14*z, Y: lm.y - 14*z, W: 28 * z, H: 28 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.90), 14*z)
+						p.Fill(ui.Rect{X: cx - 20*z, Y: lm.y - 20*z, W: 40 * z, H: 40 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.35), 20*z)
+						p.Fill(ui.Rect{X: cx - 15.5*z, Y: lm.y - 15.5*z, W: 31 * z, H: 31 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.90), 15.5*z)
 					}
 				}
 			case "led-bar":
+				// Exact SVG bars: x = 7 + i*10, y = 10, w = 6, h = 20
 				for i := 0; i < 10; i++ {
 					if (inst.SegMask & (1 << uint(i))) != 0 {
-						bx := cr.X + (6+float32(i)*10)*z
-						col := Colors.Success
-						if i >= 8 {
-							col = Colors.Danger
-						} else if i >= 6 {
-							col = Colors.Warning
-						}
-						p.Fill(ui.Rect{X: bx, Y: cr.Y + 9*z, W: 7 * z, H: 22 * z}, col, 1.5*z)
+						bx := cr.X + (7+float32(i)*10)*z
+						col := ui.RGB(255, 59, 48)
+						p.Fill(ui.Rect{X: bx, Y: cr.Y + 10*z, W: 6 * z, H: 20 * z}, col, 1*z)
 					}
 				}
 			case "seven-segment":
-				// Draw glowing red 7-segment bars (A..G + DP) cleanly over the SVG body
+				// Exact SVG transform translate(13 14.5) scale(.9 .86)
 				segCol := ui.RGB(248, 68, 68)
-				sx0, sy0 := cr.X+14*z, cr.Y+14*z
-				sw, sh, st := 30*z, 24*z, 4*z
-				if (inst.SegMask & (1 << 0)) != 0 { // A (top)
-					p.Fill(ui.Rect{X: sx0 + st, Y: sy0, W: sw - 2*st, H: st}, segCol, 1.5*z)
+				sx0, sy0 := cr.X+13*z, cr.Y+14.5*z
+				sw, sh, st := 28.8*z, 25.8*z, 3.8*z
+				if (inst.SegMask & (1 << 0)) != 0 { // A
+					p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0, W: sw - 8*z, H: st}, segCol, 1.5*z)
 				}
-				if (inst.SegMask & (1 << 1)) != 0 { // B (top-right)
-					p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + st, W: st, H: sh - st}, segCol, 1.5*z)
+				if (inst.SegMask & (1 << 1)) != 0 { // B
+					p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
 				}
-				if (inst.SegMask & (1 << 2)) != 0 { // C (bot-right)
-					p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + sh + st, W: st, H: sh - st}, segCol, 1.5*z)
+				if (inst.SegMask & (1 << 2)) != 0 { // C
+					p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + sh + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
 				}
-				if (inst.SegMask & (1 << 3)) != 0 { // D (bottom)
-					p.Fill(ui.Rect{X: sx0 + st, Y: sy0 + 2*sh, W: sw - 2*st, H: st}, segCol, 1.5*z)
+				if (inst.SegMask & (1 << 3)) != 0 { // D
+					p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0 + 2*sh - st, W: sw - 8*z, H: st}, segCol, 1.5*z)
 				}
-				if (inst.SegMask & (1 << 4)) != 0 { // E (bot-left)
-					p.Fill(ui.Rect{X: sx0, Y: sy0 + sh + st, W: st, H: sh - st}, segCol, 1.5*z)
+				if (inst.SegMask & (1 << 4)) != 0 { // E
+					p.Fill(ui.Rect{X: sx0 + 2*z, Y: sy0 + sh + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
 				}
-				if (inst.SegMask & (1 << 5)) != 0 { // F (top-left)
-					p.Fill(ui.Rect{X: sx0, Y: sy0 + st, W: st, H: sh - st}, segCol, 1.5*z)
+				if (inst.SegMask & (1 << 5)) != 0 { // F
+					p.Fill(ui.Rect{X: sx0 + 2*z, Y: sy0 + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
 				}
-				if (inst.SegMask & (1 << 6)) != 0 { // G (middle)
-					p.Fill(ui.Rect{X: sx0 + st, Y: sy0 + sh, W: sw - 2*st, H: st}, segCol, 1.5*z)
+				if (inst.SegMask & (1 << 6)) != 0 { // G
+					p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0 + sh - st/2, W: sw - 8*z, H: st}, segCol, 1.5*z)
 				}
 				if (inst.SegMask & (1 << 7)) != 0 { // DP
-					p.Fill(ui.Rect{X: sx0 + sw + 2*z, Y: sy0 + 2*sh, W: 5 * z, H: 5 * z}, segCol, 2.5*z)
+					p.Fill(ui.Rect{X: sx0 + 31.5*z, Y: sy0 + 48*z, W: 5 * z, H: 5 * z}, segCol, 2.5*z)
 				}
-			case "motor":
-				// DC Motor / Dinamo: spinning cross-rotor + direction halo (CW / CCW)
-				cx, cy := cr.X+cr.W/2, cr.Y+cr.H*0.44
-				rad := float64(inst.Value) * math.Pi / 180.0
-				arm := 20 * z
-				if inst.Speed != 0 {
-					haloCol := Colors.Success
-					dirTxt := "CW"
-					if inst.Speed < 0 {
-						haloCol = Colors.Warning
-						dirTxt = "CCW"
-					}
-					p.Stroke(ui.Rect{X: cx - arm - 4*z, Y: cy - arm - 4*z, W: (arm + 4*z) * 2, H: (arm + 4*z) * 2}, ui.RGBA(haloCol.R, haloCol.G, haloCol.B, 0.75), arm+4*z, 2.2*z)
-					p.Text(cr.X+4*z, cr.Y+cr.H-14*z, dirTxt, max(7.5, 9*z), haloCol)
-				}
-				dx1, dy1 := float32(math.Cos(rad))*arm, float32(math.Sin(rad))*arm
-				dx2, dy2 := float32(math.Cos(rad+math.Pi/2))*arm, float32(math.Sin(rad+math.Pi/2))*arm
-				p.Line(cx-dx1, cy-dy1, cx+dx1, cy+dy1, 3.2*z, ui.RGB(235, 240, 248))
-				p.Line(cx-dx2, cy-dy2, cx+dx2, cy+dy2, 3.2*z, ui.RGB(150, 170, 200))
-				p.Fill(ui.Rect{X: cx - 5*z, Y: cy - 5*z, W: 10 * z, H: 10 * z}, Colors.Accent, 5*z)
 			case "stepper":
-				cx, cy := cr.X+cr.W*0.32, cr.Y+cr.H*0.5
-				rad := float64(inst.Value) * math.Pi / 180.0
-				p.Line(cx, cy, cx+float32(math.Cos(rad))*26*z, cy+float32(math.Sin(rad))*26*z, 3.5*z, Colors.Warning)
-				p.Fill(ui.Rect{X: cx - 5*z, Y: cy - 5*z, W: 10 * z, H: 10 * z}, ui.RGB(235, 240, 248), 5*z)
-				p.Text(cr.X+8*z, cr.Y+cr.H-14*z, fmt.Sprintf("%.0f°", inst.Value), max(7.5, 9*z), Colors.Accent)
+				// Glow the 4 exact ULN2003AN coil LEDs A/B/C/D at (119, 34/52/70/88)
+				ledYs := [4]float32{34, 52, 70, 88}
+				for i, ly := range ledYs {
+					if (inst.SegMask & (1 << uint(i))) != 0 {
+						p.Fill(ui.Rect{X: cr.X + (119-5.5)*z, Y: cr.Y + (ly-5.5)*z, W: 11 * z, H: 11 * z}, ui.RGBA(239, 68, 68, 0.9), 5.5*z)
+					}
+				}
 			case "relay":
 				ledCol := Colors.Danger
 				lbl := "NC"
 				if inst.Pressed {
 					ledCol = Colors.Success
-					lbl = "NO · ON"
+					lbl = "NO"
 				}
-				p.Fill(ui.Rect{X: cr.X + 12*z, Y: cr.Y + 10*z, W: 10 * z, H: 10 * z}, ledCol, 5*z)
-				p.Text(cr.X+26*z, cr.Y+10*z, lbl, max(7.5, 9*z), ledCol)
+				p.Fill(ui.Rect{X: cr.X + 28*z, Y: cr.Y + 10*z, W: 8 * z, H: 8 * z}, ledCol, 4*z)
+				p.Text(cr.X+40*z, cr.Y+9*z, lbl, max(7.5, 8.5*z), ledCol)
 			case "button":
 				if inst.Pressed {
-					p.Fill(ui.Rect{X: cr.X + 6*z, Y: cr.Y + 6*z, W: cr.W - 12*z, H: cr.H - 12*z}, ui.RGBA(229, 192, 123, 0.75), 6*z)
+					p.Fill(ui.Rect{X: cr.X + 8.4*z, Y: cr.Y + 8.4*z, W: 13.2 * z, H: 13.2 * z}, ui.RGBA(229, 192, 123, 0.8), 6.6*z)
 				}
-			case "slide-switch", "switch":
-				knobX := cr.X + 10*z
-				knobCol := Colors.TextMuted
-				if inst.Pressed {
-					knobX = cr.X + 20*z
-					knobCol = Colors.Success
-				}
-				p.Fill(ui.Rect{X: knobX, Y: cr.Y + 10*z, W: 10 * z, H: 10 * z}, knobCol, 2*z)
 			case "pir", "touch", "obstacle", "tilt", "dip-switch":
 				if inst.Pressed {
 					p.Stroke(ui.Rect{X: cr.X + 2*z, Y: cr.Y + 2*z, W: cr.W - 4*z, H: cr.H - 4*z}, Colors.Success, 6*z, 2*z)
 					p.Text(cr.X+6*z, cr.Y+6*z, "ACTIVE", max(7.5, 8.5*z), Colors.Success)
 				}
-			case "potentiometer":
-				cx, cy := cr.X+cr.W/2, cr.Y+cr.H*0.42
-				ang := (-2.3 + float64(inst.Value)/100.0*4.6)
-				p.Line(cx, cy, cx+float32(math.Sin(ang)*11)*z, cy-float32(math.Cos(ang)*11)*z, 2.2*z, Colors.Warning)
 			case "ssd1306", "sh1106":
 				if a.Sim.oledBmp != nil {
 					p.Image(a.Sim.oledBmp, ui.Rect{X: cr.X + 8*z, Y: cr.Y + 22*z, W: (spec.Width - 16) * z, H: (spec.Height - 40) * z}, ui.Contain)
@@ -1521,10 +1592,6 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				if a.Sim.tftBmp != nil {
 					p.Image(a.Sim.tftBmp, ui.Rect{X: cr.X + 10*z, Y: cr.Y + 20*z, W: (spec.Width - 20) * z, H: (spec.Height - 40) * z}, ui.Contain)
 				}
-			case "servo":
-				cx, cy := cr.X+cr.W*0.35, cr.Y+cr.H*0.5
-				ang := (float64(inst.Value) - 90.0) * math.Pi / 180.0
-				p.Line(cx, cy, cx+float32(math.Sin(ang)*22)*z, cy-float32(math.Cos(ang)*22)*z, 4*z, ui.RGB(235, 240, 248))
 			case "buzzer":
 				if inst.ActiveHz > 0 {
 					p.Stroke(ui.Rect{X: cr.X + 4*z, Y: cr.Y + 4*z, W: cr.W - 8*z, H: cr.H - 8*z}, Colors.Warning, 22*z, 1.8)
@@ -1567,6 +1634,10 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				}
 				p.Text(px-6*z, py-14*z, pp.Name, max(7, 8*z), ui.RGBA(230, 236, 244, 0.85))
 			}
+		}
+
+		if needsAnim {
+			p.AnimationFrame()
 		}
 
 		// 6. Live routed rubber-band wire preview while wiring pin-to-pin!
