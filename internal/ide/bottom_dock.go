@@ -87,7 +87,7 @@ func (a *App) renderBottomDock(c *ui.Context) {
 
 					ui.Box(c).Grow(1)
 
-					// Quiet borderless Zed dock controls on the right
+					// Quiet borderless Zed dock controls on the right (Serial & Debug use their own clean inner toolbar)
 					ui.Row(c).Padding(0, 6).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 						switch a.BottomTab {
 						case BottomOutput:
@@ -104,41 +104,6 @@ func (a *App) renderBottomDock(c *ui.Context) {
 							}
 							if zedIconBtn(c, icTrash, "Clear Output Logs", false).Clicked() {
 								a.OutputLines = nil
-							}
-						case BottomSerial:
-							if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select Serial Port or Simulator (Lioslab)").Changed() {
-								a.SaveAppState()
-								if a.SerialConnected {
-									a.ConnectSerial()
-								} else if !a.IsSimulatorPort() {
-									a.SerialSimMode = false
-								}
-							}
-							if a.SerialConnected {
-								if zedGhostBtn(c, icStop, "Disconnect", true).Tooltip("Disconnect Serial Port (⌘⇧M)").Clicked() {
-									a.ToggleSerial()
-								}
-								if zedGhostBtn(c, icRefresh, "Reset", false).Tooltip("Reset Board / Simulated MCU").Clicked() {
-									a.ResetBoard()
-								}
-							} else {
-								if zedGhostBtn(c, icPlay, "Connect", false).Tooltip("Connect Serial Monitor (⌘⇧M)").Clicked() {
-									a.ConnectSerial()
-								}
-							}
-							if zedGhostBtn(c, nil, "Time", a.SerialShowTime).Tooltip("Toggle Timestamps").Clicked() {
-								a.SerialShowTime = !a.SerialShowTime
-								a.SaveAppState()
-							}
-							if zedGhostBtn(c, nil, "Hex", a.SerialShowHex).Tooltip("Toggle Raw Hex Byte View").Clicked() {
-								a.SerialShowHex = !a.SerialShowHex
-								a.SaveAppState()
-							}
-							if zedGhostBtn(c, nil, map[bool]string{true: "Resume", false: "Pause"}[a.SerialPaused], a.SerialPaused).Tooltip("Pause / Resume Serial Output").Clicked() {
-								a.SerialPaused = !a.SerialPaused
-							}
-							if zedIconBtn(c, icTrash, "Clear Serial Monitor", false).Clicked() {
-								a.SerialLines = nil
 							}
 						case BottomTests:
 							if a.Activity.Active && a.Activity.Kind == "test" {
@@ -159,40 +124,6 @@ func (a *App) renderBottomDock(c *ui.Context) {
 							if zedIconBtn(c, icTrash, "Clear Test Results", false).Clicked() {
 								a.TestSummary = pio.TestSummary{}
 								a.TestLogs = nil
-							}
-						case BottomDebug:
-							if a.DebugRunning {
-								if zedGhostBtn(c, icPlay, "Cont", false).Tooltip("Continue Execution (GDB continue)").Clicked() {
-									_ = a.Debug.Continue()
-								}
-								if zedGhostBtn(c, nil, "Next", false).Tooltip("Step Over Line (GDB next)").Clicked() {
-									_ = a.Debug.StepOver()
-								}
-								if zedGhostBtn(c, nil, "Step", false).Tooltip("Step Into Function (GDB step)").Clicked() {
-									_ = a.Debug.StepInto()
-								}
-								if zedGhostBtn(c, nil, "Out", false).Tooltip("Step Out of Function (GDB finish)").Clicked() {
-									_ = a.Debug.StepOut()
-								}
-								if zedGhostBtn(c, nil, "Halt", false).Tooltip("Pause Target CPU (SIGINT)").Clicked() {
-									_ = a.Debug.Halt()
-								}
-								if zedGhostBtn(c, nil, "BT", false).Tooltip("Print Call Stack Backtrace (GDB bt)").Clicked() {
-									_ = a.Debug.Backtrace()
-								}
-								if zedGhostBtn(c, nil, "Regs", false).Tooltip("Dump CPU Registers (GDB info registers)").Clicked() {
-									_ = a.Debug.Registers()
-								}
-								if zedIconBtn(c, icStop, "Stop Debug Session (⌘⇧D)", false).Clicked() {
-									a.ToggleDebug()
-								}
-							} else {
-								if zedGhostBtn(c, icPlay, "Start GDB", false).Tooltip("Start PlatformIO GDB Hardware Debugger (⌘⇧D)").Clicked() {
-									a.ToggleDebug()
-								}
-							}
-							if zedIconBtn(c, icTrash, "Clear Debug Console", false).Clicked() {
-								a.DebugLines = nil
 							}
 						}
 
@@ -288,6 +219,51 @@ func (a *App) renderOutputTab(c *ui.Context) {
 
 func (a *App) renderSerialTab(c *ui.Context) {
 	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+		// Dedicated Serial Monitor toolbar (never crowds or clips the main dock tab bar)
+		ui.Row(c).
+			FillWidth().Height(30).Padding(0, 10).Gap(5).
+			AlignItems(ui.Center).
+			Background(Colors.Chrome).
+			BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+			Shrink(0).
+			Children(func() {
+				if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select Serial Port or Simulator (Lioslab)").Changed() {
+					a.SaveAppState()
+					if a.SerialConnected {
+						a.ConnectSerial()
+					} else if !a.IsSimulatorPort() {
+						a.SerialSimMode = false
+					}
+				}
+				if a.SerialConnected {
+					if zedGhostBtn(c, icStop, "Disconnect", true).Tooltip("Disconnect Serial Port (⌘⇧M)").Clicked() {
+						a.ToggleSerial()
+					}
+					if zedGhostBtn(c, icRefresh, "Reset", false).Tooltip("Reset Board / Simulated MCU").Clicked() {
+						a.ResetBoard()
+					}
+				} else {
+					if zedGhostBtn(c, icPlay, "Connect", false).Tooltip("Connect Serial Monitor (⌘⇧M)").Clicked() {
+						a.ConnectSerial()
+					}
+				}
+				ui.Box(c).Grow(1)
+				if zedGhostBtn(c, nil, "Time", a.SerialShowTime).Tooltip("Toggle Timestamps").Clicked() {
+					a.SerialShowTime = !a.SerialShowTime
+					a.SaveAppState()
+				}
+				if zedGhostBtn(c, nil, "Hex", a.SerialShowHex).Tooltip("Toggle Raw Hex Byte View").Clicked() {
+					a.SerialShowHex = !a.SerialShowHex
+					a.SaveAppState()
+				}
+				if zedGhostBtn(c, nil, map[bool]string{true: "Resume", false: "Pause"}[a.SerialPaused], a.SerialPaused).Tooltip("Pause / Resume Serial Output").Clicked() {
+					a.SerialPaused = !a.SerialPaused
+				}
+				if zedIconBtn(c, icTrash, "Clear Serial Monitor", false).Clicked() {
+					a.SerialLines = nil
+				}
+			})
+
 		ui.Scroll(c).TrackScroll(&a.SerialScroll).Grow(1).FillWidth().Padding(6, 12).Gap(2).Children(func() {
 			if len(a.SerialLines) == 0 {
 				ui.Text(c, fmt.Sprintf("Serial Monitor ready (%s @ %s baud). Click Connect or press ⌘⇧M.", a.SelectedPort, a.SelectedBaud)).
@@ -340,6 +316,50 @@ func (a *App) renderSerialTab(c *ui.Context) {
 
 func (a *App) renderDebugTab(c *ui.Context) {
 	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+		// Dedicated Debug toolbar (keeps the main bottom dock tab bar uncluttered)
+		ui.Row(c).
+			FillWidth().Height(30).Padding(0, 10).Gap(4).
+			AlignItems(ui.Center).
+			Background(Colors.Chrome).
+			BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+			Shrink(0).
+			Children(func() {
+				if a.DebugRunning {
+					if zedGhostBtn(c, icPlay, "Cont", false).Tooltip("Continue Execution (GDB continue)").Clicked() {
+						_ = a.Debug.Continue()
+					}
+					if zedGhostBtn(c, nil, "Next", false).Tooltip("Step Over Line (GDB next)").Clicked() {
+						_ = a.Debug.StepOver()
+					}
+					if zedGhostBtn(c, nil, "Step", false).Tooltip("Step Into Function (GDB step)").Clicked() {
+						_ = a.Debug.StepInto()
+					}
+					if zedGhostBtn(c, nil, "Out", false).Tooltip("Step Out of Function (GDB finish)").Clicked() {
+						_ = a.Debug.StepOut()
+					}
+					if zedGhostBtn(c, nil, "Halt", false).Tooltip("Pause Target CPU (SIGINT)").Clicked() {
+						_ = a.Debug.Halt()
+					}
+					if zedGhostBtn(c, nil, "BT", false).Tooltip("Print Call Stack Backtrace (GDB bt)").Clicked() {
+						_ = a.Debug.Backtrace()
+					}
+					if zedGhostBtn(c, nil, "Regs", false).Tooltip("Dump CPU Registers (GDB info registers)").Clicked() {
+						_ = a.Debug.Registers()
+					}
+					if zedIconBtn(c, icStop, "Stop Debug Session (⌘⇧D)", false).Clicked() {
+						a.ToggleDebug()
+					}
+				} else {
+					if zedGhostBtn(c, icPlay, "Start GDB", false).Tooltip("Start PlatformIO GDB Hardware Debugger (⌘⇧D)").Clicked() {
+						a.ToggleDebug()
+					}
+				}
+				ui.Box(c).Grow(1)
+				if zedIconBtn(c, icTrash, "Clear Debug Console", false).Clicked() {
+					a.DebugLines = nil
+				}
+			})
+
 		ui.Scroll(c).TrackScroll(&a.DebugScroll).Grow(1).FillWidth().Padding(6, 12).Gap(2).Children(func() {
 			if len(a.DebugLines) == 0 {
 				ui.Text(c, "Click gutter line numbers to toggle breakpoints, then Start GDB (⌘⇧D) to launch `pio debug --interface=gdb`.").

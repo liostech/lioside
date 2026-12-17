@@ -393,7 +393,7 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 					if title == "" {
 						title = tc.Kind
 					}
-					ui.Text(c, title).Font("monospace").FontSize(11).TextColor(Colors.Text).NoWrap().Grow(1).MinWidth(0).Clip()
+					ui.Text(c, title).Font("monospace").FontSize(11).TextColor(Colors.Text).NoWrap().Ellipsis("…").Grow(1).MinWidth(0)
 					if tc.Status != "" {
 						ui.Text(c, tc.Status).FontSize(10).TextColor(tcCol).NoWrap().Shrink(0)
 					}
