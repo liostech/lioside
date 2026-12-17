@@ -2047,6 +2047,10 @@ func (a *App) ToggleSerial() {
 		a.SerialSimMode = false
 		a.SerialConnected = false
 		a.SerialStatus = "Disconnected"
+		if a.Sim != nil {
+			a.takeSimUARTChunk() // discard unread buffer while disconnected
+			a.Sim.uartPartial = false
+		}
 		return
 	}
 	a.ConnectSerial()
@@ -2123,8 +2127,12 @@ func (a *App) SendSerial() {
 	case "None":
 		ending = ""
 	}
-	// Route directly to virtual UART0 when Simulator port is selected or simulator engine is active without hardware serial.
-	if (a.SerialSimMode || a.IsSimulatorPort() || !a.SerialConnected) && a.Sim != nil && a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
+	// Route directly to virtual UART0 when Serial Monitor is connected in Simulator mode.
+	if a.SerialConnected && a.SerialSimMode {
+		if a.Sim == nil || a.Sim.Bench == nil || a.Sim.Bench.Engine == nil {
+			a.queueToast("Simulator Not Running", "Click Run in the Simulator first.", true)
+			return
+		}
 		payload := []byte(txt + ending)
 		ctx := context.Background()
 		for _, ch := range payload {
@@ -2138,6 +2146,10 @@ func (a *App) SendSerial() {
 		})
 		a.SerialScroll.Y = math.MaxFloat32
 		a.SerialInput = ""
+		return
+	}
+	if !a.SerialConnected {
+		a.queueToast("Serial Disconnected", "Click Connect in Serial Monitor first.", true)
 		return
 	}
 	if err := a.Serial.Send(txt, ending); err != nil {

@@ -3,7 +3,11 @@ package ide
 import "testing"
 
 func TestSimUARTFilterAndPartialFlush(t *testing.T) {
-	a := &App{Sim: newSimState()}
+	a := &App{
+		Sim:             newSimState(),
+		SerialConnected: true,
+		SerialSimMode:   true,
+	}
 
 	// Interleaved uart=1 bytes must be ignored (only UART0 captured)
 	for _, b := range []byte("ready\r\n") {
@@ -37,5 +41,15 @@ func TestSimUARTFilterAndPartialFlush(t *testing.T) {
 	}
 	if a.SerialLines[2].Text != "[sim] next" {
 		t.Fatalf("expected new trailing partial line, got %q", a.SerialLines[2].Text)
+	}
+
+	// Disconnecting Serial Monitor must stop appending simulator UART lines
+	a.ToggleSerial()
+	for _, b := range []byte("should-not-appear\n") {
+		a.handleSimUARTByte(0, b)
+	}
+	a.appendSimUARTChunk(a.takeSimUARTChunk())
+	if len(a.SerialLines) != 3 {
+		t.Fatalf("expected no new lines while disconnected, got %d", len(a.SerialLines))
 	}
 }

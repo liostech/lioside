@@ -679,10 +679,10 @@ func (a *App) takeSimUARTChunk() string {
 	return s
 }
 
-// appendSimUARTChunk streams UART0 bytes into SerialLines immediately — including partial prints
-// from Serial.print / Serial.printf that don't end with '\n'.
+// appendSimUARTChunk streams UART0 bytes into SerialLines immediately when Serial Monitor is connected
+// to Simulator UART0 — including partial prints from Serial.print / Serial.printf without '\n'.
 func (a *App) appendSimUARTChunk(chunk string) {
-	if a.SerialPaused || chunk == "" {
+	if !a.SerialConnected || !a.SerialSimMode || a.SerialPaused || chunk == "" {
 		return
 	}
 	chunk = strings.ReplaceAll(chunk, "\r\n", "\n")
