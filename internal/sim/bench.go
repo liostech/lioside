@@ -394,8 +394,8 @@ type Bench struct {
 	WatchedPins []string
 	Samples     []LogicSample
 
-	// Time-travel snapshots (ring of up to 12 snapshots)
-	Snapshots [][]byte
+	// Time-travel snapshots (sparse 16 KB page copy-on-write store, capped at 16 MB total)
+	Snapshots SnapshotStore
 
 	// UART callback
 	OnUARTByte func(uart uint32, b byte)
@@ -431,9 +431,9 @@ func (b *Bench) AttachEngine(eng *Engine) {
 	defer b.mu.Unlock()
 	b.Engine = eng
 	b.Samples = nil
-	b.Snapshots = nil
+	b.Snapshots.Clear()
 	if eng != nil {
-		b.PinSnap = eng.ReadPins()
+		b.PinSnap = eng.ReadPinsInto(b.PinSnap)
 	}
 }
 
@@ -520,43 +520,39 @@ func (b *Bench) SyncStep(ctx context.Context, cycles float64) (uint32, error) {
 		return stopCode, err
 	}
 
-	// 3. Snapshot pin table & evaluate outputs (LEDs, RGB, buzzers, faults)
-	pins := eng.ReadPins()
+	// 3. Snapshot pin table in place (zero-alloc) & evaluate outputs
 	b.mu.Lock()
-	b.PinSnap = pins
+	b.PinSnap = eng.ReadPinsInto(b.PinSnap)
 	b.evaluatePartsLocked()
 	b.mu.Unlock()
 	return stopCode, nil
 }
 
-// CaptureSnapshot stores a linear-memory checkpoint for time-travel rewind.
+// CaptureSnapshot stores a sparse 16 KB paged copy-on-write checkpoint for time-travel rewind.
 func (b *Bench) CaptureSnapshot() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.Engine == nil {
 		return
 	}
-	if snap := b.Engine.Snapshot(); len(snap) > 0 {
-		b.Snapshots = append(b.Snapshots, snap)
-		if len(b.Snapshots) > 12 {
-			b.Snapshots = b.Snapshots[len(b.Snapshots)-12:]
-		}
-	}
+	b.Engine.CaptureInto(&b.Snapshots)
 }
 
-// Rewind restores the most recent time-travel snapshot.
+// Rewind restores the most recent sparse time-travel snapshot.
 func (b *Bench) Rewind() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.Engine == nil || len(b.Snapshots) == 0 {
+	if b.Engine == nil {
 		return false
 	}
-	last := b.Snapshots[len(b.Snapshots)-1]
-	b.Snapshots = b.Snapshots[:len(b.Snapshots)-1]
-	if err := b.Engine.Restore(last); err != nil {
+	sn := b.Snapshots.Pop()
+	if sn == nil {
 		return false
 	}
-	b.PinSnap = b.Engine.ReadPins()
+	if err := b.Engine.RestoreSnapshot(sn); err != nil {
+		return false
+	}
+	b.PinSnap = b.Engine.ReadPinsInto(b.PinSnap)
 	b.evaluatePartsLocked()
 	return true
 }

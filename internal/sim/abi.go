@@ -361,19 +361,29 @@ func (e *Engine) TimeUs(ctx context.Context) float64 {
 
 // ReadPins decodes the live PinState table from WASM linear memory.
 func (e *Engine) ReadPins() []PinState {
+	return e.ReadPinsInto(nil)
+}
+
+// ReadPinsInto decodes the live PinState table into dst (reusing its backing array for zero-alloc ticks).
+func (e *Engine) ReadPinsInto(dst []PinState) []PinState {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.mem == nil || e.pinCnt == 0 {
-		return nil
+		return dst[:0]
 	}
 	raw, ok := e.mem.Read(e.pinsPtr, e.pinCnt*PinStateSize)
 	if !ok {
-		return nil
+		return dst[:0]
 	}
-	out := make([]PinState, e.pinCnt)
-	for i := uint32(0); i < e.pinCnt; i++ {
+	n := int(e.pinCnt)
+	if cap(dst) < n {
+		dst = make([]PinState, n)
+	} else {
+		dst = dst[:n]
+	}
+	for i := 0; i < n; i++ {
 		o := i * PinStateSize
-		out[i] = PinState{
+		dst[i] = PinState{
 			Level:      raw[o],
 			Mode:       raw[o+1],
 			Pull:       raw[o+2],
@@ -383,7 +393,7 @@ func (e *Engine) ReadPins() []PinState {
 			Duty:       raw[o+7],
 		}
 	}
-	return out
+	return dst
 }
 
 // SetPinExt drives an external digital or analog voltage onto an MCU pad.
@@ -440,35 +450,43 @@ func (e *Engine) Reg(ctx context.Context, id uint32) uint32 {
 	return uint32(res[0])
 }
 
-// Snapshot copies the entire WASM linear memory for instant time-travel rewind.
-func (e *Engine) Snapshot() []byte {
+// MemorySize returns the WASM module's current linear memory size in bytes.
+func (e *Engine) MemorySize() uint32 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.mem == nil {
-		return nil
+		return 0
 	}
-	size := e.mem.Size()
-	raw, ok := e.mem.Read(0, size)
-	if !ok {
-		return nil
-	}
-	cp := make([]byte, len(raw))
-	copy(cp, raw)
-	return cp
+	return e.mem.Size()
 }
 
-// Restore rewinds the entire MCU state back to a previous linear-memory Snapshot.
-func (e *Engine) Restore(snap []byte) error {
+// CaptureInto records a sparse 16 KB copy-on-write snapshot directly from WASM linear memory (zero full copy).
+func (e *Engine) CaptureInto(store *SnapshotStore) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.mem == nil || len(snap) == 0 {
+	if e.mem == nil || store == nil {
+		return
+	}
+	raw, ok := e.mem.Read(0, e.mem.Size())
+	if !ok {
+		return
+	}
+	store.Capture(raw)
+}
+
+// RestoreSnapshot rewinds WASM linear memory in place from a sparse MemorySnapshot.
+func (e *Engine) RestoreSnapshot(sn *MemorySnapshot) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.mem == nil || sn == nil {
 		return errors.New("invalid snapshot")
 	}
-	if uint32(len(snap)) > e.mem.Size() {
-		return errors.New("snapshot exceeds current wasm memory size")
+	raw, ok := e.mem.Read(0, e.mem.Size())
+	if !ok {
+		return errors.New("failed to access wasm linear memory")
 	}
-	if !e.mem.Write(0, snap) {
-		return errors.New("failed to write snapshot into wasm linear memory")
+	if !sn.Restore(raw) {
+		return errors.New("snapshot exceeds current wasm memory size")
 	}
 	return nil
 }

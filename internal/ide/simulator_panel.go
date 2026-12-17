@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -326,7 +327,7 @@ func (a *App) launchSimLoop() {
 	a.Sim.Running = true
 
 	go func() {
-		ticker := time.NewTicker(16 * time.Millisecond) // ~60 FPS
+		ticker := time.NewTicker(33 * time.Millisecond) // ~30 FPS (smooth UI, half the CPU/GPU churn)
 		defer ticker.Stop()
 		snapCounter := 0
 		for {
@@ -342,7 +343,6 @@ func (a *App) launchSimLoop() {
 				if hz <= 0 {
 					hz = 16_000_000
 				}
-				// Scale slice cycles conservatively for responsive 60Hz pure-Go wazero execution
 				mult := 1.0
 				switch a.Sim.SpeedLabel {
 				case "0.5x":
@@ -352,9 +352,9 @@ func (a *App) launchSimLoop() {
 				case "Max":
 					mult = 4.0
 				}
-				slice := (hz / 60.0) * mult
-				if slice > 1_200_000 {
-					slice = 1_200_000 * mult
+				slice := (hz / 30.0) * mult
+				if slice > 1_500_000 {
+					slice = 1_500_000 * mult
 				}
 				stopCode, err := a.Sim.Bench.SyncStep(ctx, slice)
 				if err != nil {
@@ -384,7 +384,8 @@ func (a *App) launchSimLoop() {
 					return
 				}
 				snapCounter++
-				if snapCounter%30 == 0 {
+				// Sparse CoW snapshot every ~1.5s (16 KB dirty pages only, capped at 16 MB total)
+				if snapCounter%45 == 0 {
 					a.Sim.Bench.CaptureSnapshot()
 				}
 				tUs := eng.TimeUs(ctx)
@@ -413,7 +414,7 @@ func (a *App) PauseSimulation() {
 	a.Sim.Status = "Paused"
 }
 
-// StopSimulation halts the loop and releases the active WASM runtime.
+// StopSimulation halts the loop and releases the active WASM runtime and snapshots.
 func (a *App) StopSimulation() {
 	if a.Sim == nil {
 		return
@@ -422,6 +423,7 @@ func (a *App) StopSimulation() {
 	if a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
 		_ = a.Sim.Bench.Engine.Close(context.Background())
 		a.Sim.Bench.AttachEngine(nil)
+		go debug.FreeOSMemory()
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -214,5 +215,54 @@ func TestSVGsAndWireRouter(t *testing.T) {
 	}
 	if !HitTestWire(r1[0].X+5, r1[0].Y, r1, 6.0) {
 		t.Fatalf("expected HitTestWire to detect click on routed wire")
+	}
+}
+
+func TestESP32MemoryFootprint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cache := DefaultCache()
+	board := BoardByID("esp32s3")
+	wasmBytes, romBytes, bootBytes, err := cache.EnsureBoardAssets(ctx, board, nil)
+	if err != nil {
+		t.Skipf("skipping live ESP32-S3 memory test (offline): %v", err)
+	}
+
+	bench := NewBench(DefaultDiagram("esp32s3"))
+	eng, err := NewEngine(ctx, wasmBytes, board.Variant, bench.EngineHooks())
+	if err != nil {
+		t.Fatalf("NewEngine(esp.wasm) failed: %v", err)
+	}
+	defer eng.Close(ctx)
+	if len(romBytes) > 0 {
+		_ = eng.WriteRegion(ctx, RegionROM, 0, romBytes)
+	}
+	if len(bootBytes) > 0 {
+		_ = eng.WriteRegion(ctx, RegionFlash, 0, bootBytes)
+	}
+	_ = eng.Reset(ctx)
+	bench.AttachEngine(eng)
+
+	// Simulate 25 snapshots across execution slices and verify sparse CoW memory stays tiny!
+	for i := 0; i < 25; i++ {
+		_, _ = bench.SyncStep(ctx, 50_000)
+		bench.CaptureSnapshot()
+	}
+
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	linMB := float64(eng.MemorySize()) / (1024 * 1024)
+	snapMB := float64(bench.Snapshots.TotalBytes()) / (1024 * 1024)
+	heapMB := float64(ms.HeapAlloc) / (1024 * 1024)
+	t.Logf("esp32s3: wasm_linear=%.2f MB | 25_cow_snapshots=%.2f MB (count=%d) | Go_HeapAlloc=%.2f MB",
+		linMB, snapMB, bench.Snapshots.Count(), heapMB)
+
+	if bench.Snapshots.TotalBytes() > maxSnapBudgetB {
+		t.Fatalf("snapshot memory %.2f MB exceeded 16 MB budget", snapMB)
+	}
+	if ms.HeapAlloc > 120<<20 {
+		t.Fatalf("Go HeapAlloc %.2f MB unexpectedly high (expected < 120 MB)", heapMB)
 	}
 }
