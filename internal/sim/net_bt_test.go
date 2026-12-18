@@ -2,7 +2,12 @@ package sim
 
 import (
 	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestVirtualNetDHCPARPICMPAndUDP(t *testing.T) {
@@ -120,5 +125,148 @@ func TestVirtualBTHCIAdvertisingAndGATT(t *testing.T) {
 	bt.DisconnectPhone()
 	if bt.Status().PhoneState != "off" {
 		t.Fatalf("expected PhoneState=off after disconnect")
+	}
+}
+
+func TestWPA2FourWayHandshake(t *testing.T) {
+	apMAC := [6]byte{0x02, 0x4c, 0x49, 0x4f, 0x00, 0x11}
+	staMAC := [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01}
+	ssid := []byte("lioslab-wpa")
+
+	auth := newWPAAuthenticator("lioslab123", ssid, apMAC, staMAC)
+	supp := newWPASupplicant("lioslab123", ssid, apMAC, staMAC)
+
+	m1 := auth.BuildMessage1()
+	m2, doneSupp := supp.Receive(m1)
+	if len(m2) == 0 || doneSupp {
+		t.Fatalf("expected M2 from supplicant, got len=%d done=%v", len(m2), doneSupp)
+	}
+	m3, doneAuth, wrongPass := auth.Receive(m2)
+	if wrongPass || doneAuth || len(m3) == 0 {
+		t.Fatalf("expected M3 from authenticator, got len=%d done=%v wrong=%v", len(m3), doneAuth, wrongPass)
+	}
+	m4, doneSupp := supp.Receive(m3)
+	if len(m4) == 0 || !doneSupp {
+		t.Fatalf("expected M4 + done from supplicant, got len=%d done=%v", len(m4), doneSupp)
+	}
+	_, doneAuth, wrongPass = auth.Receive(m4)
+	if wrongPass || !doneAuth {
+		t.Fatalf("expected authenticator done=true, got done=%v wrong=%v", doneAuth, wrongPass)
+	}
+
+	// Wrong password must fail MIC check cleanly
+	badAuth := newWPAAuthenticator("correct-pass", ssid, apMAC, staMAC)
+	badSupp := newWPASupplicant("wrong-pass!!", ssid, apMAC, staMAC)
+	bm1 := badAuth.BuildMessage1()
+	bm2, _ := badSupp.Receive(bm1)
+	_, _, wrong := badAuth.Receive(bm2)
+	if !wrong {
+		t.Fatalf("expected wrongPass=true when passwords mismatch")
+	}
+}
+
+func TestVirtualNetLANPortForwarderEndToEnd(t *testing.T) {
+	vn := NewVirtualNet()
+	defer vn.Close()
+
+	// Bring board online with MAC & IP 192.168.77.50
+	boardMAC := [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02}
+	vn.HandleNet(NetOpLink, NetPortSTA, boardMAC[:])
+	vn.mu.Lock()
+	vn.guestIP = virtualLeaseIP
+	vn.hasIP = true
+	vn.mu.Unlock()
+
+	hostPort, err := vn.AddPortForward(0, 8081, false)
+	if err != nil {
+		t.Fatalf("AddPortForward failed: %v", err)
+	}
+	if len(vn.Status().Forwards) != 1 || vn.Status().Forwards[0].BoardPort != 8081 {
+		t.Fatalf("expected 1 forward rule targeting board :8081, got %+v", vn.Status().Forwards)
+	}
+
+	// Real TCP client connects to hostPort and sends an HTTP request
+	clientDone := make(chan string, 1)
+	go func() {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", hostPort), 2*time.Second)
+		if err != nil {
+			clientDone <- "DIAL_ERR:" + err.Error()
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = conn.Write([]byte("GET /status HTTP/1.1\r\nHost: board\r\n\r\n"))
+		raw, _ := io.ReadAll(conn)
+		clientDone <- string(raw)
+	}()
+
+	// Helper to synthesize Ethernet+IPv4+TCP frame from simulated board -> VirtualNet
+	sendFromBoard := func(dstPort uint16, seq, ack uint32, flags byte, payload []byte) {
+		tcp := make([]byte, 20+len(payload))
+		binary.BigEndian.PutUint16(tcp[0:2], 8081)
+		binary.BigEndian.PutUint16(tcp[2:4], dstPort)
+		binary.BigEndian.PutUint32(tcp[4:8], seq)
+		binary.BigEndian.PutUint32(tcp[8:12], ack)
+		tcp[12] = 0x50
+		tcp[13] = flags
+		binary.BigEndian.PutUint16(tcp[14:16], 8192)
+		copy(tcp[20:], payload)
+
+		ip := make([]byte, 20+len(tcp))
+		ip[0] = 0x45
+		binary.BigEndian.PutUint16(ip[2:4], uint16(len(ip)))
+		ip[8] = 64
+		ip[9] = 6
+		copy(ip[12:16], virtualLeaseIP[:])
+		copy(ip[16:20], virtualGatewayIP[:])
+		copy(ip[20:], tcp)
+
+		eth := make([]byte, 14+len(ip))
+		copy(eth[0:6], virtualGatewayMAC[:])
+		copy(eth[6:12], boardMAC[:])
+		binary.BigEndian.PutUint16(eth[12:14], 0x0800)
+		copy(eth[14:], ip)
+		vn.HandleNet(NetOpSend, NetPortSTA, eth)
+	}
+
+	// Poll frames emitted by VirtualNet and respond like an ESP32 web server on :8081
+	deadline := time.Now().Add(2 * time.Second)
+	var boardSeq uint32 = 5000
+	var gotReq bool
+	for time.Now().Before(deadline) {
+		frame := vn.HandleNet(NetOpRecv, NetPortSTA, nil)
+		if len(frame) < 54 {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		tcp := frame[34:]
+		srcPort := binary.BigEndian.Uint16(tcp[0:2])
+		seq := binary.BigEndian.Uint32(tcp[4:8])
+		flags := tcp[13]
+		dataOff := int(tcp[12]>>4) * 4
+		payload := tcp[dataOff:]
+		if flags&0x02 != 0 { // SYN -> send SYN+ACK
+			sendFromBoard(srcPort, boardSeq, seq+1, 0x12, nil)
+			boardSeq++
+		} else if len(payload) > 0 && strings.HasPrefix(string(payload), "GET /status") {
+			gotReq = true
+			resp := []byte("HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nOK-FROM-ESP32")
+			sendFromBoard(srcPort, boardSeq, seq+uint32(len(payload)), 0x18, resp)
+			boardSeq += uint32(len(resp))
+			sendFromBoard(srcPort, boardSeq, seq+uint32(len(payload)), 0x11, nil) // FIN+ACK
+			break
+		}
+	}
+	if !gotReq {
+		t.Fatalf("board never received forwarded GET /status request")
+	}
+	resp := <-clientDone
+	if !strings.Contains(resp, "OK-FROM-ESP32") {
+		t.Fatalf("expected forwarded response containing OK-FROM-ESP32, got %q", resp)
+	}
+
+	vn.RemovePortForward(hostPort)
+	if len(vn.Status().Forwards) != 0 {
+		t.Fatalf("expected forward rule removed")
 	}
 }

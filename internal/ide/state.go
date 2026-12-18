@@ -446,6 +446,9 @@ func (a *App) Shutdown() {
 	}
 	if a.Sim != nil {
 		a.StopSimulation()
+		if a.Sim.Bench != nil && a.Sim.Bench.Net != nil {
+			a.Sim.Bench.Net.Close()
+		}
 	}
 	if a.Serial != nil {
 		a.Serial.Disconnect()

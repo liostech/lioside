@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/liostech/lioside/internal/serial"
@@ -72,9 +73,12 @@ type SimState struct {
 	NetHTTPPath    string
 	NetHTTPPort    string
 	NetHTTPBody    string
-	NetUDPPort     string
-	NetUDPPayload  string
-	BTWritePayload string
+	NetUDPPort      string
+	NetUDPPayload   string
+	NetFwdHostPort  string
+	NetFwdBoardPort string
+	NetFwdLANExpose bool
+	BTWritePayload  string
 
 	// Layout & 2D Viewport Zoom/Pan state
 	Layout     int     // SimLayoutDock, SimLayoutSide, SimLayoutFull
@@ -178,6 +182,9 @@ func newSimState() *SimState {
 		NetHTTPPort:          "80",
 		NetUDPPort:           "1234",
 		NetUDPPayload:        "hello",
+		NetFwdHostPort:       "8080",
+		NetFwdBoardPort:      "80",
+		NetFwdLANExpose:      true,
 		BTWritePayload:       "ping",
 	}
 }
@@ -1403,10 +1410,12 @@ func (a *App) renderSimNetPopover(c *ui.Context, b *sim.Bench) {
 		return
 	}
 	st := b.Net.Status()
-	active := a.Sim.NetPopoverOpen || st.Station || st.AccessPoint
-	tip := "Virtual Wi-Fi & Network Bridge (DHCP, DNS, TCP/UDP, HTTP Tester)"
+	active := a.Sim.NetPopoverOpen || st.Station || st.AccessPoint || len(st.Forwards) > 0
+	tip := "Virtual Wi-Fi, LAN Port Forwarder & Network Bridge (DHCP, DNS, TCP/UDP, HTTP)"
 	if st.Address != "" {
-		tip = fmt.Sprintf("Virtual Wi-Fi · Connected (%s)", st.Address)
+		tip = fmt.Sprintf("Virtual Wi-Fi · %s (%d forward)", st.Address, len(st.Forwards))
+	} else if len(st.Forwards) > 0 {
+		tip = fmt.Sprintf("Virtual Wi-Fi · %d LAN forward(s) active", len(st.Forwards))
 	}
 	trigger := zedIconBtn(c, icWifi, tip, active)
 	if trigger.Clicked() {
@@ -1422,7 +1431,7 @@ func (a *App) renderSimNetPopover(c *ui.Context, b *sim.Bench) {
 
 	ui.PopoverBase(c, trigger, &a.Sim.NetPopoverOpen, func(panel ui.Element) {
 		panel.
-			Width(340).
+			Width(368).
 			Padding(10).
 			Gap(8).
 			Radius(8).
@@ -1432,7 +1441,7 @@ func (a *App) renderSimNetPopover(c *ui.Context, b *sim.Bench) {
 			Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 					ui.Icon(c, icWifi).FontSize(12.5).TextColor(Colors.Accent)
-					ui.Text(c, "Virtual Wi-Fi & Network").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					ui.Text(c, "Virtual Wi-Fi & LAN Bridge").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
 					if st.Station || st.AccessPoint {
 						lbl := "Linked"
 						if st.Address != "" {
@@ -1447,99 +1456,174 @@ func (a *App) renderSimNetPopover(c *ui.Context, b *sim.Bench) {
 					}
 				})
 
-				// Live link telemetry
-				ui.Column(c).FillWidth().Padding(6, 8).Gap(3).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
-					ui.Row(c).FillWidth().Gap(8).Children(func() {
-						ui.Text(c, fmt.Sprintf("Open AP: \"lioslab\"  ·  WPA2: %q", a.Sim.WifiSSID)).Font("monospace").FontSize(10).TextColor(Colors.TextMuted).Grow(1)
-					})
-					addrTxt := "No DHCP lease yet"
-					if st.Address != "" {
-						addrTxt = fmt.Sprintf("IP: %s  ·  GW: %s", st.Address, st.Gateway)
-					}
-					ui.Text(c, fmt.Sprintf("%s  ·  TX %d / RX %d", addrTxt, st.TxPackets, st.RxPackets)).
-						Font("monospace").FontSize(10).TextColor(Colors.Accent)
-				})
-
-				// Wi-Fi AP Settings & Host Bridge toggle
-				ui.Row(c).FillWidth().Gap(6).Children(func() {
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Text(c, "WPA2 SSID").FontSize(10).TextColor(Colors.TextMuted)
-						ui.TextInput(c, &a.Sim.WifiSSID).Placeholder("lioslab-wpa").FillWidth()
-					})
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Text(c, "WPA2 Password").FontSize(10).TextColor(Colors.TextMuted)
-						ui.TextInput(c, &a.Sim.WifiPassword).Placeholder("lioslab123").FillWidth()
-					})
-				})
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Column(c).Grow(1).Children(func() {
-						ui.Text(c, "Real Host Network Bridge").FontSize(11).FontWeight(500).TextColor(Colors.Text)
-						ui.Text(c, "Allow simulated firmware to make real DNS/TCP/UDP calls").FontSize(10).TextColor(Colors.TextDim)
-					})
-					if ui.Switch(c, &a.Sim.WifiBridgeHost).Changed() {
-						a.applySimWifiSettings(b)
-					}
-					if zedGhostBtn(c, icCheck, "Apply", false).Clicked() {
-						a.applySimWifiSettings(b)
-					}
-				})
-
-				// Interactive HTTP / UDP Board Tester
-				ui.Column(c).FillWidth().Padding(6, 8).Gap(5).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
-					ui.Text(c, "BOARD HTTP TESTER").FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim)
-					ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-						zedSelect(c, &a.Sim.NetHTTPMethod, []string{"GET", "POST", "PUT"}, nil, "HTTP Method")
-						ui.TextInput(c, &a.Sim.NetHTTPPath).Placeholder("/").Grow(1)
-						ui.TextInput(c, &a.Sim.NetHTTPPort).Placeholder("80").Width(44)
-						if zedGhostBtn(c, icSend, "Send", false).Tooltip("Send HTTP request to simulated board").Clicked() {
-							pNum := uint16(80)
-							if n, err := strconv.Atoi(strings.TrimSpace(a.Sim.NetHTTPPort)); err == nil && n > 0 && n < 65536 {
-								pNum = uint16(n)
+				ui.Scroll(c).FillWidth().MaxHeight(500).Children(func() {
+					ui.Column(c).FillWidth().Gap(8).Children(func() {
+						// Live link telemetry
+						ui.Column(c).FillWidth().Padding(6, 8).Gap(3).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+							ui.Text(c, fmt.Sprintf("Open AP: \"lioslab\"  ·  WPA2: %q", a.Sim.WifiSSID)).Font("monospace").FontSize(10).TextColor(Colors.TextMuted)
+							addrTxt := "No DHCP lease yet"
+							if st.Address != "" {
+								addrTxt = fmt.Sprintf("Board IP: %s  ·  GW: %s", st.Address, st.Gateway)
 							}
-							if err := b.Net.SendHTTP(a.Sim.NetHTTPMethod, a.Sim.NetHTTPPath, a.Sim.NetHTTPBody, pNum); err != nil {
-								a.queueToast("Virtual Wi-Fi", err.Error(), true)
+							ui.Text(c, fmt.Sprintf("%s  ·  TX %d / RX %d", addrTxt, st.TxPackets, st.RxPackets)).
+								Font("monospace").FontSize(10).TextColor(Colors.Accent)
+						})
+
+						// Wi-Fi AP Settings & Host Bridge toggle
+						ui.Row(c).FillWidth().Gap(6).Children(func() {
+							ui.Column(c).Grow(1).Gap(2).Children(func() {
+								ui.Text(c, "WPA2 SSID").FontSize(10).TextColor(Colors.TextMuted)
+								ui.TextInput(c, &a.Sim.WifiSSID).Placeholder("lioslab-wpa").FillWidth()
+							})
+							ui.Column(c).Grow(1).Gap(2).Children(func() {
+								ui.Text(c, "WPA2 Password").FontSize(10).TextColor(Colors.TextMuted)
+								ui.TextInput(c, &a.Sim.WifiPassword).Placeholder("lioslab123").FillWidth()
+							})
+						})
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+							ui.Column(c).Grow(1).Children(func() {
+								ui.Text(c, "Real Host Network Bridge").FontSize(11).FontWeight(500).TextColor(Colors.Text)
+								ui.Text(c, "Allow board to reach your LAN & internet via DNS/TCP/UDP").FontSize(10).TextColor(Colors.TextDim)
+							})
+							if ui.Switch(c, &a.Sim.WifiBridgeHost).Changed() {
+								a.applySimWifiSettings(b)
 							}
-						}
-					})
-					if st.LastHTTPStatus != "" {
-						ui.Text(c, st.LastHTTPStatus).Font("monospace").FontSize(10).TextColor(Colors.Success)
-					}
-					if st.LastHTTPBody != "" {
-						preview := st.LastHTTPBody
-						if len(preview) > 220 {
-							preview = preview[:220] + "…"
-						}
-						ui.Text(c, preview).Font("monospace").FontSize(10).TextColor(Colors.TextMuted)
-					}
-				})
-
-				// UDP Injector
-				ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "UDP").FontSize(10.5).TextColor(Colors.TextMuted)
-					ui.TextInput(c, &a.Sim.NetUDPPort).Placeholder("1234").Width(52)
-					ui.TextInput(c, &a.Sim.NetUDPPayload).Placeholder("payload…").Grow(1)
-					if zedGhostBtn(c, nil, "Inject", false).Tooltip("Inject UDP datagram into board").Clicked() {
-						pNum := uint16(1234)
-						if n, err := strconv.Atoi(strings.TrimSpace(a.Sim.NetUDPPort)); err == nil && n > 0 && n < 65536 {
-							pNum = uint16(n)
-						}
-						if err := b.Net.SendUDP(pNum, []byte(a.Sim.NetUDPPayload)); err != nil {
-							a.queueToast("Virtual Wi-Fi", err.Error(), true)
-						}
-					}
-				})
-
-				// Compact Network Event Log
-				if len(st.Log) > 0 {
-					ui.Scroll(c).FillWidth().MaxHeight(96).Padding(4, 6).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
-						ui.Column(c).FillWidth().Gap(2).Children(func() {
-							start := max(0, len(st.Log)-20)
-							for i := start; i < len(st.Log); i++ {
-								ui.Text(c, st.Log[i]).Key(i).Font("monospace").FontSize(9.5).TextColor(Colors.TextMuted)
+							if zedGhostBtn(c, icCheck, "Apply", false).Clicked() {
+								a.applySimWifiSettings(b)
 							}
 						})
+
+						// LAN Port Forwarder (Host 0.0.0.0:port -> Board :port for HTTP, WebSocket, SSE, raw TCP)
+						ui.Column(c).FillWidth().Padding(6, 8).Gap(5).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, "LAN PORT FORWARDING").FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim).Grow(1)
+								ui.Text(c, "Host LAN: "+st.HostLANIP).Font("monospace").FontSize(9.5).TextColor(Colors.Accent)
+							})
+							ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, "Host").FontSize(10).TextColor(Colors.TextMuted)
+								ui.TextInput(c, &a.Sim.NetFwdHostPort).Placeholder("8080").Width(54)
+								ui.Text(c, "→").FontSize(11).TextColor(Colors.TextDim)
+								ui.Text(c, "Board").FontSize(10).TextColor(Colors.TextMuted)
+								ui.TextInput(c, &a.Sim.NetFwdBoardPort).Placeholder("80").Width(46)
+								scopeLbl := "Local"
+								scopeTip := "Bind 127.0.0.1 only (click to expose on Wi-Fi LAN 0.0.0.0)"
+								if a.Sim.NetFwdLANExpose {
+									scopeLbl = "LAN"
+									scopeTip = "Bind 0.0.0.0 so phones/laptops on same Wi-Fi LAN can connect"
+								}
+								if zedGhostBtn(c, nil, scopeLbl, a.Sim.NetFwdLANExpose).Tooltip(scopeTip).Clicked() {
+									a.Sim.NetFwdLANExpose = !a.Sim.NetFwdLANExpose
+								}
+								if zedGhostBtn(c, icPlus, "Add", false).Tooltip("Start TCP Port Forwarder (HTTP / WebSocket / Raw TCP)").Clicked() {
+									hp, herr := strconv.Atoi(strings.TrimSpace(a.Sim.NetFwdHostPort))
+									bp, berr := strconv.Atoi(strings.TrimSpace(a.Sim.NetFwdBoardPort))
+									if herr != nil || hp < 1 || hp > 65535 || berr != nil || bp < 1 || bp > 65535 {
+										a.queueToast("Invalid Port", "Use host & board ports between 1 and 65535.", true)
+									} else if actual, err := b.Net.AddPortForward(uint16(hp), uint16(bp), a.Sim.NetFwdLANExpose); err != nil {
+										a.queueToast("Port Forward Failed", err.Error(), true)
+									} else {
+										hostDisp := "127.0.0.1"
+										if a.Sim.NetFwdLANExpose {
+											hostDisp = st.HostLANIP
+										}
+										a.queueToast("LAN Forward Ready", fmt.Sprintf("http://%s:%d → board :%d", hostDisp, actual, bp), false)
+										// Auto-increment default host port for quick multi-port setup (8080 -> 8081)
+										a.Sim.NetFwdHostPort = strconv.Itoa(int(actual) + 1)
+									}
+								}
+							})
+
+							if len(st.Forwards) == 0 {
+								ui.Text(c, "Forward any board TCP/WebServer/WebSocket port (e.g. :8080 → :80) so your browser or phone on the same Wi-Fi can open it.").
+									FontSize(9.5).TextColor(Colors.TextDim)
+							} else {
+								for _, fw := range st.Forwards {
+									f := fw
+									hostDisp := "127.0.0.1"
+									if f.LANExpose {
+										hostDisp = st.HostLANIP
+									}
+									urlStr := fmt.Sprintf("http://%s:%d", hostDisp, f.HostPort)
+									ui.Row(c).Key(int(f.HostPort)).FillWidth().Padding(3, 5).Gap(4).Radius(4).Background(Colors.Dock).Border(1, Colors.BorderSub).AlignItems(ui.Center).Children(func() {
+										ui.Box(c).Width(6).Height(6).Radius(3).Background(Colors.Success)
+										ui.Text(c, fmt.Sprintf("%s:%d → :%d", hostDisp, f.HostPort, f.BoardPort)).
+											Font("monospace").FontSize(9.5).TextColor(Colors.Text).NoWrap().Grow(1)
+										if f.ActiveConns > 0 {
+											statusChip(c, fmt.Sprintf("%d", f.ActiveConns), Colors.AccentBg, Colors.Accent)
+										}
+										if zedGhostBtn(c, nil, "Open", false).Tooltip("Open "+urlStr+" in browser").Clicked() {
+											a.openMarkdownLink(urlStr)
+										}
+										if zedIconBtn(c, icCopy, "Copy "+urlStr, false).Clicked() {
+											mygo.Clipboard.WriteText(urlStr)
+											a.queueToast("Copied LAN URL", urlStr, false)
+										}
+										if zedIconBtn(c, icClose, "Stop Forward", false).Clicked() {
+											b.Net.RemovePortForward(f.HostPort)
+										}
+									})
+								}
+							}
+						})
+
+						// Interactive HTTP / UDP Board Tester
+						ui.Column(c).FillWidth().Padding(6, 8).Gap(5).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+							ui.Text(c, "BOARD HTTP TESTER").FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim)
+							ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+								zedSelect(c, &a.Sim.NetHTTPMethod, []string{"GET", "POST", "PUT"}, nil, "HTTP Method")
+								ui.TextInput(c, &a.Sim.NetHTTPPath).Placeholder("/").Grow(1)
+								ui.TextInput(c, &a.Sim.NetHTTPPort).Placeholder("80").Width(44)
+								if zedGhostBtn(c, icSend, "Send", false).Tooltip("Send HTTP request to simulated board").Clicked() {
+									pNum := uint16(80)
+									if n, err := strconv.Atoi(strings.TrimSpace(a.Sim.NetHTTPPort)); err == nil && n > 0 && n < 65536 {
+										pNum = uint16(n)
+									}
+									if err := b.Net.SendHTTP(a.Sim.NetHTTPMethod, a.Sim.NetHTTPPath, a.Sim.NetHTTPBody, pNum); err != nil {
+										a.queueToast("Virtual Wi-Fi", err.Error(), true)
+									}
+								}
+							})
+							if st.LastHTTPStatus != "" {
+								ui.Text(c, st.LastHTTPStatus).Font("monospace").FontSize(10).TextColor(Colors.Success)
+							}
+							if st.LastHTTPBody != "" {
+								preview := st.LastHTTPBody
+								if len(preview) > 220 {
+									preview = preview[:220] + "…"
+								}
+								ui.Text(c, preview).Font("monospace").FontSize(10).TextColor(Colors.TextMuted)
+							}
+						})
+
+						// UDP Injector
+						ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "UDP").FontSize(10.5).TextColor(Colors.TextMuted)
+							ui.TextInput(c, &a.Sim.NetUDPPort).Placeholder("1234").Width(52)
+							ui.TextInput(c, &a.Sim.NetUDPPayload).Placeholder("payload…").Grow(1)
+							if zedGhostBtn(c, nil, "Inject", false).Tooltip("Inject UDP datagram into board").Clicked() {
+								pNum := uint16(1234)
+								if n, err := strconv.Atoi(strings.TrimSpace(a.Sim.NetUDPPort)); err == nil && n > 0 && n < 65536 {
+									pNum = uint16(n)
+								}
+								if err := b.Net.SendUDP(pNum, []byte(a.Sim.NetUDPPayload)); err != nil {
+									a.queueToast("Virtual Wi-Fi", err.Error(), true)
+								}
+							}
+						})
+
+						// Compact Network Event Log
+						if len(st.Log) > 0 {
+							ui.Scroll(c).FillWidth().MaxHeight(96).Padding(4, 6).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
+								ui.Column(c).FillWidth().Gap(2).Children(func() {
+									start := max(0, len(st.Log)-20)
+									for i := start; i < len(st.Log); i++ {
+										ui.Text(c, st.Log[i]).Key(i).Font("monospace").FontSize(9.5).TextColor(Colors.TextMuted)
+									}
+								})
+							})
+						}
 					})
-				}
+				})
 			})
 	})
 }

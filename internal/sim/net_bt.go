@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,15 @@ func DefaultWifiSettings() WifiSettings {
 	}
 }
 
+// PortForwardStatus describes one active Host -> Simulated Board TCP port forwarder rule.
+type PortForwardStatus struct {
+	HostPort    uint16
+	BoardPort   uint16
+	LANExpose   bool
+	BindAddr    string
+	ActiveConns int
+}
+
 // NetStatus snapshots the current virtual Wi-Fi / LAN state for the Simulator Wi-Fi popover.
 type NetStatus struct {
 	Station        bool
@@ -37,10 +47,12 @@ type NetStatus struct {
 	Address        string
 	Gateway        string
 	PeerMAC        string
+	HostLANIP      string
 	TxPackets      uint64
 	RxPackets      uint64
 	LastHTTPStatus string
 	LastHTTPBody   string
+	Forwards       []PortForwardStatus
 	Log            []string
 }
 
@@ -63,10 +75,60 @@ type tcpFlow struct {
 	hostSeq   uint32
 	guestNext uint32
 	conn      net.Conn
+	writeCh   chan []byte
 	inbound   bool
+	synCh     chan error
+	synDone   bool
 	respBuf   bytes.Buffer
 	onDone    func(string)
 	closed    bool
+}
+
+func (f *tcpFlow) startWriter() {
+	if f.conn == nil || f.writeCh != nil {
+		return
+	}
+	f.writeCh = make(chan []byte, 64)
+	go func(c net.Conn, ch chan []byte) {
+		for chunk := range ch {
+			_, _ = c.Write(chunk)
+		}
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		} else {
+			_ = c.Close()
+		}
+	}(f.conn, f.writeCh)
+}
+
+func (f *tcpFlow) enqueueWrite(b []byte) {
+	if f.writeCh == nil || len(b) == 0 {
+		return
+	}
+	cp := append([]byte(nil), b...)
+	select {
+	case f.writeCh <- cp:
+	default:
+	}
+}
+
+func (f *tcpFlow) closeWriter(abort bool) {
+	if f.writeCh != nil {
+		close(f.writeCh)
+		f.writeCh = nil
+	}
+	if abort && f.conn != nil {
+		_ = f.conn.Close()
+	}
+}
+
+type portForwardEntry struct {
+	hostPort    uint16
+	boardPort   uint16
+	lanExpose   bool
+	bindAddr    string
+	ln          net.Listener
+	activeConns int
 }
 
 var (
@@ -75,7 +137,8 @@ var (
 	virtualLeaseIP    = [4]byte{192, 168, 77, 50}
 )
 
-// VirtualNet emulates the Ethernet/IPv4/DHCP/ARP/ICMP/DNS/UDP/TCP network behind Lioslab's air.rs radio.
+// VirtualNet emulates the Ethernet/IPv4/DHCP/ARP/ICMP/DNS/UDP/TCP network behind Lioslab's air.rs radio,
+// with WPA2 4-way handshake and multi-port LAN TCP port forwarding (Host -> Simulated Board).
 type VirtualNet struct {
 	mu       sync.Mutex
 	settings WifiSettings
@@ -94,6 +157,13 @@ type VirtualNet struct {
 	nextDNS  byte
 	lastHTTP string
 	lastBody string
+
+	// WPA2 4-way handshake state (STA authenticator & AP supplicant)
+	wpaAuth *WPAAuthenticator
+	wpaSupp *WPASupplicant
+
+	// Active Host -> Board LAN TCP port forwarders (preserved across firmware resets)
+	forwards map[uint16]*portForwardEntry
 }
 
 // NewVirtualNet constructs a fresh virtual Wi-Fi gateway/router for a Simulator Bench.
@@ -104,6 +174,7 @@ func NewVirtualNet() *VirtualNet {
 		flows:    make(map[tcpFlowKey]*tcpFlow),
 		dnsMap:   make(map[[4]byte]string),
 		nextDNS:  10,
+		forwards: make(map[uint16]*portForwardEntry),
 	}
 }
 
@@ -125,15 +196,20 @@ func (n *VirtualNet) UpdateSettings(s WifiSettings) {
 	n.logfLocked("Wi-Fi config updated (SSID=%q, HostBridge=%v)", s.SSID, s.BridgeHostNet)
 }
 
-// Reset clears live link state, DHCP leases, and open TCP flows while preserving Wi-Fi settings.
+// Reset clears live link state, DHCP leases, WPA2 sessions, and open TCP flows while preserving Wi-Fi settings & port forward rules.
 func (n *VirtualNet) Reset() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, f := range n.flows {
 		f.closed = true
-		if f.conn != nil {
-			_ = f.conn.Close()
+		if f.synCh != nil && !f.synDone {
+			f.synDone = true
+			select {
+			case f.synCh <- io.EOF:
+			default:
+			}
 		}
+		f.closeWriter(true)
 	}
 	n.flows = make(map[tcpFlowKey]*tcpFlow)
 	n.rxQueue = nil
@@ -142,11 +218,218 @@ func (n *VirtualNet) Reset() {
 	n.hasIP = false
 	n.guestIP = [4]byte{}
 	n.guestMAC = [6]byte{}
+	n.wpaAuth = nil
+	n.wpaSupp = nil
 	n.txCount = 0
 	n.rxCount = 0
 	n.lastHTTP = ""
 	n.lastBody = ""
 	n.log = nil
+}
+
+// Close shuts down all open TCP flows and LAN port forwarder listeners cleanly.
+func (n *VirtualNet) Close() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, f := range n.flows {
+		f.closed = true
+		f.closeWriter(true)
+	}
+	n.flows = make(map[tcpFlowKey]*tcpFlow)
+	for hp, fw := range n.forwards {
+		if fw.ln != nil {
+			_ = fw.ln.Close()
+		}
+		delete(n.forwards, hp)
+	}
+}
+
+// HostLANIP returns the host machine's primary non-loopback LAN IPv4 address (e.g. "192.168.1.15"),
+// falling back to "127.0.0.1" if offline.
+func HostLANIP() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	fallback := ""
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+				continue
+			}
+			// Prefer standard RFC1918 LAN ranges (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+			if v4[0] == 192 && v4[1] == 168 {
+				return v4.String()
+			}
+			if fallback == "" {
+				fallback = v4.String()
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "127.0.0.1"
+}
+
+// AddPortForward binds a real TCP listener on the host (0.0.0.0 if lanExpose else 127.0.0.1)
+// and forwards every incoming connection bidirectionally to boardPort on the simulated MCU.
+func (n *VirtualNet) AddPortForward(hostPort, boardPort uint16, lanExpose bool) (uint16, error) {
+	if boardPort == 0 {
+		return 0, fmt.Errorf("board port must be 1..65535")
+	}
+	bindHost := "127.0.0.1"
+	if lanExpose {
+		bindHost = "0.0.0.0"
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", bindHost, hostPort))
+	if err != nil {
+		return 0, fmt.Errorf("listen %s:%d: %w", bindHost, hostPort, err)
+	}
+	actualPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+
+	n.mu.Lock()
+	if existing, ok := n.forwards[actualPort]; ok {
+		if existing.ln != nil {
+			_ = existing.ln.Close()
+		}
+	}
+	entry := &portForwardEntry{
+		hostPort:  actualPort,
+		boardPort: boardPort,
+		lanExpose: lanExpose,
+		bindAddr:  bindHost,
+		ln:        ln,
+	}
+	n.forwards[actualPort] = entry
+	scope := "localhost"
+	if lanExpose {
+		scope = "LAN " + HostLANIP()
+	}
+	n.logfLocked("Forward active: %s:%d -> board :%d", scope, actualPort, boardPort)
+	n.mu.Unlock()
+
+	go n.acceptPortForwardLoop(entry)
+	return actualPort, nil
+}
+
+// RemovePortForward stops and removes an active host->board TCP forwarder rule.
+func (n *VirtualNet) RemovePortForward(hostPort uint16) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if fw, ok := n.forwards[hostPort]; ok {
+		if fw.ln != nil {
+			_ = fw.ln.Close()
+		}
+		delete(n.forwards, hostPort)
+		n.logfLocked("Forward stopped: :%d -> board :%d", hostPort, fw.boardPort)
+	}
+}
+
+func (n *VirtualNet) acceptPortForwardLoop(entry *portForwardEntry) {
+	for {
+		conn, err := entry.ln.Accept()
+		if err != nil {
+			return
+		}
+		go n.handleForwardedConn(entry, conn)
+	}
+}
+
+func (n *VirtualNet) handleForwardedConn(entry *portForwardEntry, conn net.Conn) {
+	defer conn.Close()
+
+	n.mu.Lock()
+	if !n.hasIP {
+		n.logfLocked("Forward :%d rejected client (board has no IP yet)", entry.hostPort)
+		n.mu.Unlock()
+		return
+	}
+	entry.activeConns++
+	netPort := NetPortSTA
+	if !n.staUp && n.apUp {
+		netPort = NetPortAP
+	}
+	n.nextISN += 64000
+	srcPort := uint16(42000 + (n.nextISN/64000)%16000)
+	key := tcpFlowKey{guestPort: entry.boardPort, dstIP: n.guestIP, dstPort: srcPort}
+	f := &tcpFlow{
+		key:      key,
+		port:     netPort,
+		guestIP:  n.guestIP,
+		guestMAC: n.guestMAC,
+		hostSeq:  n.nextISN,
+		conn:     conn,
+		inbound:  true,
+		synCh:    make(chan error, 1),
+	}
+	f.startWriter()
+	n.flows[key] = f
+	// Send initial SYN to the simulated board
+	n.sendTCPLocked(netPort, virtualGatewayIP, srcPort, n.guestIP, entry.boardPort, f.hostSeq, 0, 0x02, nil)
+	f.hostSeq++
+	n.logfLocked("LAN client %s -> board :%d", conn.RemoteAddr().String(), entry.boardPort)
+	n.mu.Unlock()
+
+	defer func() {
+		n.mu.Lock()
+		if entry.activeConns > 0 {
+			entry.activeConns--
+		}
+		if !f.closed {
+			f.closed = true
+			n.sendTCPLocked(f.port, virtualGatewayIP, f.key.dstPort, f.guestIP, f.key.guestPort, f.hostSeq, f.guestNext, 0x11, nil)
+			delete(n.flows, key)
+		}
+		n.mu.Unlock()
+	}()
+
+	// Wait for the simulated board's SYN+ACK (up to 4s)
+	select {
+	case err := <-f.synCh:
+		if err != nil {
+			return
+		}
+	case <-time.After(4 * time.Second):
+		n.mu.Lock()
+		if !f.closed {
+			n.logfLocked("Forward :%d -> board :%d timed out waiting for SYN+ACK", entry.hostPort, entry.boardPort)
+		}
+		n.mu.Unlock()
+		return
+	}
+
+	// Pump host -> board stream (supports HTTP, WebSocket, SSE, raw TCP)
+	buf := make([]byte, 1200)
+	for {
+		got, err := conn.Read(buf)
+		if got > 0 {
+			chunk := append([]byte(nil), buf[:got]...)
+			n.mu.Lock()
+			if f.closed {
+				n.mu.Unlock()
+				return
+			}
+			n.sendTCPLocked(f.port, virtualGatewayIP, f.key.dstPort, f.guestIP, f.key.guestPort, f.hostSeq, f.guestNext, 0x18, chunk)
+			f.hostSeq += uint32(len(chunk))
+			n.mu.Unlock()
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // Status returns a UI-safe snapshot of virtual Wi-Fi link & traffic state.
@@ -164,16 +447,37 @@ func (n *VirtualNet) Status() NetStatus {
 	}
 	logCopy := make([]string, len(n.log))
 	copy(logCopy, n.log)
+	fwds := make([]PortForwardStatus, 0, len(n.forwards))
+	for _, fw := range n.forwards {
+		fwds = append(fwds, PortForwardStatus{
+			HostPort:    fw.hostPort,
+			BoardPort:   fw.boardPort,
+			LANExpose:   fw.lanExpose,
+			BindAddr:    fw.bindAddr,
+			ActiveConns: fw.activeConns,
+		})
+	}
+	slices.SortFunc(fwds, func(a, b PortForwardStatus) int {
+		if a.HostPort < b.HostPort {
+			return -1
+		}
+		if a.HostPort > b.HostPort {
+			return 1
+		}
+		return 0
+	})
 	return NetStatus{
 		Station:        n.staUp,
 		AccessPoint:    n.apUp,
 		Address:        addr,
 		Gateway:        "192.168.77.1",
 		PeerMAC:        macStr,
+		HostLANIP:      HostLANIP(),
 		TxPackets:      n.txCount,
 		RxPackets:      n.rxCount,
 		LastHTTPStatus: n.lastHTTP,
 		LastHTTPBody:   n.lastBody,
+		Forwards:       fwds,
 		Log:            logCopy,
 	}
 }
@@ -216,14 +520,33 @@ func (n *VirtualNet) HandleNet(op, port uint32, data []byte) []byte {
 		if port == NetPortSTA {
 			n.staUp = true
 			if ssidName != "" {
-				n.logfLocked("STA joined %q (MAC %02x:%02x:%02x:%02x:%02x:%02x)",
+				n.logfLocked("STA associated WPA2 %q (MAC %02x:%02x:%02x:%02x:%02x:%02x) — starting 4-way handshake",
 					ssidName, n.guestMAC[0], n.guestMAC[1], n.guestMAC[2], n.guestMAC[3], n.guestMAC[4], n.guestMAC[5])
+				auth := newWPAAuthenticator(n.settings.Password, []byte(ssidName), wpaBSSID, n.guestMAC)
+				n.wpaAuth = auth
+				// Send M1 after brief readiness delay (matching Lioslab's 30ms authenticator wait)
+				staMAC := n.guestMAC
+				go func() {
+					time.Sleep(35 * time.Millisecond)
+					n.mu.Lock()
+					defer n.mu.Unlock()
+					if n.wpaAuth == auth && auth.stage == 0 {
+						n.sendEAPOLLocked(NetPortSTA, staMAC, wpaBSSID, auth.BuildMessage1())
+					}
+				}()
 			} else {
+				n.wpaAuth = nil
 				n.logfLocked("STA associated with virtual AP \"lioslab\"")
 			}
 		} else if port == NetPortAP {
 			n.apUp = true
-			n.logfLocked("Virtual client joined board AP %q", ssidName)
+			if ssidName != "" {
+				n.wpaSupp = newWPASupplicant(n.settings.APPassword, []byte(ssidName), n.guestMAC, wpaClientMAC)
+				n.logfLocked("Virtual client joining board WPA2 AP %q", ssidName)
+			} else {
+				n.wpaSupp = nil
+				n.logfLocked("Virtual client joined board open AP")
+			}
 		}
 		return nil
 
@@ -250,11 +573,48 @@ func (n *VirtualNet) HandleNet(op, port uint32, data []byte) []byte {
 		case 0x0800: // IPv4
 			n.handleIPv4Locked(port, payload)
 		case 0x888E: // EAPOL (WPA2 4-way handshake)
-			n.logfLocked("EAPOL frame (%d B) on port %d", len(payload), port)
+			n.handleEAPOLLocked(port, payload)
 		}
 		return nil
 	}
 	return nil
+}
+
+func (n *VirtualNet) sendEAPOLLocked(port uint32, dstMAC, srcMAC [6]byte, eapol []byte) {
+	frame := make([]byte, 14+len(eapol))
+	copy(frame[0:6], dstMAC[:])
+	copy(frame[6:12], srcMAC[:])
+	binary.BigEndian.PutUint16(frame[12:14], 0x888E)
+	copy(frame[14:], eapol)
+	n.enqueueLocked(port, frame)
+}
+
+func (n *VirtualNet) handleEAPOLLocked(port uint32, eapol []byte) {
+	if port == NetPortSTA && n.wpaAuth != nil {
+		reply, done, wrongPass := n.wpaAuth.Receive(eapol)
+		if wrongPass {
+			n.logfLocked("WPA2 handshake failed: wrong password (check Wi-Fi settings)")
+			return
+		}
+		if len(reply) > 0 {
+			n.sendEAPOLLocked(NetPortSTA, n.guestMAC, wpaBSSID, reply)
+		}
+		if done {
+			n.logfLocked("WPA2 4-way handshake complete (STA authenticated)")
+		}
+		return
+	}
+	if port == NetPortAP && n.wpaSupp != nil {
+		reply, done := n.wpaSupp.Receive(eapol)
+		if len(reply) > 0 {
+			n.sendEAPOLLocked(NetPortAP, n.guestMAC, wpaClientMAC, reply)
+		}
+		if done {
+			n.logfLocked("WPA2 4-way handshake complete (client joined board AP)")
+		}
+		return
+	}
+	n.logfLocked("EAPOL frame (%d B) on port %d", len(eapol), port)
 }
 
 func (n *VirtualNet) handleARPLocked(port uint32, pkt []byte) {
@@ -550,12 +910,20 @@ func (n *VirtualNet) handleTCPLocked(port uint32, srcIP, dstIP [4]byte, tcp []by
 		flagACK = 0x10
 	)
 
-	// Case 1: Check if this matches an inbound HTTP tester connection (host -> board)
+	// Case 1: Check if this matches an inbound HTTP tester or LAN Port Forwarder connection (host -> board)
 	inKey := tcpFlowKey{guestPort: srcPort, dstIP: srcIP, dstPort: dstPort}
 	if f, ok := n.flows[inKey]; ok && f.inbound {
 		if flags&flagRST != 0 {
 			f.closed = true
 			delete(n.flows, inKey)
+			if f.synCh != nil && !f.synDone {
+				f.synDone = true
+				select {
+				case f.synCh <- fmt.Errorf("connection refused by board"):
+				default:
+				}
+			}
+			f.closeWriter(true)
 			if f.onDone != nil {
 				f.onDone(f.respBuf.String())
 			}
@@ -565,18 +933,31 @@ func (n *VirtualNet) handleTCPLocked(port uint32, srcIP, dstIP [4]byte, tcp []by
 			f.guestNext = seq + 1
 			f.hostSeq = ack
 			n.sendTCPLocked(f.port, virtualGatewayIP, f.key.dstPort, f.guestIP, f.key.guestPort, f.hostSeq, f.guestNext, flagACK, nil)
+			if f.synCh != nil && !f.synDone {
+				f.synDone = true
+				select {
+				case f.synCh <- nil:
+				default:
+				}
+			}
 			return
 		}
 		if len(payload) > 0 {
-			f.respBuf.Write(payload)
 			f.guestNext = seq + uint32(len(payload))
 			n.sendTCPLocked(f.port, virtualGatewayIP, f.key.dstPort, f.guestIP, f.key.guestPort, f.hostSeq, f.guestNext, flagACK, nil)
+			if f.conn != nil {
+				f.enqueueWrite(payload)
+			} else {
+				f.respBuf.Write(payload)
+			}
 		}
 		if flags&flagFIN != 0 {
 			f.guestNext = seq + uint32(len(payload)) + 1
 			n.sendTCPLocked(f.port, virtualGatewayIP, f.key.dstPort, f.guestIP, f.key.guestPort, f.hostSeq, f.guestNext, flagFIN|flagACK, nil)
 			f.closed = true
 			delete(n.flows, inKey)
+			// Graceful CloseWrite after all queued response chunks finish writing!
+			f.closeWriter(false)
 			if f.onDone != nil {
 				f.onDone(f.respBuf.String())
 			}
@@ -613,27 +994,20 @@ func (n *VirtualNet) handleTCPLocked(port uint32, srcIP, dstIP [4]byte, tcp []by
 	}
 	if flags&flagRST != 0 {
 		f.closed = true
-		if f.conn != nil {
-			_ = f.conn.Close()
-		}
+		f.closeWriter(true)
 		delete(n.flows, key)
 		return
 	}
 	if len(payload) > 0 {
 		f.guestNext = seq + uint32(len(payload))
 		n.sendTCPLocked(f.port, dstIP, dstPort, srcIP, srcPort, f.hostSeq, f.guestNext, flagACK, nil)
-		if f.conn != nil {
-			dataCopy := append([]byte(nil), payload...)
-			go func(c net.Conn, b []byte) { _, _ = c.Write(b) }(f.conn, dataCopy)
-		}
+		f.enqueueWrite(payload)
 	}
 	if flags&flagFIN != 0 {
 		f.guestNext = seq + uint32(len(payload)) + 1
 		n.sendTCPLocked(f.port, dstIP, dstPort, srcIP, srcPort, f.hostSeq, f.guestNext, flagFIN|flagACK, nil)
 		f.closed = true
-		if f.conn != nil {
-			_ = f.conn.Close()
-		}
+		f.closeWriter(false)
 		delete(n.flows, key)
 	}
 }
@@ -652,6 +1026,7 @@ func (n *VirtualNet) dialOutboundTCP(f *tcpFlow, host string, dstPort uint16) {
 		return
 	}
 	f.conn = conn
+	f.startWriter()
 	// Send SYN+ACK
 	n.sendTCPLocked(f.port, f.key.dstIP, f.key.dstPort, f.guestIP, f.key.guestPort, f.hostSeq, f.guestNext, 0x12, nil)
 	f.hostSeq++
