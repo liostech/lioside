@@ -49,6 +49,12 @@ var (
 	icFilePlus     = svgIcon(`<path d="M4 2h5.2L12.5 5.3V13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z"/><path d="M8 7v4M6 9h4"/>`)
 	icSend         = svgIcon(`<path d="M13.8 2.2 7.2 8.8M13.8 2.2 9.6 13.8 7.2 8.8 2.2 6.4 13.8 2.2Z"/>`)
 	icPanelRight   = svgIcon(`<rect x="1.8" y="2.4" width="12.4" height="11.2" rx="1.6"/><path d="M10.4 2.4v11.2"/>`)
+	icInfo         = svgIcon(`<circle cx="8" cy="8" r="5.8"/><path d="M8 7.4v3.4M8 5.2h.01"/>`)
+	icRotateCW     = svgIcon(`<path d="M13.2 7.8A5.2 5.2 0 1 1 11.7 4.1"/><path d="M13.2 2.6v3h-3"/>`)
+	icCopy         = svgIcon(`<rect x="5.4" y="5.4" width="7.8" height="7.8" rx="1.4"/><path d="M3.8 10.6H3.4A1.4 1.4 0 0 1 2 9.2V3.4A1.4 1.4 0 0 1 3.4 2h5.8a1.4 1.4 0 0 1 1.4 1.4v.4"/>`)
+	icActivity     = svgIcon(`<path d="M1.8 8h2.6l1.8-4.5 2.6 9 1.8-4.5h3.6"/>`)
+	icZap          = svgIcon(`<path d="M8.8 1.8 3.2 9h4.6l-.8 5.2 5.8-7.2H8.2l.6-5.2Z"/>`)
+	icFit          = svgIcon(`<path d="M2.5 5.5V2.5h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3"/>`)
 )
 
 func fileIconFor(name string) (*ui.SVG, ui.Color) {

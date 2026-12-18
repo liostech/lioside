@@ -2,9 +2,10 @@ package sim
 
 import "math"
 
-// Pt is a 2D point in workbench canvas coordinates.
+// Pt is a 2D point in workbench canvas coordinates (persisted in lioslab.json wire.via).
 type Pt struct {
-	X, Y float32
+	X float32 `json:"x"`
+	Y float32 `json:"y"`
 }
 
 // Rect is an axis-aligned obstacle rectangle on the 2D bench.
@@ -27,14 +28,89 @@ type WireColorChoice struct {
 }
 
 var WirePalette = []WireColorChoice{
-	{Name: "Green", Hex: "#98c379"},
-	{Name: "Red", Hex: "#e06c75"},
-	{Name: "Black", Hex: "#6b7280"},
-	{Name: "Blue", Hex: "#61afef"},
-	{Name: "Yellow", Hex: "#e5c07b"},
-	{Name: "Orange", Hex: "#d19a66"},
-	{Name: "Purple", Hex: "#c678dd"},
+	{Name: "Blue", Hex: "#3b82f6"},
+	{Name: "Green", Hex: "#22c55e"},
+	{Name: "Yellow", Hex: "#eab308"},
+	{Name: "Purple", Hex: "#a855f7"},
+	{Name: "Orange", Hex: "#f97316"},
+	{Name: "Teal", Hex: "#14b8a6"},
+	{Name: "Pink", Hex: "#ec4899"},
+	{Name: "Red", Hex: "#e5484d"},
+	{Name: "Black", Hex: "#555a64"},
 	{Name: "White", Hex: "#dce0e5"},
+}
+
+var autoSignalWireColors = []string{
+	"#3b82f6", "#22c55e", "#eab308", "#a855f7", "#f97316", "#14b8a6", "#ec4899",
+}
+
+// AutoWireColor picks Lioslab web's automatic wire color: dark grey for GND, red for VCC, rotating vibrant palette for IO.
+func AutoWireColor(kindA, kindB string, colorIdx int) string {
+	if kindA == "gnd" || kindB == "gnd" {
+		return "#555a64"
+	}
+	if kindA == "vcc" || kindB == "vcc" {
+		return "#e5484d"
+	}
+	if colorIdx < 0 {
+		colorIdx = 0
+	}
+	return autoSignalWireColors[colorIdx%len(autoSignalWireColors)]
+}
+
+// SnapGrid snaps coordinate v to the nearest grid multiple (default 10px in Lioslab).
+func SnapGrid(v, grid float32) float32 {
+	if grid <= 0 {
+		grid = 10
+	}
+	return float32(math.Round(float64(v/grid))) * grid
+}
+
+// RotatePinPos rotates a local pin coordinate (px, py) around a part/board's center (w/2, h/2) by rotDeg (0/90/180/270).
+func RotatePinPos(px, py, w, h float32, rotDeg int) (float32, float32) {
+	rot := ((rotDeg % 360) + 360) % 360
+	if rot == 0 {
+		return px, py
+	}
+	cx, cy := w*0.5, h*0.5
+	dx, dy := px-cx, py-cy
+	switch rot {
+	case 90:
+		return cx - dy, cy + dx
+	case 180:
+		return cx - dx, cy - dy
+	case 270:
+		return cx + dy, cy - dx
+	default:
+		rad := float64(rot) * math.Pi / 180.0
+		c, s := float32(math.Cos(rad)), float32(math.Sin(rad))
+		return cx + dx*c - dy*s, cy + dx*s + dy*c
+	}
+}
+
+// RotateOutVec rotates a unit pin exit vector by rotDeg (0/90/180/270).
+func RotateOutVec(v Pt, rotDeg int) Pt {
+	rot := ((rotDeg % 360) + 360) % 360
+	switch rot {
+	case 90:
+		return Pt{X: -v.Y, Y: v.X}
+	case 180:
+		return Pt{X: -v.X, Y: -v.Y}
+	case 270:
+		return Pt{X: v.Y, Y: -v.X}
+	default:
+		return v
+	}
+}
+
+// RotatedBounds computes the axis-aligned world bounding box of a part/board rotated around its center.
+func RotatedBounds(x, y, w, h float32, rotDeg int) Rect {
+	rot := ((rotDeg % 360) + 360) % 360
+	if rot == 90 || rot == 270 {
+		cx, cy := x+w*0.5, y+h*0.5
+		return Rect{X: cx - h*0.5, Y: cy - w*0.5, W: h, H: w}
+	}
+	return Rect{X: x, Y: y, W: w, H: h}
 }
 
 const (
@@ -200,7 +276,7 @@ func wireOverlapPenalty(p1, p2, pinA, pinB Pt, occupied []WireSegment) float32 {
 	return penalty
 }
 
-func scoreRoute(pts []Pt, obstacles []Rect, occupied []WireSegment) float32 {
+func scoreRoute(pts []Pt, outA, outB Pt, obstacles []Rect, occupied []WireSegment) float32 {
 	var length, obsPen, ovPen float32
 	n := len(pts)
 	if n < 2 {
@@ -224,13 +300,33 @@ func scoreRoute(pts []Pt, obstacles []Rect, occupied []WireSegment) float32 {
 		ovPen += wireOverlapPenalty(p1, p2, pinA, pinB, occupied)
 	}
 	bends := float32(max(0, n-2)) * 12
-	return length + obsPen + ovPen + bends
+	var dirPen float32
+	if n >= 2 {
+		d0x, d0y := pts[1].X-pts[0].X, pts[1].Y-pts[0].Y
+		dotA := d0x*outA.X + d0y*outA.Y
+		if dotA < -routeEps {
+			dirPen += 120
+		} else if absf(dotA) < routeEps && (outA.X != 0 || outA.Y != 0) {
+			dirPen += 35
+		}
+		dnx, dny := pts[n-2].X-pts[n-1].X, pts[n-2].Y-pts[n-1].Y
+		dotB := dnx*outB.X + dny*outB.Y
+		if dotB < -routeEps {
+			dirPen += 120
+		} else if absf(dotB) < routeEps && (outB.X != 0 || outB.Y != 0) {
+			dirPen += 35
+		}
+	}
+	return length + obsPen + ovPen + bends + dirPen
 }
 
 // RouteWire computes a Lioslab-style obstacle-avoiding orthogonal Manhattan route with parallel lane separation.
 func RouteWire(pinA Pt, sideA string, pinB Pt, sideB string, obstacles []Rect, occupied []WireSegment) []Pt {
-	dA := OutVector(sideA)
-	dB := OutVector(sideB)
+	return RouteWireWithVecs(pinA, OutVector(sideA), pinB, OutVector(sideB), obstacles, 0, occupied)
+}
+
+// RouteWireWithVecs matches Lioslab web's routeOrthogonal with explicit exit vectors and parallel lane offset.
+func RouteWireWithVecs(pinA, dA, pinB, dB Pt, obstacles []Rect, laneOffset float32, occupied []WireSegment) []Pt {
 	sA := Pt{X: pinA.X + dA.X*pinStubLen, Y: pinA.Y + dA.Y*pinStubLen}
 	sB := Pt{X: pinB.X + dB.X*pinStubLen, Y: pinB.Y + dB.Y*pinStubLen}
 
@@ -243,13 +339,13 @@ func RouteWire(pinA Pt, sideA string, pinB Pt, sideB string, obstacles []Rect, o
 	add(pinA, sA, Pt{X: sB.X, Y: sA.Y}, sB, pinB)
 	add(pinA, sA, Pt{X: sA.X, Y: sB.Y}, sB, pinB)
 
-	// 2. Z routes with multiple parallel lane offsets around midpoint
-	midX := (sA.X + sB.X) * 0.5
-	midY := (sA.Y + sB.Y) * 0.5
+	// 2. Z routes with parallel lane offsets around midpoint (matching Lioslab web's laneFor + occupied fanning)
+	baseMidX := SnapGrid((sA.X+sB.X)*0.5, 5) + laneOffset
+	baseMidY := SnapGrid((sA.Y+sB.Y)*0.5, 5) + laneOffset
 	for k := -4; k <= 4; k++ {
 		off := float32(k) * lanePitch
-		mx := midX + off
-		my := midY + off
+		mx := baseMidX + off
+		my := baseMidY + off
 		add(pinA, sA, Pt{X: mx, Y: sA.Y}, Pt{X: mx, Y: sB.Y}, sB, pinB)
 		add(pinA, sA, Pt{X: sA.X, Y: my}, Pt{X: sB.X, Y: my}, sB, pinB)
 	}
@@ -265,7 +361,7 @@ func RouteWire(pinA Pt, sideA string, pinB Pt, sideB string, obstacles []Rect, o
 			maxY = max(maxY, r.Y+r.H)
 		}
 		for lane := 0; lane < 4; lane++ {
-			pad := float32(12) + float32(lane)*lanePitch
+			pad := float32(12) + float32(lane)*lanePitch + absf(laneOffset)
 			topY := minY - pad
 			botY := maxY + pad
 			leftX := minX - pad
@@ -278,15 +374,184 @@ func RouteWire(pinA Pt, sideA string, pinB Pt, sideB string, obstacles []Rect, o
 	}
 
 	best := candidates[0]
-	bestScore := scoreRoute(best, obstacles, occupied)
+	bestScore := scoreRoute(best, dA, dB, obstacles, occupied)
 	for _, cand := range candidates[1:] {
-		sc := scoreRoute(cand, obstacles, occupied)
+		sc := scoreRoute(cand, dA, dB, obstacles, occupied)
 		if sc < bestScore {
 			bestScore = sc
 			best = cand
 		}
 	}
 	return best
+}
+
+// SegmentAxis classifies segment segIdx of pts as "h" (horizontal), "v" (vertical), or "".
+func SegmentAxis(pts []Pt, segIdx int) string {
+	if segIdx < 0 || segIdx >= len(pts)-1 {
+		return ""
+	}
+	p1, p2 := pts[segIdx], pts[segIdx+1]
+	if absf(p1.Y-p2.Y) < routeEps && absf(p1.X-p2.X) > routeEps {
+		return "h"
+	}
+	if absf(p1.X-p2.X) < routeEps && absf(p1.Y-p2.Y) > routeEps {
+		return "v"
+	}
+	return ""
+}
+
+// NearestSegment returns the index and distance of the closest segment on pts to point p.
+func NearestSegment(pts []Pt, p Pt) (int, float32) {
+	bestIdx := -1
+	bestDist := float32(math.MaxFloat32)
+	for i := 0; i < len(pts)-1; i++ {
+		ax, ay := pts[i].X, pts[i].Y
+		bx, by := pts[i+1].X, pts[i+1].Y
+		dx, dy := bx-ax, by-ay
+		l2 := dx*dx + dy*dy
+		var t float32
+		if l2 > routeEps {
+			t = ((p.X-ax)*dx + (p.Y-ay)*dy) / l2
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+		}
+		px, py := ax+t*dx, ay+t*dy
+		d := float32(math.Hypot(float64(p.X-px), float64(p.Y-py)))
+		if d < bestDist {
+			bestDist = d
+			bestIdx = i
+		}
+	}
+	return bestIdx, bestDist
+}
+
+// DragOrthogonalSegment mirrors Lioslab web's dragOrthogonalSegment: slides segment segIdx
+// orthogonally to targetCoord (Y if horizontal, X if vertical), keeping pin endpoints anchored
+// and all corners 90°. Returns the updated via waypoint slice (excluding endpoints).
+func DragOrthogonalSegment(pts []Pt, segIdx int, targetCoord float32) ([]Pt, bool) {
+	if len(pts) < 2 || segIdx < 0 || segIdx >= len(pts)-1 {
+		return nil, false
+	}
+	axis := SegmentAxis(pts, segIdx)
+	if axis == "" {
+		return nil, false
+	}
+	cp := make([]Pt, len(pts))
+	copy(cp, pts)
+	i1, i2 := segIdx, segIdx+1
+
+	// If dragged segment touches start pin, insert perpendicular stub so start pin stays anchored.
+	if i1 == 0 {
+		cp = append(cp[:1], append([]Pt{cp[0]}, cp[1:]...)...)
+		i1 = 1
+		i2 = 2
+	}
+	// If dragged segment touches end pin, insert perpendicular stub before end pin.
+	if i2 == len(cp)-1 {
+		cp = append(cp[:i2], append([]Pt{cp[i2]}, cp[i2:]...)...)
+	}
+
+	if axis == "h" {
+		cp[i1].Y = targetCoord
+		cp[i2].Y = targetCoord
+	} else {
+		cp[i1].X = targetCoord
+		cp[i2].X = targetCoord
+	}
+	clean := SimplifyOrthogonal(cp)
+	if len(clean) <= 2 {
+		return nil, true
+	}
+	return clean[1 : len(clean)-1], true
+}
+
+func preferHorizontalFirst(a, outA Pt, via []Pt, flip bool) bool {
+	var horiz bool
+	if len(via) == 0 {
+		horiz = absf(outA.X) >= absf(outA.Y)
+	} else {
+		prev := a
+		if len(via) >= 2 {
+			prev = via[len(via)-2]
+		}
+		last := via[len(via)-1]
+		prevWasHoriz := absf(last.X-prev.X) >= absf(last.Y-prev.Y)
+		horiz = !prevWasHoriz
+	}
+	if flip {
+		return !horiz
+	}
+	return horiz
+}
+
+// PreviewOrthogonal computes Lioslab web's live 90° preview polyline while drawing a wire.
+func PreviewOrthogonal(a, outA Pt, via []Pt, cursor Pt, flip bool) []Pt {
+	last := a
+	if len(via) > 0 {
+		last = via[len(via)-1]
+	}
+	base := make([]Pt, 0, len(via)+3)
+	base = append(base, a)
+	base = append(base, via...)
+	if samePt(last, cursor) {
+		return SimplifyOrthogonal(base)
+	}
+	if absf(last.X-cursor.X) < routeEps || absf(last.Y-cursor.Y) < routeEps {
+		return SimplifyOrthogonal(append(base, cursor))
+	}
+	hFirst := preferHorizontalFirst(a, outA, via, flip)
+	var elbow Pt
+	if hFirst {
+		elbow = Pt{X: cursor.X, Y: last.Y}
+	} else {
+		elbow = Pt{X: last.X, Y: cursor.Y}
+	}
+	return SimplifyOrthogonal(append(base, elbow, cursor))
+}
+
+// CommitOrthogonalClick commits an empty-canvas click during wiring into the updated via list.
+func CommitOrthogonalClick(a, outA Pt, via []Pt, cursor Pt, flip bool) []Pt {
+	full := PreviewOrthogonal(a, outA, via, cursor, flip)
+	if len(full) <= 1 {
+		return nil
+	}
+	out := make([]Pt, len(full)-1)
+	copy(out, full[1:])
+	return out
+}
+
+// FinishOrthogonalWire finishes a manually-bent wire at target pin b, ensuring the final leg is strictly 90°.
+func FinishOrthogonalWire(a, outA Pt, via []Pt, b Pt, flip bool) []Pt {
+	if len(via) == 0 {
+		return nil
+	}
+	full := PreviewOrthogonal(a, outA, via, b, flip)
+	if len(full) <= 2 {
+		return nil
+	}
+	out := make([]Pt, len(full)-2)
+	copy(out, full[1:len(full)-1])
+	return out
+}
+
+// InsertWaypoint inserts pt into via on the nearest segment of [a, ...via, b] (matching Lioslab web double-click).
+func InsertWaypoint(a, b Pt, via []Pt, pt Pt) []Pt {
+	chain := make([]Pt, 0, len(via)+2)
+	chain = append(chain, a)
+	chain = append(chain, via...)
+	chain = append(chain, b)
+	idx, _ := NearestSegment(chain, pt)
+	if idx < 0 || idx > len(via) {
+		idx = len(via)
+	}
+	out := make([]Pt, 0, len(via)+1)
+	out = append(out, via[:idx]...)
+	out = append(out, pt)
+	out = append(out, via[idx:]...)
+	return out
 }
 
 // HitTestWire checks if point (mx, my) lies within tol pixels of any segment of polyline pts.

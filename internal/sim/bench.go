@@ -33,12 +33,13 @@ type PartSpec struct {
 
 // PartInstance is one placed component on the 2D workbench (saved in lioslab.json).
 type PartInstance struct {
-	ID    string            `json:"id"`
-	Type  string            `json:"type"`
-	Label string            `json:"label,omitempty"`
-	X     float32           `json:"x"`
-	Y     float32           `json:"y"`
-	Props map[string]string `json:"props,omitempty"`
+	ID     string            `json:"id"`
+	Type   string            `json:"type"`
+	Label  string            `json:"label,omitempty"`
+	X      float32           `json:"x"`
+	Y      float32           `json:"y"`
+	Rotate int               `json:"rotate,omitempty"` // 0, 90, 180, 270 degrees clockwise
+	Props  map[string]string `json:"props,omitempty"`
 	// Live interactive state (not persisted)
 	Pressed    bool                `json:"-"` // button / switch / relay energized / transistor conducting / digital sensor triggered
 	Value      float32             `json:"-"` // 0..100 for pot/sensors, cm for hcsr04, temp for dht22, angle 0..360 for servo/motor/stepper
@@ -63,14 +64,16 @@ type Wire struct {
 	From  string `json:"from"`
 	To    string `json:"to"`
 	Color string `json:"color,omitempty"`
+	Via   []Pt   `json:"via,omitempty"` // manual orthogonal waypoints (matching Lioslab web lioslab.json)
 }
 
 // Diagram is the Lioslab-compatible 2D circuit file persisted as `<project>/lioslab.json`.
 type Diagram struct {
-	Version int             `json:"version"`
-	Board   string          `json:"board"`
-	Parts   []*PartInstance `json:"parts"`
-	Wires   []Wire          `json:"wires"`
+	Version     int             `json:"version"`
+	Board       string          `json:"board"`
+	BoardRotate int             `json:"boardRotate,omitempty"` // 0, 90, 180, 270 degrees clockwise
+	Parts       []*PartInstance `json:"parts"`
+	Wires       []Wire          `json:"wires"`
 }
 
 // PartCatalog returns all 115 official Lioslab 2D components with their exact SVG artwork & pin layouts.
@@ -246,8 +249,64 @@ func (d *Diagram) RemovePart(id string) {
 	})
 }
 
+// DuplicatePart clones an existing part offset cleanly on the 10px grid.
+func (d *Diagram) DuplicatePart(id string) (*PartInstance, bool) {
+	var src *PartInstance
+	for _, p := range d.Parts {
+		if p.ID == id {
+			src = p
+			break
+		}
+	}
+	if src == nil {
+		return nil, false
+	}
+	base := strings.TrimRight(src.ID, "0123456789")
+	if base == "" {
+		base = "part"
+	}
+	n := 1
+	var nextID string
+	for {
+		cand := fmt.Sprintf("%s%d", base, n)
+		taken := false
+		for _, p := range d.Parts {
+			if p.ID == cand {
+				taken = true
+				break
+			}
+		}
+		if !taken {
+			nextID = cand
+			break
+		}
+		n++
+	}
+	props := make(map[string]string, len(src.Props))
+	for k, v := range src.Props {
+		props[k] = v
+	}
+	cp := &PartInstance{
+		ID:     nextID,
+		Type:   src.Type,
+		Label:  src.Label,
+		X:      SnapGrid(src.X+20, 10),
+		Y:      SnapGrid(src.Y+20, 10),
+		Rotate: src.Rotate,
+		Props:  props,
+		Value:  src.Value,
+	}
+	d.Parts = append(d.Parts, cp)
+	return cp, true
+}
+
 // AddWire connects any two terminals (board<->part, part<->part, breadboard, etc.) without removing unrelated wires.
 func (d *Diagram) AddWire(from, to, colorHex string) bool {
+	return d.AddWireWithVia(from, to, colorHex, nil)
+}
+
+// AddWireWithVia connects two terminals with optional manual orthogonal waypoints.
+func (d *Diagram) AddWireWithVia(from, to, colorHex string, via []Pt) bool {
 	from = strings.TrimSpace(from)
 	to = strings.TrimSpace(to)
 	if from == "" || to == "" || from == to {
@@ -261,7 +320,12 @@ func (d *Diagram) AddWire(from, to, colorHex string) bool {
 	if colorHex == "" {
 		colorHex = defaultWireColor(from, to)
 	}
-	d.Wires = append(d.Wires, Wire{From: from, To: to, Color: colorHex})
+	var viaCopy []Pt
+	if len(via) > 0 {
+		viaCopy = make([]Pt, len(via))
+		copy(viaCopy, via)
+	}
+	d.Wires = append(d.Wires, Wire{From: from, To: to, Color: colorHex, Via: viaCopy})
 	return true
 }
 
@@ -333,6 +397,63 @@ type Bench struct {
 
 	// Per-pad external pin drive cache (avoids redundant WASM SetPinExt FFI calls when unchanged)
 	lastExtDrive map[int]uint32
+	prevPinSnap  []PinState
+	forceEval    bool
+}
+
+// MarkDirty forces the next SyncStep to re-evaluate the 2D component netlist (e.g. after editing wires or controls).
+func (b *Bench) MarkDirty() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.forceEval = true
+	b.mu.Unlock()
+}
+
+// TerminalMillivoltsLocked resolves the live voltage (mV) at a board or part terminal (caller holds b.mu).
+func (b *Bench) TerminalMillivoltsLocked(term string) (int, bool) {
+	if b == nil || b.Board == nil {
+		return 0, false
+	}
+	if strings.HasPrefix(term, "board.") {
+		name := strings.TrimPrefix(term, "board.")
+		bp, ok := b.Board.FindPin(name)
+		if !ok {
+			return 0, false
+		}
+		if bp.Pad >= 0 && bp.Pad < len(b.PinSnap) {
+			ps := b.PinSnap[bp.Pad]
+			if ps.Mode == ModeDisabled {
+				return 0, false
+			}
+			if ps.Millivolts > 0 {
+				return int(ps.Millivolts), true
+			}
+			if ps.Level == LevelHigh {
+				return int(b.Board.VCCmV), true
+			}
+			if ps.Level == LevelLow {
+				return 0, true
+			}
+			return 0, false
+		}
+		if bp.Kind == PinGND {
+			return 0, true
+		}
+		if bp.Kind == PinVCC {
+			if bp.RailMV > 0 {
+				return bp.RailMV, true
+			}
+			return int(b.Board.VCCmV), true
+		}
+		return 0, false
+	}
+	// Resolve via direct wire to board if present
+	if peer := b.Diagram.ConnectedBoardPin(term); strings.HasPrefix(peer, "board.") {
+		return b.TerminalMillivoltsLocked(peer)
+	}
+	return 0, false
 }
 
 // NewBench builds a live 2D workbench controller for diagram.
@@ -490,10 +611,36 @@ func (b *Bench) SyncStep(ctx context.Context, cycles float64) (uint32, error) {
 		return stopCode, err
 	}
 
-	// 3. Snapshot pin table in place (zero-alloc) & evaluate outputs
+	// 3. Snapshot pin table in place (zero-alloc) & evaluate outputs ONLY when pins/inputs changed or dynamic motors need integration
 	b.mu.Lock()
 	b.PinSnap = eng.ReadPinsInto(b.PinSnap)
-	b.evaluatePartsLocked()
+	needEval := b.forceEval || len(b.prevPinSnap) != len(b.PinSnap)
+	if !needEval {
+		for i := range b.PinSnap {
+			if b.PinSnap[i] != b.prevPinSnap[i] {
+				needEval = true
+				break
+			}
+		}
+	}
+	if !needEval {
+		// Active motors/servos/steppers/buzzers/sensors still evaluate smoothly
+		for _, p := range b.Diagram.Parts {
+			if p.Speed != 0 || p.Type == "servo" || p.Type == "motor" || p.Type == "stepper" || p.Type == "a4988" {
+				needEval = true
+				break
+			}
+		}
+	}
+	if needEval {
+		b.forceEval = false
+		if cap(b.prevPinSnap) < len(b.PinSnap) {
+			b.prevPinSnap = make([]PinState, len(b.PinSnap))
+		}
+		b.prevPinSnap = b.prevPinSnap[:len(b.PinSnap)]
+		copy(b.prevPinSnap, b.PinSnap)
+		b.evaluatePartsLocked()
+	}
 	b.mu.Unlock()
 	return stopCode, nil
 }

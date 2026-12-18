@@ -598,3 +598,47 @@ func TestDWARFFilteredMemoryReduction(t *testing.T) {
 		t.Fatalf("expected compact filtered project DWARF entries (1..2000), got %d", len(lm.Entries))
 	}
 }
+
+func TestWireSegmentDraggingManualBendsAndRotation(t *testing.T) {
+	// 1. Orthogonal segment sliding keeps pin endpoints anchored and corners 90°
+	pts := []Pt{{X: 0, Y: 0}, {X: 50, Y: 0}, {X: 50, Y: 100}, {X: 120, Y: 100}}
+	if ax := SegmentAxis(pts, 1); ax != "v" {
+		t.Fatalf("expected segment 1 to be vertical, got %q", ax)
+	}
+	via, ok := DragOrthogonalSegment(pts, 1, 80)
+	if !ok || len(via) != 2 {
+		t.Fatalf("expected 2 via points after dragging middle vertical segment, got %v (ok=%v)", via, ok)
+	}
+	if via[0].X != 80 || via[0].Y != 0 || via[1].X != 80 || via[1].Y != 100 {
+		t.Fatalf("unexpected dragged via coords: %+v", via)
+	}
+
+	// 2. Manual bend placement while drawing a wire
+	a := Pt{X: 10, Y: 20}
+	outA := Pt{X: 1, Y: 0}
+	via2 := CommitOrthogonalClick(a, outA, nil, Pt{X: 60, Y: 50}, false)
+	if len(via2) != 2 {
+		t.Fatalf("expected L-bend commit to produce 2 points, got %+v", via2)
+	}
+	finalVia := FinishOrthogonalWire(a, outA, via2, Pt{X: 100, Y: 80}, false)
+	if len(finalVia) < 2 {
+		t.Fatalf("expected orthogonal final via waypoints, got %+v", finalVia)
+	}
+
+	// 3. Double-click waypoint insertion
+	ins := InsertWaypoint(Pt{X: 0, Y: 0}, Pt{X: 100, Y: 0}, nil, Pt{X: 50, Y: 0})
+	if len(ins) != 1 || ins[0].X != 50 {
+		t.Fatalf("expected inserted waypoint at (50,0), got %+v", ins)
+	}
+
+	// 4. 90° pin rotation & bounds
+	rx, ry := RotatePinPos(0, 10, 40, 20, 90)
+	// Center (20,10): dx=-20, dy=0 -> 90° CW => (20 - 0, 10 + (-20)) = (20, -10)
+	if rx != 20 || ry != -10 {
+		t.Fatalf("unexpected 90° rotated pin pos: (%.1f, %.1f)", rx, ry)
+	}
+	rb := RotatedBounds(100, 100, 40, 20, 90)
+	if rb.W != 20 || rb.H != 40 {
+		t.Fatalf("expected swapped W/H on 90° rotation, got %+v", rb)
+	}
+}

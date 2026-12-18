@@ -74,11 +74,10 @@ func TestSimCanvas60FPSPaintOnlyAndStaticCache(t *testing.T) {
 	tt := ui.NewTester(view, 800, 420)
 	tt.SetScale(2.0)
 	tt.Frame()
-	if a.Sim.staticCanvas == nil {
-		t.Fatalf("expected Retina staticCanvas RenderTexture2D to be baked on first paint")
+	// Lean static bench (LED + resistor, no moving mechanical parts) uses direct GPU paint (0 MB offscreen staticCanvas!)
+	if a.Sim.staticCanvas != nil {
+		t.Fatalf("expected lean static LED bench to skip offscreen staticCanvas allocation (0 MB GPU cache)")
 	}
-	firstCanvas := a.Sim.staticCanvas
-	firstKey := a.Sim.staticCanvasKey
 
 	// When paused/idle, no animation frame should be pending
 	if tt.FramePending() {
@@ -93,13 +92,16 @@ func TestSimCanvas60FPSPaintOnlyAndStaticCache(t *testing.T) {
 		t.Fatalf("expected 0 continuous GPU animation frames when only static LEDs/pins are present")
 	}
 
-	// When a spinning motor is present, canvas enters zero-glyph 60 FPS paint-only fast path (ZERO view rebuilds!)
+	// When a spinning motor is present, canvas bakes Retina staticCanvas RenderTexture2D and enters zero-glyph 60 FPS paint-only fast path!
 	motor, ok := a.Sim.Bench.Diagram.AddPart("motor")
 	if !ok {
 		t.Fatalf("failed to add motor part")
 	}
 	motor.Speed = 1.0
 	tt.Frame()
+	if a.Sim.staticCanvas == nil {
+		t.Fatalf("expected Retina staticCanvas RenderTexture2D to be baked when animated motor is present")
+	}
 	if !tt.FramePending() {
 		t.Fatalf("expected 60 FPS paint-only frame pending while motor is spinning")
 	}
@@ -113,6 +115,50 @@ func TestSimCanvas60FPSPaintOnlyAndStaticCache(t *testing.T) {
 	if a.Sim.staticCanvas != motorCanvas || a.Sim.staticCanvasKey != motorKey {
 		t.Fatalf("expected staticCanvas to be reused across 60 FPS frames without rebaking")
 	}
-	_ = firstCanvas
-	_ = firstKey
+}
+
+func TestSimFloatingPopoverAndScrollZoom(t *testing.T) {
+	a := &App{
+		Sim: newSimState(),
+	}
+	// Selecting a part opens floating pill + expandable Configure popover without panicking
+	if len(a.Sim.Bench.Diagram.Parts) == 0 {
+		t.Fatalf("expected starter diagram parts")
+	}
+	a.Sim.selectPart(a.Sim.Bench.Diagram.Parts[0].ID)
+	a.Sim.SelectionMode = "config"
+	view := func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() {
+			a.renderSimulatorTab(c)
+		})
+	}
+	tt := ui.NewTester(view, 960, 480)
+	tt.Frame()
+
+	// Mouse wheel zoom over open canvas (outside popover) scales zoom cleanly around cursor
+	zBefore := a.Sim.Zoom
+	tt.Wheel(750, 250, 0, -60)
+	tt.Frame()
+	if a.Sim.Zoom <= zBefore {
+		t.Fatalf("expected mouse wheel up over canvas to zoom in (before=%.2f after=%.2f)", zBefore, a.Sim.Zoom)
+	}
+
+	// Pinch zoom over open canvas scales smoothly
+	zMid := a.Sim.Zoom
+	tt.Pinch(750, 250, 1.2)
+	tt.Frame()
+	if a.Sim.Zoom <= zMid {
+		t.Fatalf("expected pinch zoom to increase zoom (before=%.2f after=%.2f)", zMid, a.Sim.Zoom)
+	}
+
+	// Rotating selection rotates part by 90° when paused, and is locked when running
+	a.RotateSimSelection()
+	if a.Sim.Bench.Diagram.Parts[0].Rotate != 90 {
+		t.Fatalf("expected part rotation=90°, got %d", a.Sim.Bench.Diagram.Parts[0].Rotate)
+	}
+	a.Sim.Running = true
+	a.RotateSimSelection()
+	if a.Sim.Bench.Diagram.Parts[0].Rotate != 90 {
+		t.Fatalf("expected edit lock to block rotation while simulation is running, got %d", a.Sim.Bench.Diagram.Parts[0].Rotate)
+	}
 }
