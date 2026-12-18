@@ -98,13 +98,49 @@ func (c *Client) Available() bool {
 	return c.Binary() != ""
 }
 
-// Version returns the installed PlatformIO Core version string.
+// Version returns the installed PlatformIO Core version string (single clean line, ignoring Python stderr warnings).
 func (c *Client) Version(ctx context.Context) (string, error) {
-	out, err := c.Run(ctx, "", "--version")
-	if err != nil {
+	bin := c.Binary()
+	if bin == "" {
+		return "", errors.New("PlatformIO CLI (pio) not found in PATH or ~/.platformio")
+	}
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1", "PYTHONWARNINGS=ignore")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(StripANSI(stderr.String()))
+		if msg == "" {
+			msg = strings.TrimSpace(StripANSI(stdout.String()))
+		}
+		if msg != "" {
+			return "", fmt.Errorf("%w: %s", err, msg)
+		}
 		return "", err
 	}
-	return strings.TrimSpace(out), nil
+	ver := parsePIOVersionOutput(StripANSI(stdout.String()))
+	if ver == "" {
+		ver = parsePIOVersionOutput(StripANSI(stderr.String()))
+	}
+	return ver, nil
+}
+
+// parsePIOVersionOutput extracts the clean "PlatformIO Core, version X.Y.Z" line,
+// stripping any stray Python runtime warnings (e.g. macOS LibreSSL urllib3 NotOpenSSLWarning).
+func parsePIOVersionOutput(raw string) string {
+	var lastNonEmpty string
+	for _, line := range strings.Split(raw, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "PlatformIO") {
+			return s
+		}
+		lastNonEmpty = s
+	}
+	return lastNonEmpty
 }
 
 // Run executes PlatformIO CLI and returns combined cleaned output.
@@ -117,7 +153,7 @@ func (c *Client) Run(ctx context.Context, dir string, args ...string) (string, e
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1")
+	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1", "PYTHONWARNINGS=ignore")
 	out, err := cmd.CombinedOutput()
 	return StripANSI(string(out)), err
 }
@@ -143,7 +179,7 @@ func (c *Client) RunStreamingProgress(ctx context.Context, dir string, args []st
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1")
+	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1", "PYTHONWARNINGS=ignore")
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
@@ -236,7 +272,7 @@ func (c *Client) RunJSON(ctx context.Context, dir string, args []string, dst any
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1")
+	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1", "PYTHONWARNINGS=ignore")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

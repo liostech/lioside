@@ -234,3 +234,14 @@ func TestCheckInstallPreflight(t *testing.T) {
 		t.Fatal("expected non-empty TargetPath")
 	}
 }
+
+func TestParsePIOVersionOutputStripsPythonWarnings(t *testing.T) {
+	noisy := `/Users/hanif/.platformio/penv/lib/python3.9/site-packages/urllib3/__init__.py:35: NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'LibreSSL 2.8.3'. See: https://github.com/urllib3/urllib3/issues/3020
+  warnings.warn(
+PlatformIO Core, version 6.2.0
+`
+	got := parsePIOVersionOutput(noisy)
+	if got != "PlatformIO Core, version 6.2.0" {
+		t.Fatalf("parsePIOVersionOutput() = %q, want %q", got, "PlatformIO Core, version 6.2.0")
+	}
+}
