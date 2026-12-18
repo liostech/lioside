@@ -3,6 +3,12 @@
 All notable changes to **lioside** are documented in this file.
 Release notes for each version section (`## [x.y.z]`) are automatically embedded into MyGo's signed auto-updater manifests.
 
+## [0.1.2] - 2026-12-18
+
+### Fixed
+- Silenced Python `NotOpenSSLWarning` (`urllib3`/LibreSSL on macOS) across PlatformIO CLI invocations (`PYTHONWARNINGS=ignore`) and separated stdout/stderr parsing in `pio --version` so the PlatformIO modal and status bar always display a clean single-line version.
+- Updated Arch Linux `PKGBUILD` and `.SRCINFO` with `aarch64` support and pinned SHA256 checksums.
+
 ## [0.1.1] - 2026-12-18
 
 ### Added
