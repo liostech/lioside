@@ -25,20 +25,62 @@ var CommonBaudRates = []int{
 	1500000,
 }
 
-// PortInfo describes a discovered serial port.
+// PortInfo describes a discovered serial port and any USB hardware auto-detected on it.
 type PortInfo struct {
-	Path        string
-	Description string
-	HWID        string
-	Preferred   bool
+	Path             string
+	Description      string
+	HWID             string
+	VID              string
+	PID              string
+	DetectedBoard    string // Human-readable identified board or USB-UART bridge
+	BoardHint        string // Suggested PlatformIO board ID when uniquely identifiable (e.g. "uno", "pico", "esp32-s3-devkitc-1")
+	ExactBoard       bool   // True when VID:PID maps directly to an MCU board rather than a shared USB-UART bridge
+	PermissionDenied bool   // True on Linux when the current user lacks R/W access to this device node
+	Preferred        bool
 }
 
 // Label returns a compact human-readable label for dropdowns.
 func (p PortInfo) Label() string {
-	if p.Description != "" && p.Description != "n/a" {
-		return p.Path + " — " + p.Description
+	desc := p.DetectedBoard
+	if desc == "" {
+		desc = p.Description
 	}
-	return p.Path
+	suffix := ""
+	if p.PermissionDenied {
+		suffix = " (Permission needed)"
+	}
+	if desc != "" && desc != "n/a" {
+		if p.VID != "" && p.PID != "" {
+			return p.Path + " — " + desc + " [" + p.VID + ":" + p.PID + "]" + suffix
+		}
+		return p.Path + " — " + desc + suffix
+	}
+	return p.Path + suffix
+}
+
+func enrichPortMetadata(p *PortInfo) {
+	vid, pid, mfg, prod := readLinuxSysfsUSB(p.Path)
+	if vid == "" && p.HWID != "" {
+		vid, pid = ParseHWIDVIDPID(p.HWID)
+	}
+	if vid != "" {
+		p.VID = vid
+		p.PID = pid
+	}
+	if prod != "" && (p.Description == "" || p.Description == "n/a" || p.Description == "USB ACM Serial" || p.Description == "USB Serial Adapter") {
+		if mfg != "" && !strings.Contains(strings.ToLower(prod), strings.ToLower(mfg)) {
+			p.Description = mfg + " " + prod
+		} else {
+			p.Description = prod
+		}
+	}
+	if match, ok := IdentifyUSBHardware(p.VID, p.PID, prod+" "+p.Description); ok {
+		p.DetectedBoard = match.Name
+		p.BoardHint = match.BoardHint
+		p.ExactBoard = match.Exact
+	}
+	p.PermissionDenied = CheckPortPermission(p.Path)
+	p.Preferred = p.ExactBoard || isLikelyEmbeddedPort(p.Path, p.Description+" "+p.DetectedBoard)
 }
 
 // DiscoverPorts combines native OS serial enumeration with PlatformIO device metadata.
@@ -73,9 +115,16 @@ func DiscoverPorts(ctx context.Context, client *pio.Client) []PortInfo {
 
 	out := make([]PortInfo, 0, len(byPath))
 	for _, p := range byPath {
+		enrichPortMetadata(&p)
 		out = append(out, p)
 	}
 	slices.SortFunc(out, func(a, b PortInfo) int {
+		if a.ExactBoard != b.ExactBoard {
+			if a.ExactBoard {
+				return -1
+			}
+			return 1
+		}
 		if a.Preferred != b.Preferred {
 			if a.Preferred {
 				return -1

@@ -195,6 +195,14 @@ type App struct {
 	SerialPaused     bool
 	SerialScroll     ui.ScrollState
 
+	// Linux 1-Click USB Port Permission Auto-Fix dialog state
+	USBPermOpen   bool
+	USBPermPort   string
+	USBPermAction string // "upload", "serial", or ""
+	USBPermReason string
+	USBPermFixing bool
+	USBPermError  string
+
 	// PlatformIO Manager
 	SidebarMode      int
 	PIOTab           int
@@ -1814,6 +1822,12 @@ func (a *App) RunUpload() {
 		return
 	}
 
+	// Pre-flight Linux USB permission check before invoking PlatformIO upload
+	if serial.CanFixLinuxUSBPermissions() && port != "" && port != "auto" && serial.CheckPortPermission(port) {
+		a.openUSBPermDialog(port, "upload", fmt.Sprintf("Permission denied accessing %s. Your Linux user needs udev / dialout access.", port))
+		return
+	}
+
 	wasMonitoring := a.SerialConnected
 	if wasMonitoring {
 		a.Serial.Disconnect()
@@ -1846,6 +1860,21 @@ func (a *App) RunUpload() {
 			"output":  out,
 		})
 		if err != nil {
+			if serial.CanFixLinuxUSBPermissions() && serial.IsPortPermissionError(out, err) {
+				targetPort := port
+				if targetPort == "" || targetPort == "auto" {
+					for _, p := range a.Ports {
+						if p.PermissionDenied {
+							targetPort = p.Path
+							break
+						}
+					}
+				}
+				a.updateUI(func() {
+					a.openUSBPermDialog(targetPort, "upload", "PlatformIO could not open the USB serial device (Permission denied).")
+				})
+				return
+			}
 			a.queueToast("Upload Failed", err.Error(), true)
 		} else {
 			a.queueToast("Firmware Flashed", fmt.Sprintf("%s → %s", env, port), false)
@@ -1885,6 +1914,12 @@ func (a *App) RunTests(suite string) {
 	port := a.SelectedPort
 	nativeEnv := a.isNativeEnv(env)
 	useSim := a.IsSimulatorPort() && !nativeEnv
+
+	// Pre-flight Linux USB permission check before invoking PlatformIO upload
+	if serial.CanFixLinuxUSBPermissions() && port != "" && port != "auto" && serial.CheckPortPermission(port) {
+		a.openUSBPermDialog(port, "upload", fmt.Sprintf("Permission denied accessing %s. Your Linux user needs udev / dialout access.", port))
+		return
+	}
 
 	wasMonitoring := a.SerialConnected && !a.SerialSimMode
 	if wasMonitoring {
@@ -2302,6 +2337,12 @@ func (a *App) ConnectSerial() {
 		return
 	}
 
+	// Pre-flight Linux USB permission check before opening hardware serial port
+	if serial.CanFixLinuxUSBPermissions() && port != "" && port != "auto" && serial.CheckPortPermission(port) {
+		a.openUSBPermDialog(port, "serial", fmt.Sprintf("Permission denied opening %s for Serial Monitor.", port))
+		return
+	}
+
 	a.SerialSimMode = false
 	err := a.Serial.Connect(port, baud,
 		func(line serial.Line) {
@@ -2328,8 +2369,66 @@ func (a *App) ConnectSerial() {
 		},
 	)
 	if err != nil {
+		if serial.CanFixLinuxUSBPermissions() && serial.IsPortPermissionError("", err) {
+			a.openUSBPermDialog(port, "serial", err.Error())
+			return
+		}
 		a.queueToast("Serial Connect Failed", err.Error(), true)
 	}
+}
+
+// SelectedPortInfo returns metadata (including auto-detected USB hardware & Linux permission status)
+// for the currently selected hardware port.
+func (a *App) SelectedPortInfo() (serial.PortInfo, bool) {
+	for _, p := range a.Ports {
+		if p.Path == a.SelectedPort {
+			return p, true
+		}
+	}
+	return serial.PortInfo{}, false
+}
+
+func (a *App) openUSBPermDialog(port, action, reason string) {
+	a.USBPermPort = port
+	a.USBPermAction = action
+	a.USBPermReason = reason
+	a.USBPermError = ""
+	a.USBPermFixing = false
+	a.USBPermOpen = true
+}
+
+// RunLinuxUSBPermFix installs udev rules via pkexec (native Polkit prompt), refreshes ports,
+// and automatically retries the blocked Upload or Serial Connect action.
+func (a *App) RunLinuxUSBPermFix() {
+	if a.USBPermFixing {
+		return
+	}
+	port := a.USBPermPort
+	action := a.USBPermAction
+	a.USBPermFixing = true
+	a.USBPermError = ""
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_, err := serial.FixLinuxUSBPermissions(ctx, port)
+		a.updateUI(func() {
+			a.USBPermFixing = false
+			if err != nil {
+				a.USBPermError = err.Error()
+				return
+			}
+			a.USBPermOpen = false
+			a.RefreshPorts()
+			a.queueToast("USB Permissions Fixed", "Installed 99-lioside-udev.rules & granted immediate port access.", false)
+			switch action {
+			case "upload":
+				a.RunUpload()
+			case "serial":
+				a.ConnectSerial()
+			}
+		})
+	}()
 }
 
 // SendSerial transmits SerialInput with the configured line ending.

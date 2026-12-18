@@ -44,6 +44,28 @@ Categories=Development;IDE;Electronics;
 StartupWMClass=lioside
 EOF
 
+cat >"$PKG_DIR/99-lioside-udev.rules" <<'EOF'
+# lioside embedded USB serial, JTAG/SWD, and DFU device rules
+SUBSYSTEM=="tty", KERNEL=="ttyACM[0-9]*|ttyUSB[0-9]*", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="303a", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="10c4", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0403", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="067b", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="2341", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="2a03", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="2e8a", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0483", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="16c0", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0d28", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="1366", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="1915", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="239a", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="1b4f", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="2886", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="04d8", MODE="0666", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+EOF
+
 cat >"$PKG_DIR/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -54,6 +76,21 @@ install -Dm644 "$HERE/lioside.png" "$PREFIX/share/icons/hicolor/512x512/apps/lio
 install -Dm644 "$HERE/lioside.svg" "$PREFIX/share/icons/hicolor/scalable/apps/lioside.svg"
 install -Dm644 "$HERE/lioside.desktop" "$PREFIX/share/applications/lioside.desktop"
 echo "Installed lioside to $PREFIX/bin/lioside"
+
+if [ "${1:-}" = "--with-udev" ] || [ "$(id -u)" -eq 0 ]; then
+  SUDO=""
+  [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+  $SUDO install -Dm644 "$HERE/99-lioside-udev.rules" /etc/udev/rules.d/99-lioside-udev.rules
+  $SUDO udevadm control --reload-rules && $SUDO udevadm trigger || true
+  TARGET_USER="${SUDO_USER:-$USER}"
+  if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
+    getent group dialout >/dev/null 2>&1 && $SUDO usermod -aG dialout "$TARGET_USER" || true
+    getent group uucp >/dev/null 2>&1 && $SUDO usermod -aG uucp "$TARGET_USER" || true
+  fi
+  echo "Installed Linux USB udev rules (/etc/udev/rules.d/99-lioside-udev.rules)."
+else
+  echo "Tip: Run './install.sh --with-udev' (or click 'Fix USB Permissions' inside lioside) for passwordless /dev/ttyACM* & /dev/ttyUSB* flashing."
+fi
 EOF
 chmod +x "$PKG_DIR/install.sh"
 

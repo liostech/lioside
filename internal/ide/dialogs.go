@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/liostech/lioside/assets"
 	"github.com/liostech/lioside/internal/config"
 	"github.com/liostech/lioside/internal/pio"
+	"github.com/liostech/lioside/internal/serial"
 )
 
 func (a *App) renderDialogs(c *ui.Context) {
@@ -269,6 +271,9 @@ func (a *App) renderDialogs(c *ui.Context) {
 
 	// 7. 2D Simulator Add Component Dialog
 	a.renderAddSimComponentDialog(c)
+
+	// 8. Linux 1-Click USB Port Permission Auto-Fix Dialog
+	a.renderUSBPermDialog(c)
 }
 
 func (a *App) renderPIOInstallModal(c *ui.Context) {
@@ -920,4 +925,100 @@ func (a *App) renderProjectSetupModal(c *ui.Context) {
 
 func fieldLabel(c *ui.Context, text string) {
 	ui.Text(c, text).FontSize(11).FontWeight(500).TextColor(Colors.TextMuted)
+}
+
+func (a *App) renderUSBPermDialog(c *ui.Context) {
+	if !a.USBPermOpen {
+		return
+	}
+	ui.DialogBase(c, &a.USBPermOpen, func(backdrop, panel ui.Element) {
+		backdrop.Background(ui.RGBA(0, 0, 0, 0.55)).AlignItems(ui.Center).Justify(ui.Center)
+		panel.
+			Width(500).
+			Radius(8).
+			Background(Colors.EditorBg).
+			Border(1, Colors.Border).
+			Shadow(0, 14, 36, 0, ui.RGBA(0, 0, 0, 0.55)).
+			Children(func() {
+				ui.Column(c).FillWidth().Children(func() {
+					// Header
+					ui.Row(c).FillWidth().Height(42).Padding(0, 12, 0, 16).Gap(8).AlignItems(ui.Center).
+						Background(Colors.Chrome).
+						BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+						Children(func() {
+							ui.Icon(c, icPlug).FontSize(14).TextColor(Colors.Warning)
+							ui.Text(c, "Linux USB Port Permission Required").FontSize(13).FontWeight(600).TextColor(Colors.Text).Grow(1)
+							if !a.USBPermFixing {
+								if zedIconBtn(c, icClose, "Close", false).Clicked() {
+									a.USBPermOpen = false
+								}
+							}
+						})
+
+					// Body
+					ui.Column(c).FillWidth().Padding(16).Gap(10).Children(func() {
+						portLabel := a.USBPermPort
+						if portLabel == "" || portLabel == "auto" {
+							portLabel = "/dev/ttyACM* / /dev/ttyUSB*"
+						}
+						ui.Text(c, a.USBPermReason).FontSize(12).TextColor(Colors.Text)
+
+						// Port & detected hardware info card
+						ui.Column(c).FillWidth().Padding(10, 12).Gap(4).Radius(6).
+							Background(Colors.Surface).Border(1, Colors.BorderSub).
+							Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+									ui.Text(c, "Device:").FontSize(11).TextColor(Colors.TextMuted)
+									ui.Text(c, portLabel).Font("monospace").FontSize(11.5).FontWeight(600).TextColor(Colors.Warning)
+								})
+								if pi, ok := a.SelectedPortInfo(); ok && pi.DetectedBoard != "" {
+									hwText := pi.DetectedBoard
+									if pi.VID != "" && pi.PID != "" {
+										hwText += fmt.Sprintf(" [%s:%s]", pi.VID, pi.PID)
+									}
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+										ui.Text(c, "Hardware:").FontSize(11).TextColor(Colors.TextMuted)
+										ui.Text(c, hwText).FontSize(11.5).TextColor(Colors.Accent)
+									})
+								}
+							})
+
+						ui.Text(c, "Click Fix below to install /etc/udev/rules.d/99-lioside-udev.rules (with TAG+=\"uaccess\" & ModemManager ignore), reload udevadm immediately without logout, and add your user to dialout/uucp.").
+							FontSize(11).TextColor(Colors.TextMuted)
+
+						if a.USBPermError != "" {
+							ui.Box(c).FillWidth().Padding(8, 10).Radius(5).
+								Background(Colors.DangerBg).Border(1, Colors.Danger).
+								Children(func() {
+									ui.Text(c, a.USBPermError).Font("monospace").FontSize(10.5).TextColor(Colors.Danger)
+								})
+						}
+
+						// Action buttons
+						ui.Row(c).FillWidth().Justify(ui.End).AlignItems(ui.Center).Gap(8).PaddingTop(4).Children(func() {
+							if a.USBPermFixing {
+								ui.Spinner(c).FontSize(11.5).TextColor(Colors.Accent).Label("Waiting for Polkit password & applying udev rules…")
+								return
+							}
+							if zedGhostBtn(c, icTerminal, "Copy sudo Command", false).Tooltip("Copy terminal fallback command to clipboard").Clicked() {
+								mygo.Clipboard.WriteText(serial.ManualLinuxFixCommand(a.USBPermPort))
+								a.queueToast("Copied to Clipboard", "Paste in your Linux terminal to grant USB serial access.", false)
+							}
+							if compactBtn(c, "Cancel", false).Padding(6, 12).Clicked() {
+								a.USBPermOpen = false
+							}
+							fixLbl := "Fix USB Permissions"
+							if a.USBPermAction == "upload" {
+								fixLbl = "Fix Permissions & Retry Upload"
+							} else if a.USBPermAction == "serial" {
+								fixLbl = "Fix Permissions & Connect"
+							}
+							if accentPill(c, fixLbl, Colors.Accent, ui.RGB(14, 18, 24), false).Padding(6, 14).Clicked() {
+								a.RunLinuxUSBPermFix()
+							}
+						})
+					})
+				})
+			})
+	})
 }

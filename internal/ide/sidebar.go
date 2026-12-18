@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/liostech/lioside/internal/pio"
+	"github.com/liostech/lioside/internal/serial"
 	"github.com/liostech/lioside/pkg/ext"
 )
 
@@ -733,8 +734,13 @@ func (a *App) renderDevicesManager(c *ui.Context) {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 					ui.Icon(c, icPlug).FontSize(12).TextColor(map[bool]ui.Color{true: Colors.Accent, false: Colors.TextMuted}[selected])
 					ui.Text(c, port.Path).Font("monospace").FontSize(11.5).FontWeight(500).TextColor(Colors.Text).Grow(1)
+					if port.VID != "" && port.PID != "" {
+						ui.Text(c, port.VID+":"+port.PID).Font("monospace").FontSize(9.5).TextColor(Colors.TextDim).NoWrap()
+					}
 				})
-				if port.Description != "" && port.Description != "n/a" {
+				if port.DetectedBoard != "" {
+					ui.Text(c, port.DetectedBoard).FontSize(10.5).FontWeight(500).TextColor(Colors.Accent)
+				} else if port.Description != "" && port.Description != "n/a" {
 					ui.Text(c, port.Description).FontSize(10.5).TextColor(Colors.TextMuted)
 				}
 				ui.Row(c).FillWidth().Gap(4).PaddingTop(2).Children(func() {
@@ -744,6 +750,12 @@ func (a *App) renderDevicesManager(c *ui.Context) {
 					if zedGhostBtn(c, icTerminal, "Monitor", false).Clicked() {
 						a.SelectedPort = port.Path
 						a.ConnectSerial()
+					}
+					if port.PermissionDenied && serial.CanFixLinuxUSBPermissions() {
+						if accentPill(c, "Fix USB", Colors.WarningBg, Colors.Warning, false).
+							Tooltip("Grant immediate udev / dialout permission on Linux").Clicked() {
+							a.openUSBPermDialog(port.Path, "", fmt.Sprintf("Permission denied accessing %s on Linux.", port.Path))
+						}
 					}
 				})
 			})

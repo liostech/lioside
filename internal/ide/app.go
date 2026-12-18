@@ -13,6 +13,7 @@ import (
 	"github.com/liostech/lioside/assets"
 	"github.com/liostech/lioside/internal/config"
 	"github.com/liostech/lioside/internal/pio"
+	"github.com/liostech/lioside/internal/serial"
 	"github.com/liostech/lioside/pkg/ext"
 )
 
@@ -357,13 +358,34 @@ func (a *App) renderTitleBar(c *ui.Context) {
 				}
 			}
 
-			if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select USB Port or Simulator (Lioslab)").Changed() {
+			portTip := "Select USB Port or Simulator (Lioslab)"
+			if pi, ok := a.SelectedPortInfo(); ok && pi.DetectedBoard != "" {
+				portTip = fmt.Sprintf("%s · %s", pi.Path, pi.DetectedBoard)
+				if pi.VID != "" && pi.PID != "" {
+					portTip += fmt.Sprintf(" [%s:%s]", pi.VID, pi.PID)
+				}
+			}
+			if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, portTip).Changed() {
 				a.Registry.Events().Emit(ext.EventPortChanged, map[string]any{"port": a.SelectedPort})
 				a.SaveAppState()
 				if a.SerialConnected {
 					a.ConnectSerial()
 				} else if !a.IsSimulatorPort() {
 					a.SerialSimMode = false
+				}
+			}
+			if pi, ok := a.SelectedPortInfo(); ok {
+				if pi.PermissionDenied && serial.CanFixLinuxUSBPermissions() {
+					if accentPill(c, "Fix USB", Colors.WarningBg, Colors.Warning, false).
+						Tooltip("Linux Permission Denied on " + pi.Path + " — click to install udev rules via pkexec").Clicked() {
+						a.openUSBPermDialog(pi.Path, "", fmt.Sprintf("Permission denied accessing %s on Linux.", pi.Path))
+					}
+				} else if pi.DetectedBoard != "" && !a.IsSimulatorPort() {
+					chipText := pi.DetectedBoard
+					if len(chipText) > 22 {
+						chipText = chipText[:21] + "…"
+					}
+					statusChip(c, chipText, Colors.Surface, Colors.TextMuted).Tooltip(portTip)
 				}
 			}
 
