@@ -3,6 +3,16 @@
 All notable changes to **lioside** are documented in this file.
 Release notes for each version section (`## [x.y.z]`) are automatically embedded into MyGo's signed auto-updater manifests.
 
+## [0.1.3] - 2026-12-19
+
+### Added
+- Full onboard hardware support across all 29 catalog MCU boards: live onboard displays (`esp32cyd` 320×240 ILI9341 + XPT2046 resistive touchscreen, `m5stack-core` 320×240 ILI9341, `m5stack-cardputer` 240×135 ST7789, `badger2350` 296×128 E-Paper, `microbit` 5×5 LED matrix), clickable onboard buttons (`BOOT`, `KEY`, `A`/`B`/`C`/`D`/`UP`/`DN`), onboard RGB/NeoPixel/Flash LEDs, onboard speakers, CYD LDR, and onboard microSD CS routing (`esp32cyd`, `esp32cam`, `xiao-esp32s3-sense`, `m5stack-core`, `m5stack-cardputer`).
+- Custom workspace board support via `board.json` or `.lioside/boards/*.json` (custom pins, SVG, and onboard peripherals).
+- Lioslab Copilot-style atomic `sim_apply_circuit` MCP tool (switch board + add/update parts + wire all terminals in a single call) plus `press_board_button` and `touch_screen` simulator controls.
+
+### Fixed
+- Composited all 70 Lioslab `fixed` onboard part SVGs (LCD bezels, CYD RGB/LDR/BOOT/speaker/SD, Cardputer 56-key QWERTY keyboard, ESP32-CAM/XIAO Sense OV2640 lens, micro:bit matrix, and DevKit LEDs/buttons) directly onto their board SVGs, and cleaned unexpanded template/placeholder tags across 22 catalog parts.
+
 ## [0.1.2] - 2026-12-18
 
 ### Fixed

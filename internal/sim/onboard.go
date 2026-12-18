@@ -78,10 +78,10 @@ func OnboardSpecForBoard(b *BoardDef) OnboardHardware {
 	case "esp32cyd", "esp32-cyd":
 		hw.Display = &OnboardDisplay{
 			Kind:       "ili9341",
-			X:          18,
-			Y:          8,
-			W:          240,
-			H:          180,
+			X:          26,
+			Y:          16,
+			W:          224,
+			H:          168,
 			WidthPx:    320,
 			HeightPx:   240,
 			CSPad:      15,
@@ -90,9 +90,9 @@ func OnboardSpecForBoard(b *BoardDef) OnboardHardware {
 			TouchCSPad: 33,
 			TouchIRQ:   36,
 		}
-		hw.RGB = &OnboardRGB{X: 289, Y: 22, RPad: 4, GPad: 16, BPad: 17, DINPad: -1, ActiveLow: true}
+		hw.RGB = &OnboardRGB{X: 289, Y: 24, RPad: 4, GPad: 16, BPad: 17, DINPad: -1, ActiveLow: true}
 		hw.Buttons = []OnboardButton{
-			{ID: "board-boot", Label: "BOOT", Pad: 0, ActiveLow: true, X: 277, Y: 68, W: 24, H: 12},
+			{ID: "board-boot", Label: "BOOT", Pad: 0, ActiveLow: true, X: 277, Y: 68, W: 24, H: 14},
 		}
 		hw.LDRPad = 34
 		hw.SpeakerPad = 26
@@ -101,10 +101,10 @@ func OnboardSpecForBoard(b *BoardDef) OnboardHardware {
 	case "m5stack-core":
 		hw.Display = &OnboardDisplay{
 			Kind:       "ili9341",
-			X:          14,
-			Y:          18,
-			W:          160,
-			H:          120,
+			X:          18,
+			Y:          22,
+			W:          152,
+			H:          112,
 			WidthPx:    320,
 			HeightPx:   240,
 			CSPad:      14,
@@ -124,10 +124,10 @@ func OnboardSpecForBoard(b *BoardDef) OnboardHardware {
 	case "m5stack-cardputer":
 		hw.Display = &OnboardDisplay{
 			Kind:       "st7789",
-			X:          12,
-			Y:          18,
-			W:          144,
-			H:          76,
+			X:          16,
+			Y:          20,
+			W:          136,
+			H:          74,
 			WidthPx:    240,
 			HeightPx:   135,
 			CSPad:      37,
@@ -142,10 +142,10 @@ func OnboardSpecForBoard(b *BoardDef) OnboardHardware {
 	case "badger2350":
 		hw.Display = &OnboardDisplay{
 			Kind:       "epaper",
-			X:          16,
-			Y:          22,
-			W:          224,
-			H:          100,
+			X:          20,
+			Y:          26,
+			W:          216,
+			H:          92,
 			WidthPx:    296,
 			HeightPx:   128,
 			CSPad:      17,
@@ -166,10 +166,10 @@ func OnboardSpecForBoard(b *BoardDef) OnboardHardware {
 	case "galactic-unicorn":
 		hw.Display = &OnboardDisplay{
 			Kind:       "matrix53x11",
-			X:          12,
-			Y:          18,
-			W:          266,
-			H:          60,
+			X:          16,
+			Y:          22,
+			W:          258,
+			H:          52,
 			WidthPx:    53,
 			HeightPx:   11,
 			CSPad:      -1,

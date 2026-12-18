@@ -101,3 +101,37 @@ func TestCustomBoardJSONLoadAndLookup(t *testing.T) {
 		t.Fatalf("expected custom board onboard SD=10 & speaker=7, got sd=%d spk=%d", bench.SDCardCSPad(), bench.Onboard.SpeakerPad)
 	}
 }
+
+func TestAllBoardsAndPartsSVGParseCleanly(t *testing.T) {
+	for _, b := range BoardCatalog() {
+		if strings.Contains(b.SVG, "{{") || strings.Contains(b.SVG, "<image") {
+			t.Errorf("board %s SVG has unexpanded template or <image> placeholder", b.ID)
+		}
+		if BoardSVG(b) == nil {
+			t.Errorf("BoardSVG(%s) returned nil", b.ID)
+		}
+	}
+
+	// Spot-check composited fixed onboard parts on all-in-one boards
+	cyd := BoardByID("esp32cyd")
+	for _, needle := range []string{"#17191c", "#b88b35", "#c97a3a", ">SD<"} {
+		if !strings.Contains(cyd.SVG, needle) {
+			t.Errorf("esp32cyd SVG missing composited fixed onboard element %q", needle)
+		}
+	}
+	if !strings.Contains(BoardByID("esp32cam").SVG, "#172554") {
+		t.Errorf("esp32cam SVG missing composited OV2640 camera lens")
+	}
+	if len(BoardByID("m5stack-cardputer").SVG) < 10000 {
+		t.Errorf("m5stack-cardputer SVG missing composited 56-key keyboard")
+	}
+
+	for _, p := range PartCatalog() {
+		if strings.Contains(p.SVG, "{{") || strings.Contains(p.SVG, "<image") {
+			t.Errorf("part %s SVG has unexpanded template or <image> placeholder", p.Type)
+		}
+		if PartSVG(p.Type, "") == nil {
+			t.Errorf("PartSVG(%s) returned nil", p.Type)
+		}
+	}
+}
