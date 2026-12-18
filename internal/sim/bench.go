@@ -84,10 +84,36 @@ func PartCatalog() []PartSpec {
 // PartSpecByType returns the catalog entry for partType (handling convenient aliases).
 func PartSpecByType(partType string) (PartSpec, bool) {
 	t := strings.ToLower(strings.TrimSpace(partType))
+	t = strings.TrimPrefix(t, "lioslab-")
+	t = strings.TrimPrefix(t, "wokwi-")
 	aliases := map[string]string{
-		"switch":   "slide-switch",
-		"hcsr04":   "hc-sr04",
-		"neopixel": "ws2812",
+		"piezo":          "buzzer",
+		"piezo-buzzer":   "buzzer",
+		"active-buzzer":  "buzzer",
+		"passive-buzzer": "buzzer",
+		"speaker-buzzer": "buzzer",
+		"pushbutton":     "button",
+		"push-button":    "button",
+		"tact-switch":    "button",
+		"btn":            "button",
+		"switch":         "slide-switch",
+		"slideswitch":    "slide-switch",
+		"pot":            "potentiometer",
+		"trimmer":        "potentiometer",
+		"oled":           "ssd1306",
+		"oled128x64":     "ssd1306",
+		"tft":            "st7789",
+		"lcd":            "lcd1602",
+		"lcd16x2":        "lcd1602",
+		"hcsr04":         "hc-sr04",
+		"ultrasonic":     "hc-sr04",
+		"neopixel":       "ws2812",
+		"ws2812b":        "ws2812",
+		"rgb":            "rgb-led",
+		"rgbled":         "rgb-led",
+		"dc-motor":       "motor",
+		"dcmotor":        "motor",
+		"dht":            "dht22",
 	}
 	if a, ok := aliases[t]; ok {
 		t = a
@@ -98,6 +124,16 @@ func PartSpecByType(partType string) (PartSpec, bool) {
 		}
 	}
 	return PartSpec{}, false
+}
+
+// AllPartTypes returns all valid canonical component type IDs from the catalog.
+func AllPartTypes() []string {
+	cat := PartCatalog()
+	out := make([]string, 0, len(cat))
+	for _, s := range cat {
+		out = append(out, s.Type)
+	}
+	return out
 }
 
 // DefaultDiagram creates a starter 2D workbench with the board and one pre-wired status LED.
@@ -199,10 +235,11 @@ func (d *Diagram) AddPart(partType string) (*PartInstance, bool) {
 	if !ok {
 		return nil, false
 	}
+	canonType := spec.Type
 	b := BoardByID(d.Board)
 	n := 1
 	for {
-		cand := fmt.Sprintf("%s%d", strings.ReplaceAll(partType, "-", ""), n)
+		cand := fmt.Sprintf("%s%d", strings.ReplaceAll(canonType, "-", ""), n)
 		exists := false
 		for _, p := range d.Parts {
 			if p.ID == cand {
@@ -215,20 +252,19 @@ func (d *Diagram) AddPart(partType string) (*PartInstance, bool) {
 			for k, v := range spec.DefaultProps {
 				props[k] = v
 			}
-			col := len(d.Parts) % 2
-			row := len(d.Parts) / 2
+			x, y := d.findFreePartSlot(b, spec)
 			inst := &PartInstance{
 				ID:    cand,
-				Type:  partType,
+				Type:  canonType,
 				Label: spec.Name,
-				X:     b.Width + 54 + float32(col)*170,
-				Y:     26 + float32(row)*115,
+				X:     x,
+				Y:     y,
 				Props: props,
 			}
-			switch partType {
+			switch canonType {
 			case "potentiometer":
 				inst.Value = 50
-			case "hcsr04":
+			case "hc-sr04":
 				inst.Value = 45
 			case "dht22", "bme280":
 				inst.Value = 25
@@ -238,6 +274,117 @@ func (d *Diagram) AddPart(partType string) (*PartInstance, bool) {
 		}
 		n++
 	}
+}
+
+// findFreePartSlot picks the first grid position to the right of the board that does not overlap any existing part.
+func (d *Diagram) findFreePartSlot(b *BoardDef, spec PartSpec) (float32, float32) {
+	w := spec.Width
+	h := spec.Height
+	if w < 48 {
+		w = 48
+	}
+	if h < 48 {
+		h = 48
+	}
+	const margin float32 = 24
+	overlaps := func(x, y float32) bool {
+		for _, p := range d.Parts {
+			pw, ph := float32(60), float32(60)
+			if ps, ok := PartSpecByType(p.Type); ok {
+				if ps.Width > 0 {
+					pw = ps.Width
+				}
+				if ps.Height > 0 {
+					ph = ps.Height
+				}
+			}
+			if x < p.X+pw+margin && x+w+margin > p.X && y < p.Y+ph+margin && y+h+margin > p.Y {
+				return true
+			}
+		}
+		return false
+	}
+
+	baseX := SnapGrid(b.Width+60, 10)
+	for row := 0; row < 12; row++ {
+		for col := 0; col < 3; col++ {
+			cx := SnapGrid(baseX+float32(col)*170, 10)
+			cy := SnapGrid(30+float32(row)*120, 10)
+			if !overlaps(cx, cy) {
+				return cx, cy
+			}
+		}
+	}
+	return baseX, SnapGrid(30+float32(len(d.Parts))*120, 10)
+}
+
+// NormalizeTerminal canonicalizes a board or component terminal string (accepting '.' or ':' separators
+// and common pin aliases like board.GPIO4 -> board.IO4, buzzer1:pos -> buzzer1.+, or bare IO4 -> board.IO4).
+func (d *Diagram) NormalizeTerminal(board *BoardDef, term string) (string, error) {
+	raw := strings.TrimSpace(term)
+	if raw == "" {
+		return "", nil
+	}
+	if board == nil {
+		board = BoardByID(d.Board)
+	}
+	// Accept ':' separator in addition to '.' (e.g. "board:4" or "buzzer1:+")
+	sepIdx := strings.IndexAny(raw, ".:")
+	if sepIdx < 0 {
+		// Bare pin name: treat as board pin
+		if bp, ok := board.FindPin(raw); ok {
+			return "board." + bp.Name, nil
+		}
+		return "", fmt.Errorf("unknown board pin %q on %s", raw, board.ID)
+	}
+	owner := strings.TrimSpace(raw[:sepIdx])
+	pinName := strings.TrimSpace(raw[sepIdx+1:])
+	if strings.EqualFold(owner, "board") || strings.EqualFold(owner, board.ID) || strings.EqualFold(owner, "mcu") {
+		if bp, ok := board.FindPin(pinName); ok {
+			return "board." + bp.Name, nil
+		}
+		return "", fmt.Errorf("unknown board pin %q on %s", pinName, board.ID)
+	}
+	for _, p := range d.Parts {
+		if strings.EqualFold(p.ID, owner) {
+			spec, ok := PartSpecByType(p.Type)
+			if !ok {
+				return p.ID + "." + pinName, nil
+			}
+			// Exact case-insensitive pin match
+			for _, sp := range spec.Pins {
+				if strings.EqualFold(sp.Name, pinName) {
+					return p.ID + "." + sp.Name, nil
+				}
+			}
+			// Friendly terminal aliases (+/pos/sig/1, -/neg/gnd/2, anode/A, cathode/K)
+			up := strings.ToUpper(pinName)
+			var want []string
+			switch up {
+			case "+", "POS", "POSITIVE", "PLUS", "SIG", "SIGNAL", "IN", "VCC", "ANODE", "A":
+				want = []string{"+", "A", "SIG", "IN", "VCC", "1"}
+			case "-", "NEG", "NEGATIVE", "MINUS", "GND", "GROUND", "CATHODE", "K", "C":
+				want = []string{"-", "K", "C", "GND", "2"}
+			case "1":
+				want = []string{"1", "+", "A"}
+			case "2":
+				want = []string{"2", "-", "K", "C"}
+			}
+			for _, w := range want {
+				for _, sp := range spec.Pins {
+					if strings.EqualFold(sp.Name, w) {
+						return p.ID + "." + sp.Name, nil
+					}
+				}
+			}
+			valid := make([]string, 0, len(spec.Pins))
+			for _, sp := range spec.Pins {
+				valid = append(valid, p.ID+"."+sp.Name)
+			}
+			return "", fmt.Errorf("unknown pin %q on %s (%s); valid terminals: %s", pinName, p.ID, p.Type, strings.Join(valid, ", "))
+		}
+	}
+	return "", fmt.Errorf("unknown component %q in terminal %q", owner, raw)
 }
 
 // RemovePart removes a placed component and all wires attached to it.
@@ -1679,6 +1826,9 @@ func (b *Bench) VisualHash() (hash uint64, hasSpinningMotor bool) {
 	if b.Diagram != nil {
 		for _, p := range b.Diagram.Parts {
 			mix(uint64(int(p.Brightness*100))<<32 | uint64(p.SegMask)<<16 | uint64(p.ProbeLevel)<<8 | uint64(p.ProbeMV))
+			if p.ActiveHz > 0 {
+				mix(uint64(int(p.ActiveHz)) ^ 0xB022)
+			}
 			if p.Pressed {
 				mix(1)
 			}
@@ -1738,8 +1888,18 @@ func (b *Bench) SummaryForAI(timeUs float64) string {
 	if len(b.Diagram.Parts) > 0 {
 		sb.WriteString("Components:\n")
 		for _, p := range b.Diagram.Parts {
-			fmt.Fprintf(&sb, "- %s (%s): brightness=%.2f pressed=%v val=%.1f warn=%q\n",
-				p.ID, p.Type, p.Brightness, p.Pressed, p.Value, p.Warning)
+			var pinNames []string
+			if spec, ok := PartSpecByType(p.Type); ok {
+				for _, sp := range spec.Pins {
+					pinNames = append(pinNames, p.ID+"."+sp.Name)
+				}
+			}
+			extra := ""
+			if p.ActiveHz > 0 {
+				extra = fmt.Sprintf(" hz=%.0f", p.ActiveHz)
+			}
+			fmt.Fprintf(&sb, "- %s (%s) pins=[%s]: brightness=%.2f pressed=%v val=%.1f%s warn=%q\n",
+				p.ID, p.Type, strings.Join(pinNames, ", "), p.Brightness, p.Pressed, p.Value, extra, p.Warning)
 		}
 	}
 	if len(b.Diagram.Wires) > 0 {
@@ -1747,6 +1907,13 @@ func (b *Bench) SummaryForAI(timeUs float64) string {
 		for _, w := range b.Diagram.Wires {
 			fmt.Fprintf(&sb, "- %s <-> %s\n", w.From, w.To)
 		}
+	}
+	if len(b.Board.Pins) > 0 {
+		pinList := make([]string, 0, len(b.Board.Pins))
+		for _, bp := range b.Board.Pins {
+			pinList = append(pinList, "board."+bp.Name)
+		}
+		fmt.Fprintf(&sb, "Board Pins: %s\n", strings.Join(pinList, ", "))
 	}
 	activePins := 0
 	for _, bp := range b.Board.Pins {

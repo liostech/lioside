@@ -620,6 +620,25 @@ func (a *App) updateUI(fn func()) {
 	fn()
 }
 
+// updateUISync schedules fn on the UI thread and waits for completion so synchronous callers
+// (such as MCP tool handlers) can read results mutated by fn without racing.
+func (a *App) updateUISync(ctx context.Context, fn func()) {
+	if a.Win == nil {
+		fn()
+		return
+	}
+	done := make(chan struct{})
+	a.Win.Update(func() {
+		defer close(done)
+		fn()
+	})
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+	}
+}
+
 func (a *App) invalidateUI() {
 	if a.Win != nil {
 		a.Win.Update(func() {})

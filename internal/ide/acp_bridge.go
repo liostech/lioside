@@ -887,78 +887,143 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 		action := strings.ToLower(strArg("action"))
 		switch action {
 		case "start":
-			a.updateUI(func() {
+			a.updateUISync(ctx, func() {
 				a.OpenSimulator()
 				a.StartSimulation()
 			})
 			return "Started Lioslab 2D simulator.", nil
 		case "pause":
-			a.updateUI(func() { a.PauseSimulation() })
+			a.updateUISync(ctx, func() { a.PauseSimulation() })
 			return "Paused simulator.", nil
 		case "step":
-			a.updateUI(func() { a.StepSimulation() })
+			a.updateUISync(ctx, func() { a.StepSimulation() })
 			return fmt.Sprintf("Stepped simulator to %.2f ms.", a.Sim.virtualTimeUs()/1000.0), nil
 		case "rewind":
-			a.updateUI(func() { a.RewindSimulation() })
+			a.updateUISync(ctx, func() { a.RewindSimulation() })
 			return "Rewound simulator to previous snapshot.", nil
 		case "reset":
-			a.updateUI(func() { a.ResetSimulation() })
+			a.updateUISync(ctx, func() { a.ResetSimulation() })
 			return "Reset simulated MCU.", nil
 		case "switch_board":
 			boardID := strArg("board")
-			a.updateUI(func() {
+			var boardName string
+			a.updateUISync(ctx, func() {
 				a.OpenSimulator()
 				a.SwitchSimBoard(boardID)
+				if a.Sim.Bench.Board != nil {
+					boardName = a.Sim.Bench.Board.Name
+				}
 			})
-			return "Switched simulator board to " + sim.BoardByID(boardID).Name, nil
+			if boardName == "" {
+				boardName = sim.BoardByID(boardID).Name
+			}
+			return "Switched simulator board to " + boardName, nil
 		case "add_part":
 			pt := strArg("partType")
-			var createdID string
-			a.updateUI(func() {
+			var createdID, createdType, createdName string
+			var pinNames []string
+			a.updateUISync(ctx, func() {
 				a.OpenSimulator()
-				if inst, ok := a.Sim.Bench.Diagram.AddPart(pt); ok {
-					createdID = inst.ID
-					a.Sim.SelectedPart = inst.ID
-					_ = sim.SaveDiagram(a.ProjectDir, a.Sim.Bench.Diagram)
+				a.Sim.Bench.WithReadLock(func() {
+					if inst, ok := a.Sim.Bench.Diagram.AddPart(pt); ok {
+						createdID = inst.ID
+						createdType = inst.Type
+						createdName = inst.Label
+						if spec, ok := sim.PartSpecByType(inst.Type); ok {
+							for _, sp := range spec.Pins {
+								pinNames = append(pinNames, inst.ID+"."+sp.Name)
+							}
+						}
+						a.Sim.SelectedPart = inst.ID
+						_ = sim.SaveDiagram(a.ProjectDir, a.Sim.Bench.Diagram)
+					}
+				})
+				if createdID != "" {
+					a.Sim.Bench.MarkDirty()
 				}
 			})
 			if createdID == "" {
-				return "", fmt.Errorf("unknown component type %q", pt)
+				return "", fmt.Errorf("unknown component type %q; valid types: %s", pt, strings.Join(sim.AllPartTypes(), ", "))
 			}
-			return fmt.Sprintf("Added component %s (%s).", createdID, pt), nil
+			return fmt.Sprintf("Added component %s (%s, type=%s). Terminals: %s. Wire with sim_control action=set_wire (or add_wire).",
+				createdID, createdName, createdType, strings.Join(pinNames, ", ")), nil
 		case "remove_part":
 			pid := strArg("partId")
-			a.updateUI(func() { a.RemoveSimComponent(pid) })
+			a.updateUISync(ctx, func() { a.RemoveSimComponent(pid) })
 			return "Removed component " + pid, nil
-		case "set_wire":
-			pp, bp, col := strArg("partPin"), strArg("boardPin"), strArg("color")
-			a.updateUI(func() {
-				a.Sim.Bench.Diagram.SetWire(pp, bp, col)
-				_ = sim.SaveDiagram(a.ProjectDir, a.Sim.Bench.Diagram)
-			})
-			if bp == "" {
-				return "Removed wire from " + pp, nil
+		case "set_wire", "add_wire":
+			pp := strArg("partPin")
+			if pp == "" {
+				pp = strArg("from")
 			}
-			return fmt.Sprintf("Wired %s <-> %s.", bp, pp), nil
+			bp := strArg("boardPin")
+			if bp == "" {
+				bp = strArg("to")
+			}
+			col := strArg("color")
+			var normPP, normBP string
+			var wireErr error
+			a.updateUISync(ctx, func() {
+				a.Sim.Bench.WithReadLock(func() {
+					d := a.Sim.Bench.Diagram
+					b := a.Sim.Bench.Board
+					normPP, wireErr = d.NormalizeTerminal(b, pp)
+					if wireErr != nil {
+						return
+					}
+					if strings.TrimSpace(bp) != "" {
+						normBP, wireErr = d.NormalizeTerminal(b, bp)
+						if wireErr != nil {
+							return
+						}
+					}
+					if action == "add_wire" {
+						if normBP == "" {
+							wireErr = errors.New("add_wire requires both from/partPin and to/boardPin")
+							return
+						}
+						d.AddWire(normBP, normPP, col)
+					} else {
+						d.SetWire(normPP, normBP, col)
+					}
+					_ = sim.SaveDiagram(a.ProjectDir, d)
+				})
+				if wireErr == nil {
+					a.Sim.Bench.MarkDirty()
+				}
+			})
+			if wireErr != nil {
+				return "", wireErr
+			}
+			if normBP == "" {
+				return "Removed wire from " + normPP, nil
+			}
+			return fmt.Sprintf("Wired %s <-> %s.", normBP, normPP), nil
 		case "toggle_button":
 			pid := strArg("partId")
-			a.updateUI(func() {
-				for _, p := range a.Sim.Bench.Diagram.Parts {
-					if p.ID == pid {
-						p.Pressed = !p.Pressed
+			a.updateUISync(ctx, func() {
+				a.Sim.Bench.WithReadLock(func() {
+					for _, p := range a.Sim.Bench.Diagram.Parts {
+						if p.ID == pid {
+							p.Pressed = !p.Pressed
+						}
 					}
-				}
+				})
+				a.Sim.Bench.MarkDirty()
 			})
 			return "Toggled " + pid, nil
 		case "set_value":
 			pid := strArg("partId")
 			val := float32(numArg("value", 50))
-			a.updateUI(func() {
-				for _, p := range a.Sim.Bench.Diagram.Parts {
-					if p.ID == pid {
-						p.Value = val
+			a.updateUISync(ctx, func() {
+				a.Sim.Bench.WithReadLock(func() {
+					for _, p := range a.Sim.Bench.Diagram.Parts {
+						if p.ID == pid {
+							p.Value = val
+						}
 					}
-				}
+				})
+				a.Sim.Bench.MarkDirty()
 			})
 			return fmt.Sprintf("Set %s value to %.1f.", pid, val), nil
 		default:

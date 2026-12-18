@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -55,12 +56,77 @@ type BoardDef struct {
 	Pins       []BoardPin `json:"pins"`
 }
 
-// FindPin looks up a header pin by name (case-insensitive).
+// FindPin looks up a header pin by name (case-insensitive), falling back to common
+// aliases (e.g. GPIO4/IO4/GP4/D4/4, GND->GND1, 3.3V/VCC->3V3) so AI and user wiring always resolve.
 func (b *BoardDef) FindPin(name string) (BoardPin, bool) {
 	up := strings.ToUpper(strings.TrimSpace(name))
+	if up == "" {
+		return BoardPin{}, false
+	}
 	for _, p := range b.Pins {
 		if strings.ToUpper(p.Name) == up {
 			return p, true
+		}
+	}
+
+	// Ground rail alias (e.g. "GND" on boards labeled "GND1"/"GND.1")
+	if up == "GND" || up == "GROUND" {
+		for _, p := range b.Pins {
+			if p.Kind == PinGND {
+				return p, true
+			}
+		}
+	}
+	// Power rail aliases
+	if up == "3.3V" || up == "3V3" || up == "VCC" {
+		for _, p := range b.Pins {
+			pn := strings.ToUpper(p.Name)
+			if pn == "3V3" || pn == "3.3V" || pn == "VCC" {
+				return p, true
+			}
+		}
+		for _, p := range b.Pins {
+			if p.Kind == PinVCC {
+				return p, true
+			}
+		}
+	}
+	if up == "5V" || up == "VIN" || up == "VBUS" {
+		for _, p := range b.Pins {
+			pn := strings.ToUpper(p.Name)
+			if pn == "5V" || pn == "VIN" || pn == "VBUS" {
+				return p, true
+			}
+		}
+	}
+
+	// Digital / GPIO numeric aliases: GPIO4, IO4, GP4, D4, or bare "4"
+	numStr := ""
+	switch {
+	case strings.HasPrefix(up, "GPIO"):
+		numStr = strings.TrimPrefix(up, "GPIO")
+	case strings.HasPrefix(up, "IO"):
+		numStr = strings.TrimPrefix(up, "IO")
+	case strings.HasPrefix(up, "GP"):
+		numStr = strings.TrimPrefix(up, "GP")
+	case strings.HasPrefix(up, "D"):
+		numStr = strings.TrimPrefix(up, "D")
+	default:
+		numStr = up
+	}
+	if num, err := strconv.Atoi(numStr); err == nil && num >= 0 {
+		for _, pref := range []string{"IO", "GPIO", "GP", "D", ""} {
+			cand := pref + strconv.Itoa(num)
+			for _, p := range b.Pins {
+				if strings.ToUpper(p.Name) == cand {
+					return p, true
+				}
+			}
+		}
+		for _, p := range b.Pins {
+			if p.Kind == PinIO && p.Pad == num {
+				return p, true
+			}
 		}
 	}
 	return BoardPin{}, false
