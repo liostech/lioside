@@ -19,6 +19,7 @@ var (
 	icChevronRight = svgIcon(`<path d="M6 4l4 4-4 4"/>`)
 	icChevronDown  = svgIcon(`<path d="M4 6l4 4 4-4"/>`)
 	icPlay         = svgIcon(`<path d="M4.5 3.2 12.5 8l-8 4.8V3.2Z"/>`)
+	icPause        = svgIcon(`<rect x="4" y="3.2" width="2.8" height="9.6" rx="0.8"/><rect x="9.2" y="3.2" width="2.8" height="9.6" rx="0.8"/>`)
 	icUpload       = svgIcon(`<path d="M8 11.8V3.2M4.5 6.4 8 2.9l3.5 3.5M3 13.2h10"/>`)
 	icStop         = svgIcon(`<rect x="3.5" y="3.5" width="9" height="9" rx="1.2"/>`)
 	icTerminal     = svgIcon(`<rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.6"/><path d="M4.8 6.4 7 8.4 4.8 10.4M8.5 10.4h3"/>`)

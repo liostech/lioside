@@ -842,13 +842,21 @@ func (a *App) PauseSimulation() {
 	a.Sim.Status = "Paused"
 }
 
-// StopSimulation halts the loop and releases the active WASM/native runtime, snapshots, and live outputs.
+// StopSimulation halts the loop, powers off the simulated MCU, resets virtual time to 0,
+// clears live component outputs, and releases the native/WASM runtime memory back to the OS.
 func (a *App) StopSimulation() {
 	if a.Sim == nil {
 		return
 	}
 	a.PauseSimulation()
+	a.Sim.setVirtualTimeUs(0)
 	a.Sim.animState = nil
+	a.Sim.lastAnimTime = time.Time{}
+	a.Sim.Registers = nil
+	a.Sim.mu.Lock()
+	a.Sim.uartBuf.Reset()
+	a.Sim.mu.Unlock()
+	a.Sim.uartPartial = false
 	if a.Sim.Bench != nil {
 		if a.Sim.Bench.Engine != nil {
 			_ = a.Sim.Bench.Engine.Close(context.Background())
@@ -857,6 +865,7 @@ func (a *App) StopSimulation() {
 		}
 		a.Sim.Bench.ResetLiveState()
 	}
+	a.Sim.Status = "Stopped"
 }
 
 func (a *App) hasAnyBreakpoints() bool {
@@ -1046,10 +1055,14 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 		if a.Sim.Loading {
 			ui.Spinner(c).FontSize(11).TextColor(Colors.Accent).Label("Loading engine")
 		} else if a.Sim.Running {
-			if zedGhostBtn(c, icStop, "Pause", true).Tooltip("Pause Simulation (unlocks circuit editing)").Clicked() {
+			if zedGhostBtn(c, icPause, "Pause", true).Tooltip("Pause Simulation (keeps MCU state, unlocks circuit editing)").Clicked() {
 				a.PauseSimulation()
 			}
 		} else {
+			runLabel := "Run"
+			if b.Engine != nil {
+				runLabel = "Resume"
+			}
 			runBtn := ui.ButtonBase(c).
 				Height(22).Padding(0, 9).Gap(5).Radius(4).
 				Background(Colors.SuccessBg).Border(1, Colors.Success).
@@ -1057,11 +1070,39 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 				Tooltip(a.TipWithShortcut("Run Firmware in Lioslab Simulator", "pio.simulate"))
 			runBtn.Children(func() {
 				ui.Icon(c, icPlay).FontSize(11).TextColor(Colors.Success)
-				ui.Text(c, "Run").FontSize(11).FontWeight(600).TextColor(Colors.Success)
+				ui.Text(c, runLabel).FontSize(11).FontWeight(600).TextColor(Colors.Success)
 			})
 			if runBtn.Clicked() {
 				a.StartSimulation()
 			}
+		}
+
+		// Actual Stop button: powers off MCU, resets virtual time & LEDs/motors, and releases engine RAM!
+		hasActiveSim := a.Sim.Running || b.Engine != nil
+		stopBtn := ui.ButtonBase(c).
+			Height(22).Padding(0, 7).Gap(4).Radius(4).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).
+			Tooltip("Stop Simulation (power off MCU & release simulator RAM)")
+		if hasActiveSim {
+			stopBtn.Background(ui.RGBA(224, 108, 117, 0.14)).Border(1, ui.RGBA(224, 108, 117, 0.55))
+			if stopBtn.Hovered() {
+				stopBtn.Background(ui.RGBA(224, 108, 117, 0.26))
+			}
+		} else {
+			stopBtn.Background(Colors.Surface).Border(1, Colors.BorderSub)
+		}
+		stopCol := Colors.TextDim
+		if hasActiveSim {
+			stopCol = Colors.Danger
+		}
+		stopBtn.Children(func() {
+			ui.Icon(c, icStop).FontSize(10.5).TextColor(stopCol)
+			if !isSide {
+				ui.Text(c, "Stop").FontSize(11).FontWeight(500).TextColor(stopCol)
+			}
+		})
+		if stopBtn.Clicked() && hasActiveSim {
+			a.StopSimulation()
 		}
 
 		if zedIconBtn(c, icRefresh, "Reset Simulated MCU", false).Clicked() {
