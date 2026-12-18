@@ -3,6 +3,17 @@
 All notable changes to **lioside** are documented in this file.
 Release notes for each version section (`## [x.y.z]`) are automatically embedded into MyGo's signed auto-updater manifests.
 
+## [0.1.1] - 2026-12-18
+
+### Added
+- Optional 1-click cross-platform `clangd` C/C++ language server installer (macOS, Linux x86_64, Windows) in **Settings → Tools & LSP**, Status Bar, and Command Palette (`⌘K`), plus custom binary path override and clean uninstall.
+- Real-time pure-Go workspace file monitor (`CGO_ENABLED=0`) that automatically reflects external/AI edits across the File Manager tree, open clean editor tabs (preserving unsaved local edits), `platformio.ini`, and live `lioslab.json` 2D simulator diagrams.
+- Arch Linux packaging (`packaging/arch/PKGBUILD`, `.SRCINFO`, `.desktop`, and USB udev rules) supporting `x86_64` and `aarch64` (contributed by `@mushonnip` in #1).
+
+### Fixed
+- Fixed async UI-thread race in MCP `sim_control` (`add_part`, `set_wire`, `add_wire`, etc.) that caused AI agents to receive false `unknown component type` errors even when components were added to the canvas.
+- Added component type & pin alias normalization (`piezo` → `buzzer`, `board.GPIO4` → `board.IO4`, `buzzer1:pos` → `buzzer1.+`), non-overlapping auto-placement in `AddPart`, richer pin metadata in `sim_status`, and buzzer `ActiveHz` visual redraw tracking.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added
