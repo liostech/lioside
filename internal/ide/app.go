@@ -143,49 +143,50 @@ func (a *App) renderMainColumn(c *ui.Context) {
 		return
 	}
 
-	renderEditorAndDock := func() {
-		ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
-			if a.ShowBottom {
-				ui.SplitVertical(c, &a.BottomHeight,
-					func() { a.renderEditorPane(c) },
-					func() { a.renderBottomDock(c) },
-				).SplitSecond().SplitReset(215).SplitLimits(ui.SplitLimits{
-					FirstMin:  180,
-					SecondMin: 120,
-					SecondMax: 520,
-				}).Fill()
-			} else {
-				a.renderEditorPane(c)
+	// Top workspace area: Code Editor alone (Dock mode) OR Code Editor | 2D Simulator side-by-side (Split mode).
+	// In both modes, the Bottom Dock (Serial Monitor, Output, Debug, Tests, Problems) stays full-width underneath!
+	renderTopArea := func() {
+		if a.Sim != nil && a.Sim.Layout == SimLayoutSide {
+			if a.Sim.SplitWidth < 260 {
+				a.Sim.SplitWidth = 520
 			}
-		})
-	}
-
-	// Side-by-Side mode: Code Editor (+ Serial/Output Dock) on Left | 2D Simulator Workbench on Right
-	if a.Sim != nil && a.Sim.Layout == SimLayoutSide {
-		if a.Sim.SplitWidth < 260 {
-			a.Sim.SplitWidth = 520
+			ui.Split(c, &a.Sim.SplitWidth,
+				func() { a.renderEditorPane(c) },
+				func() {
+					ui.Column(c).Fill().MinWidth(0).MinHeight(0).
+						BorderWidth(0, 0, 0, 1).BorderColor(Colors.Border).
+						Children(func() {
+							a.renderSimulatorTab(c)
+						})
+				},
+			).SplitReset(520).SplitLimits(ui.SplitLimits{
+				FirstMin:  260,
+				SecondMin: 340,
+			}).Fill()
+			return
 		}
-		ui.Split(c, &a.Sim.SplitWidth,
-			renderEditorAndDock,
-			func() {
-				ui.Column(c).Fill().MinWidth(0).MinHeight(0).
-					BorderWidth(0, 0, 0, 1).BorderColor(Colors.Border).
-					Children(func() {
-						a.renderSimulatorTab(c)
-					})
-			},
-		).SplitReset(520).SplitLimits(ui.SplitLimits{
-			FirstMin:  260,
-			SecondMin: 340,
-		}).Fill()
-		return
+		a.renderEditorPane(c)
 	}
 
 	// Default Dock mode: release offscreen simulator GPU texture whenever the Simulator tab is hidden.
-	if a.Sim != nil && (!a.ShowBottom || a.BottomTab != BottomSimulator) && a.Sim.staticCanvas != nil {
+	if a.Sim != nil && a.Sim.Layout == SimLayoutDock && (!a.ShowBottom || a.BottomTab != BottomSimulator) && a.Sim.staticCanvas != nil {
 		a.Sim.releaseGPUResources()
 	}
-	renderEditorAndDock()
+
+	ui.Column(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
+		if a.ShowBottom {
+			ui.SplitVertical(c, &a.BottomHeight,
+				renderTopArea,
+				func() { a.renderBottomDock(c) },
+			).SplitSecond().SplitReset(215).SplitLimits(ui.SplitLimits{
+				FirstMin:  180,
+				SecondMin: 120,
+				SecondMax: 520,
+			}).Fill()
+		} else {
+			renderTopArea()
+		}
+	})
 }
 
 func (a *App) handleShortcuts(c *ui.Context) {
