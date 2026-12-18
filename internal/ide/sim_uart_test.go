@@ -1,6 +1,11 @@
 package ide
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+)
 
 func TestSimUARTFilterAndPartialFlush(t *testing.T) {
 	a := &App{
@@ -51,5 +56,48 @@ func TestSimUARTFilterAndPartialFlush(t *testing.T) {
 	a.appendSimUARTChunk(a.takeSimUARTChunk())
 	if len(a.SerialLines) != 3 {
 		t.Fatalf("expected no new lines while disconnected, got %d", len(a.SerialLines))
+	}
+}
+
+func TestSimCanvas60FPSPaintOnlyAndStaticCache(t *testing.T) {
+	a := &App{
+		Sim: newSimState(),
+	}
+	viewBuilds := 0
+	view := func(c *ui.Context) {
+		viewBuilds++
+		ui.Column(c).Fill().Children(func() {
+			a.renderSimBenchCanvas(c, a.Sim.Bench, a.Sim.Bench.Diagram)
+			a.renderSimLogicStrip(c, a.Sim.Bench)
+		})
+	}
+	tt := ui.NewTester(view, 800, 420)
+	tt.SetScale(2.0)
+	tt.Frame()
+	if a.Sim.staticCanvas == nil {
+		t.Fatalf("expected Retina staticCanvas RenderTexture2D to be baked on first paint")
+	}
+	firstCanvas := a.Sim.staticCanvas
+	firstKey := a.Sim.staticCanvasKey
+
+	// When paused/idle, no animation frame should be pending
+	if tt.FramePending() {
+		t.Fatalf("expected no animation frame requested while simulator is idle")
+	}
+
+	// When running, canvas + logic strip enter 60 FPS paint-only fast path (ZERO view rebuilds!) and reuse staticCanvas
+	a.Sim.Running = true
+	a.Sim.setVirtualTimeUs(42_500)
+	tt.Frame()
+	if !tt.FramePending() {
+		t.Fatalf("expected 60 FPS paint-only frame pending while simulator is running")
+	}
+	buildsBefore := viewBuilds
+	tt.Advance(100 * time.Millisecond)
+	if viewBuilds != buildsBefore {
+		t.Fatalf("expected 0 view rebuilds during 100ms of 60 FPS simulation paint-only frames, got %d", viewBuilds-buildsBefore)
+	}
+	if a.Sim.staticCanvas != firstCanvas || a.Sim.staticCanvasKey != firstKey {
+		t.Fatalf("expected staticCanvas to be reused across 60 FPS frames without rebaking")
 	}
 }

@@ -85,17 +85,32 @@ type SimState struct {
 	oledBmp  *ui.Bitmap
 	tftBmp   *ui.Bitmap
 
-	// Native MyGo 30 Hz GPU animation state + cached wire routes (zero per-frame re-routing CPU!)
-	lastAnimTime time.Time
-	animState    map[string]float32
-	wireCacheKey string
-	cachedWires  [][]sim.Pt
+	// Native MyGo 60 FPS GPU paint-only state, Retina static Canvas cache & cached wire routes
+	lastAnimTime    time.Time
+	animState       map[string]float32
+	wireCacheKey    string
+	cachedWires     [][]sim.Pt
+	staticCanvas    *ui.Canvas
+	staticCanvasKey string
 
-	// Virtual UART chunk buffer -> flushed every 33ms frame into Serial Monitor (supports partial lines without \n!)
+	// Virtual UART chunk buffer -> flushed every 16.7ms frame into Serial Monitor (supports partial lines without \n!)
 	uartBuf     strings.Builder
 	uartPartial bool
 
 	cancelLoop context.CancelFunc
+}
+
+func (s *SimState) virtualTimeUs() float64 {
+	s.mu.Lock()
+	v := s.VirtualTimeUs
+	s.mu.Unlock()
+	return v
+}
+
+func (s *SimState) setVirtualTimeUs(v float64) {
+	s.mu.Lock()
+	s.VirtualTimeUs = v
+	s.mu.Unlock()
 }
 
 func newSimState() *SimState {
@@ -124,7 +139,7 @@ func (a *App) resetSimTransientState() {
 	if a.Sim == nil {
 		return
 	}
-	a.Sim.VirtualTimeUs = 0
+	a.Sim.setVirtualTimeUs(0)
 	a.Sim.FirmwarePath = ""
 	a.Sim.FirmwareMtime = time.Time{}
 	a.Sim.HoverTerminal = ""
@@ -145,6 +160,8 @@ func (a *App) resetSimTransientState() {
 	a.Sim.lastAnimTime = time.Time{}
 	a.Sim.wireCacheKey = ""
 	a.Sim.cachedWires = nil
+	a.Sim.staticCanvas = nil
+	a.Sim.staticCanvasKey = ""
 	a.Sim.mu.Lock()
 	a.Sim.uartBuf.Reset()
 	a.Sim.mu.Unlock()
@@ -504,10 +521,12 @@ func (a *App) launchSimLoop() {
 	a.Sim.Running = true
 
 	go func() {
-		ticker := time.NewTicker(50 * time.Millisecond) // 20 Hz simulation tick: crisp UX, 1/3 the UI churn!
+		// Decoupled 60 Hz WASM simulation tick (matching browser 60 FPS):
+		// Canvas + Logic Analyzer repaint on MyGo's GPU paint-only fast path (p.AnimationFrameRate(60))
+		// without rebuilding the IDE view tree, while a.updateUI only fires for UART, registers, halts, or 1 Hz toolbar clock!
+		ticker := time.NewTicker(16667 * time.Microsecond)
 		defer ticker.Stop()
 		snapCounter := 0
-		var lastVisHash uint64
 		for {
 			select {
 			case <-ctx.Done():
@@ -522,20 +541,20 @@ func (a *App) launchSimLoop() {
 					hz = 16_000_000
 				}
 				mult := 1.0
-				budget := 10 * time.Millisecond
+				budget := 6 * time.Millisecond
 				switch a.Sim.SpeedLabel {
 				case "0.5x":
 					mult = 0.5
-					budget = 6 * time.Millisecond
+					budget = 4 * time.Millisecond
 				case "2x":
 					mult = 2.0
-					budget = 18 * time.Millisecond
+					budget = 10 * time.Millisecond
 				case "Max":
 					mult = 4.0
-					budget = 30 * time.Millisecond
+					budget = 14 * time.Millisecond
 				}
-				// Execute the full 50ms cycle slice in 1 WASM call when possible (esp.wasm runs 12M idle cycles in ~2.5ms = 5% CPU!)
-				target := (hz / 20.0) * mult
+				// Execute each 16.67ms cycle slice in 1 WASM call (esp.wasm runs 4M cycles in <0.9ms = ~5% CPU!)
+				target := (hz / 60.0) * mult
 				chunk := 12_000_000.0
 				if target < chunk {
 					chunk = target
@@ -568,9 +587,9 @@ func (a *App) launchSimLoop() {
 				if stopCode == sim.StopBreakpoint || stopCode == sim.StopBkpt {
 					regs := sim.ReadRegisters(ctx, eng, a.Sim.Bench.Board)
 					tUs := eng.TimeUs(ctx)
+					a.Sim.setVirtualTimeUs(tUs)
 					a.updateUI(func() {
 						a.Sim.Running = false
-						a.Sim.VirtualTimeUs = tUs
 						a.Sim.Registers = regs
 						a.Sim.InspectorTab = 1
 						a.Sim.Status = "Paused at Breakpoint"
@@ -586,25 +605,22 @@ func (a *App) launchSimLoop() {
 				}
 				snapCounter++
 				// Sparse CoW snapshot every ~3s (16 KB dirty pages only, capped at 8 MB total)
-				if snapCounter%60 == 0 {
+				if snapCounter%180 == 0 {
 					a.Sim.Bench.CaptureSnapshot()
 				}
 				tUs := eng.TimeUs(ctx)
+				a.Sim.setVirtualTimeUs(tUs)
 				uartChunk := a.takeSimUARTChunk()
 				var regs []sim.RegValue
-				if snapCounter%10 == 0 && a.Sim.InspectorTab == 1 {
+				if snapCounter%15 == 0 && a.Sim.InspectorTab == 1 {
 					regs = sim.ReadRegisters(ctx, eng, a.Sim.Bench.Board)
 				}
-				visHash, spinning := a.Sim.Bench.VisualHash()
 				simVisible := a.Sim.Layout != SimLayoutDock || (a.ShowBottom && a.BottomTab == BottomSimulator)
-				// Only wake the main UI thread when something visible actually changed!
-				// (UART output immediately, pin/LED/motor changes immediately, clock label at 4 Hz when idle)
-				needsRedraw := uartChunk != "" || len(regs) > 0 ||
-					(simVisible && (visHash != lastVisHash || spinning || snapCounter%5 == 0))
-				if needsRedraw {
-					lastVisHash = visHash
+				// Only wake the full IDE UI tree when non-canvas state changes:
+				// UART output (immediate, <=16.7ms latency), CPU registers (4 Hz when CPU tab open),
+				// or toolbar status clock (1 Hz when simulator visible). The 2D canvas itself repaints at 60 FPS!
+				if uartChunk != "" || len(regs) > 0 || (simVisible && snapCounter%60 == 0) {
 					a.updateUI(func() {
-						a.Sim.VirtualTimeUs = tUs
 						if uartChunk != "" {
 							a.appendSimUARTChunk(uartChunk)
 						}
@@ -703,9 +719,9 @@ func (a *App) StepSimulation() {
 	if chunk := a.takeSimUARTChunk(); chunk != "" {
 		a.appendSimUARTChunk(chunk)
 	}
-	a.Sim.VirtualTimeUs = a.Sim.Bench.Engine.TimeUs(ctx)
+	a.Sim.setVirtualTimeUs(a.Sim.Bench.Engine.TimeUs(ctx))
 	a.Sim.Registers = sim.ReadRegisters(ctx, a.Sim.Bench.Engine, a.Sim.Bench.Board)
-	a.Sim.Status = fmt.Sprintf("Stepped · %.2f ms", a.Sim.VirtualTimeUs/1000.0)
+	a.Sim.Status = fmt.Sprintf("Stepped · %.2f ms", a.Sim.virtualTimeUs()/1000.0)
 }
 
 // RewindSimulation restores the previous linear-memory time-travel snapshot.
@@ -713,9 +729,9 @@ func (a *App) RewindSimulation() {
 	a.PauseSimulation()
 	if a.Sim.Bench != nil && a.Sim.Bench.Rewind() {
 		if a.Sim.Bench.Engine != nil {
-			a.Sim.VirtualTimeUs = a.Sim.Bench.Engine.TimeUs(context.Background())
+			a.Sim.setVirtualTimeUs(a.Sim.Bench.Engine.TimeUs(context.Background()))
 		}
-		a.Sim.Status = fmt.Sprintf("Rewound · %.2f ms", a.Sim.VirtualTimeUs/1000.0)
+		a.Sim.Status = fmt.Sprintf("Rewound · %.2f ms", a.Sim.virtualTimeUs()/1000.0)
 	} else {
 		a.queueToast("No Earlier Snapshot", "Run the simulator briefly to record checkpoints.", false)
 	}
@@ -725,8 +741,10 @@ func (a *App) RewindSimulation() {
 func (a *App) ResetSimulation() {
 	if a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
 		_ = a.Sim.Bench.Engine.Reset(context.Background())
-		a.Sim.VirtualTimeUs = 0
-		a.Sim.Bench.Samples = nil
+		a.Sim.setVirtualTimeUs(0)
+		a.Sim.Bench.WithReadLock(func() {
+			a.Sim.Bench.Samples = nil
+		})
 		a.Sim.mu.Lock()
 		a.Sim.uartBuf.Reset()
 		a.Sim.mu.Unlock()
@@ -887,7 +905,7 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 		ui.Box(c).Grow(1)
 
 		// Status & virtual time telemetry
-		ui.Text(c, fmt.Sprintf("%.1f ms", a.Sim.VirtualTimeUs/1000.0)).
+		ui.Text(c, fmt.Sprintf("%.1f ms", a.Sim.virtualTimeUs()/1000.0)).
 			Font("monospace").FontSize(11).TextColor(Colors.Accent).NoWrap()
 		if !isSide {
 			ui.Text(c, a.Sim.Status).FontSize(10.5).TextColor(Colors.TextMuted).NoWrap()
@@ -1079,35 +1097,25 @@ func (a *App) renderSimBoardPicker(c *ui.Context, b *sim.Bench) {
 }
 
 func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) {
-	// Update GPU bitmaps ONLY if an OLED/TFT display is actually placed on the bench (saves GPU texture RAM!)
-	if b.HasOLED() {
-		if b.OLED == nil {
-			b.OLED = sim.NewSSD1306(0x3C)
-		}
-		if b.OLED.Dirty || a.Sim.oledBmp == nil {
-			a.Sim.oledRGBA = b.OLED.RenderRGBA(a.Sim.oledRGBA)
-			if a.Sim.oledBmp == nil {
-				a.Sim.oledBmp = ui.NewBitmap(a.Sim.oledRGBA).Pixelated()
-			} else {
-				a.Sim.oledBmp.Update(a.Sim.oledRGBA)
+	// Ensure OLED/TFT peripheral structs exist lazily ONLY when such a display is on the bench.
+	hasOLED := b.HasOLED()
+	hasTFT := b.HasTFT()
+	if hasOLED {
+		b.WithReadLock(func() {
+			if b.OLED == nil {
+				b.OLED = sim.NewSSD1306(0x3C)
 			}
-		}
+		})
 	} else if a.Sim.oledBmp != nil {
 		a.Sim.oledRGBA = nil
 		a.Sim.oledBmp = nil
 	}
-	if b.HasTFT() {
-		if b.TFT == nil {
-			b.TFT = sim.NewSPITFT(240, 240)
-		}
-		if b.TFT.Dirty || a.Sim.tftBmp == nil {
-			if a.Sim.tftBmp == nil {
-				a.Sim.tftBmp = ui.NewBitmap(b.TFT.Pixels).Pixelated()
-			} else {
-				a.Sim.tftBmp.Update(b.TFT.Pixels)
+	if hasTFT {
+		b.WithReadLock(func() {
+			if b.TFT == nil {
+				b.TFT = sim.NewSPITFT(240, 240)
 			}
-			b.TFT.Dirty = false
-		}
+		})
 	} else if a.Sim.tftBmp != nil {
 		a.Sim.tftBmp = nil
 	}
@@ -1357,93 +1365,153 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 
 	boardSVG := sim.BoardSVG(bd)
 
+	// Build static layer signature (everything that stays identical across 60 FPS simulation frames)
+	var staticKeyB strings.Builder
+	staticKeyB.WriteString(cacheKey)
+	fmt.Fprintf(&staticKeyB, "|z:%.3f|o:%.1f,%.1f|sel:%s|sw:%d|hw:%d", z, ox, oy, a.Sim.SelectedPart, a.Sim.SelectedWire, a.Sim.HoverWire)
+	for _, w := range d.Wires {
+		staticKeyB.WriteByte('|')
+		staticKeyB.WriteString(w.Color)
+	}
+	for _, inst := range d.Parts {
+		if col := inst.Props["color"]; col != "" {
+			staticKeyB.WriteByte('|')
+			staticKeyB.WriteString(inst.ID)
+			staticKeyB.WriteByte('=')
+			staticKeyB.WriteString(col)
+		}
+	}
+	staticKeyPrefix := staticKeyB.String()
+	reduceMotion := c.Preferences().ReduceMotion
+
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 		sx := func(wx float32) float32 { return r.X + ox + wx*z }
 		sy := func(wy float32) float32 { return r.Y + oy + wy*z }
 
-		// 1. Subtle zoomable/pannable engineering grid lines (~30 GPU draw calls instead of 450+ dot fills!)
-		gridCol := ui.RGBA(255, 255, 255, 0.045)
-		step := 32 * z
-		if step < 16 {
-			step = 16
+		// 1. Static GPU RenderTexture2D Layer (Retina-crisp):
+		// Bakes grid + Board PCB SVG + routed wires + static base component SVGs + part/pin labels
+		// ONCE whenever layout/zoom/pan/selection/size changes -> 1 GPU texture blit per 60 FPS frame!
+		scale := p.Scale()
+		if scale <= 0 {
+			scale = 1
 		}
-		startX := float32(math.Mod(float64(ox), float64(step)))
-		if startX < 0 {
-			startX += step
+		pw := int(math.Round(float64(r.W * scale)))
+		ph := int(math.Round(float64(r.H * scale)))
+		if pw > 4096 {
+			scale = 4096.0 / max(r.W, 1)
+			pw = 4096
+			ph = int(math.Round(float64(r.H * scale)))
 		}
-		startY := float32(math.Mod(float64(oy), float64(step)))
-		if startY < 0 {
-			startY += step
+		if ph > 4096 {
+			scale = 4096.0 / max(r.H, 1)
+			ph = 4096
+			pw = int(math.Round(float64(r.W * scale)))
 		}
-		for gx := r.X + startX; gx < r.X+r.W; gx += step {
-			p.Line(gx, r.Y, gx, r.Y+r.H, 1, gridCol)
-		}
-		for gy := r.Y + startY; gy < r.Y+r.H; gy += step {
-			p.Line(r.X, gy, r.X+r.W, gy, 1, gridCol)
-		}
-
-		bx := sx(0)
-		by := sy(0)
-
-		// 2. Render Exact Official Lioslab Vector PCB SVG (scaled cleanly by Zoom)
-		pcbRect := ui.Rect{X: bx, Y: by, W: bd.Width * z, H: bd.Height * z}
-		if boardSVG != nil {
-			p.Image(boardSVG, pcbRect, ui.Contain)
-		}
-
-		// Onboard LED_BUILTIN dynamic glow overlay
-		ledLit := b.BuiltInLEDBrightness()
-		if ledLit > 0.05 {
-			ledX := sx(bd.Width - 28)
-			ledY := sy(26)
-			p.Fill(ui.Rect{X: ledX - 6*z, Y: ledY - 6*z, W: 18 * z, H: 18 * z}, ui.RGBA(246, 229, 155, 0.45*ledLit), 9*z)
-			p.Fill(ui.Rect{X: ledX, Y: ledY, W: 6 * z, H: 6 * z}, ui.RGB(246, 229, 155), 3*z)
-		}
-
-		// 3. Live logic rings & interactive pin hover highlights over exact Lioslab SVG pads
-		for _, bp := range bd.Pins {
-			px, py := sx(bp.X), sy(bp.Y)
-			termID := "board." + bp.Name
-			hovered := a.Sim.HoverTerminal == termID || a.Sim.WiringFrom == termID
-			if hovered {
-				p.Fill(ui.Rect{X: px - 6*z, Y: py - 6*z, W: 12 * z, H: 12 * z}, ui.RGBA(97, 175, 239, 0.35), 6*z)
-				p.Stroke(ui.Rect{X: px - 5.5*z, Y: py - 5.5*z, W: 11 * z, H: 11 * z}, Colors.Accent, 5.5*z, 1.5)
-			} else if bp.Pad >= 0 && bp.Pad < len(b.PinSnap) && b.PinSnap[bp.Pad].Level == sim.LevelHigh {
-				p.Stroke(ui.Rect{X: px - 5.5*z, Y: py - 5.5*z, W: 11 * z, H: 11 * z}, Colors.Success, 5.5*z, 1.4)
+		staticKey := fmt.Sprintf("%s|sz:%dx%d@%.2f", staticKeyPrefix, pw, ph, scale)
+		if pw > 1 && ph > 1 && (a.Sim.staticCanvas == nil || a.Sim.staticCanvasKey != staticKey) {
+			if a.Sim.staticCanvas == nil {
+				a.Sim.staticCanvas = ui.NewCanvas(pw, ph)
+			} else if cw, ch := a.Sim.staticCanvas.Size(); cw != pw || ch != ph {
+				a.Sim.staticCanvas = ui.NewCanvas(pw, ph)
 			}
-		}
+			cs := z * scale
+			cox := ox * scale
+			coy := oy * scale
+			csx := func(wx float32) float32 { return cox + wx*cs }
+			csy := func(wy float32) float32 { return coy + wy*cs }
+			wPx := float32(pw)
+			hPx := float32(ph)
 
-		// 4. Draw Lioslab Obstacle-Aware Orthogonal Routed Wires (with selection/hover glow)
-		for idx, pts := range routedWires {
-			if len(pts) < 2 {
-				continue
-			}
-			w := d.Wires[idx]
-			wc := parseHexColor(w.Color, Colors.Success)
-			isSel := idx == a.Sim.SelectedWire
-			isHov := idx == a.Sim.HoverWire
-			if isSel || isHov {
-				glow := ui.RGBA(97, 175, 239, 0.45)
-				if isHov && !isSel {
-					glow = ui.RGBA(255, 255, 255, 0.25)
+			a.Sim.staticCanvas.Draw(p, func(cp *ui.Painter) {
+				// 1a. Engineering grid lines
+				gridCol := ui.RGBA(255, 255, 255, 0.045)
+				step := 32 * cs
+				if step < 16*scale {
+					step = 16 * scale
 				}
-				for i := 0; i < len(pts)-1; i++ {
-					p.Line(sx(pts[i].X), sy(pts[i].Y), sx(pts[i+1].X), sy(pts[i+1].Y), 6.0*z, glow)
+				startX := float32(math.Mod(float64(cox), float64(step)))
+				if startX < 0 {
+					startX += step
 				}
-			}
-			for i := 0; i < len(pts)-1; i++ {
-				p.Line(sx(pts[i].X), sy(pts[i].Y), sx(pts[i+1].X), sy(pts[i+1].Y), 3.6*z, ui.RGBA(12, 15, 20, 0.7))
-			}
-			for i := 0; i < len(pts)-1; i++ {
-				p.Line(sx(pts[i].X), sy(pts[i].Y), sx(pts[i+1].X), sy(pts[i+1].Y), 2.2*z, wc)
-			}
-			p0, pn := pts[0], pts[len(pts)-1]
-			dotR := 3 * z
-			p.Fill(ui.Rect{X: sx(p0.X) - dotR, Y: sy(p0.Y) - dotR, W: dotR * 2, H: dotR * 2}, wc, dotR)
-			p.Fill(ui.Rect{X: sx(pn.X) - dotR, Y: sy(pn.Y) - dotR, W: dotR * 2, H: dotR * 2}, wc, dotR)
+				startY := float32(math.Mod(float64(coy), float64(step)))
+				if startY < 0 {
+					startY += step
+				}
+				for gx := startX; gx < wPx; gx += step {
+					cp.Line(gx, 0, gx, hPx, scale, gridCol)
+				}
+				for gy := startY; gy < hPx; gy += step {
+					cp.Line(0, gy, wPx, gy, scale, gridCol)
+				}
+
+				// 1b. Official Lioslab Vector PCB SVG
+				if boardSVG != nil {
+					cp.Image(boardSVG, ui.Rect{X: csx(0), Y: csy(0), W: bd.Width * cs, H: bd.Height * cs}, ui.Contain)
+				}
+
+				// 1c. Obstacle-Aware Orthogonal Routed Wires (with selection/hover glow)
+				for idx, pts := range routedWires {
+					if len(pts) < 2 || idx >= len(d.Wires) {
+						continue
+					}
+					w := d.Wires[idx]
+					wc := parseHexColor(w.Color, Colors.Success)
+					isSel := idx == a.Sim.SelectedWire
+					isHov := idx == a.Sim.HoverWire
+					if isSel || isHov {
+						glow := ui.RGBA(97, 175, 239, 0.45)
+						if isHov && !isSel {
+							glow = ui.RGBA(255, 255, 255, 0.25)
+						}
+						for i := 0; i < len(pts)-1; i++ {
+							cp.Line(csx(pts[i].X), csy(pts[i].Y), csx(pts[i+1].X), csy(pts[i+1].Y), 6.0*cs, glow)
+						}
+					}
+					for i := 0; i < len(pts)-1; i++ {
+						cp.Line(csx(pts[i].X), csy(pts[i].Y), csx(pts[i+1].X), csy(pts[i+1].Y), 3.6*cs, ui.RGBA(12, 15, 20, 0.7))
+					}
+					for i := 0; i < len(pts)-1; i++ {
+						cp.Line(csx(pts[i].X), csy(pts[i].Y), csx(pts[i+1].X), csy(pts[i+1].Y), 2.2*cs, wc)
+					}
+					p0, pn := pts[0], pts[len(pts)-1]
+					dotR := 3 * cs
+					cp.Fill(ui.Rect{X: csx(p0.X) - dotR, Y: csy(p0.Y) - dotR, W: dotR * 2, H: dotR * 2}, wc, dotR)
+					cp.Fill(ui.Rect{X: csx(pn.X) - dotR, Y: csy(pn.Y) - dotR, W: dotR * 2, H: dotR * 2}, wc, dotR)
+				}
+
+				// 1d. Static Component Base SVGs, selection rings, part ID labels & pin name labels
+				for _, inst := range d.Parts {
+					spec, ok := sim.PartSpecByType(inst.Type)
+					if !ok {
+						continue
+					}
+					cr := ui.Rect{X: csx(inst.X), Y: csy(inst.Y), W: spec.Width * cs, H: spec.Height * cs}
+					if layer := sim.PartAnimatedLayers(inst.Type); layer != nil && layer.BaseSVG != nil && layer.MovingSVG != nil {
+						cp.Image(layer.BaseSVG, cr, ui.Contain)
+					} else {
+						partSVG := sim.PartSVG(inst.Type, inst.Props["color"])
+						cp.Image(partSVG, cr, ui.Contain)
+					}
+					if inst.ID == a.Sim.SelectedPart {
+						cp.Stroke(ui.Rect{X: cr.X - 2*scale, Y: cr.Y - 2*scale, W: cr.W + 4*scale, H: cr.H + 4*scale}, Colors.Accent, 7*scale, 1.4*scale)
+					}
+					cp.Text(cr.X+2*scale, cr.Y-11*cs, inst.ID, max(7.5, 9*z)*scale, Colors.TextMuted)
+					for _, pp := range spec.Pins {
+						px, py := csx(inst.X+pp.X), csy(inst.Y+pp.Y)
+						cp.Text(px-6*cs, py-14*cs, pp.Name, max(7, 8*z)*scale, ui.RGBA(230, 236, 244, 0.85))
+					}
+				}
+			})
+			a.Sim.staticCanvasKey = staticKey
 		}
 
-		// 5. Render Placed 2D Components using Real Lioslab Vector SVGs + Native MyGo GPU Animations!
+		if a.Sim.staticCanvas != nil {
+			p.Image(a.Sim.staticCanvas.Bitmap(), r, ui.FillBox)
+		}
+
+		// 2. Dynamic 60 FPS GPU Overlay Pass (race-free under Bench read lock):
+		// Paints ONLY live changing state (onboard LED, HIGH pin rings, rotating/sliding SVG layers,
+		// glowing LEDs/7-seg/OLED/TFT/motors/relays/sensors) with zero IDE view rebuilds!
 		now := p.Now()
 		var dt float32
 		if !a.Sim.lastAnimTime.IsZero() {
@@ -1460,6 +1528,10 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		}
 		needsAnim := false
 		lerpAngle := func(id string, target float32) float32 {
+			if reduceMotion {
+				a.Sim.animState[id] = target
+				return target
+			}
 			cur, ok := a.Sim.animState[id]
 			if !ok {
 				a.Sim.animState[id] = target
@@ -1470,7 +1542,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				a.Sim.animState[id] = target
 				return target
 			}
-			step := diff * min(1.0, dt*16.0)
+			step := diff * min(1.0, dt*18.0)
 			if dt == 0 {
 				step = diff * 0.25
 			}
@@ -1480,244 +1552,285 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			return cur
 		}
 
-		for _, inst := range d.Parts {
-			spec, ok := sim.PartSpecByType(inst.Type)
-			if !ok {
-				continue
-			}
-			cr := ui.Rect{X: sx(inst.X), Y: sy(inst.Y), W: spec.Width * z, H: spec.Height * z}
-
-			// If this component has a split Lioslab vector animation layer (motor rotor, servo horn,
-			// stepper/A4988 shaft, pot mark, slide-switch knob), animate it natively with MyGo GPU Transform!
-			if layer := sim.PartAnimatedLayers(inst.Type); layer != nil && layer.BaseSVG != nil && layer.MovingSVG != nil {
-				p.Image(layer.BaseSVG, cr, ui.Contain)
-				mRect := cr
-				if layer.MovingRect[2] > 0 && layer.MovingRect[3] > 0 {
-					mRect = ui.Rect{
-						X: cr.X + layer.MovingRect[0]*z,
-						Y: cr.Y + layer.MovingRect[1]*z,
-						W: layer.MovingRect[2] * z,
-						H: layer.MovingRect[3] * z,
-					}
-				}
-				pivX := cr.X + layer.PivotX*z
-				pivY := cr.Y + layer.PivotY*z
-
-				switch inst.Type {
-				case "motor":
-					ang := a.Sim.animState[inst.ID]
-					if inst.Speed != 0 {
-						// Smooth rotation driven directly by the unified 20 Hz sim tick (zero double-redraw!)
-						ang += inst.Speed * 420.0 * dt
-						for ang >= 360 {
-							ang -= 360
-						}
-						for ang < 0 {
-							ang += 360
-						}
-						a.Sim.animState[inst.ID] = ang
-						if !a.Sim.Running {
-							needsAnim = true
-						}
-					}
-					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
-						p.Image(layer.MovingSVG, mRect, ui.Contain)
-					})
-				case "servo":
-					ang := lerpAngle(inst.ID, inst.Value-90.0)
-					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
-						p.Image(layer.MovingSVG, mRect, ui.Contain)
-					})
-				case "stepper", "a4988":
-					ang := lerpAngle(inst.ID, inst.Value)
-					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
-						p.Image(layer.MovingSVG, mRect, ui.Contain)
-					})
-				case "potentiometer":
-					ang := lerpAngle(inst.ID, -135.0+inst.Value/100.0*270.0)
-					p.Transform(ui.Rotation(ang), pivX, pivY, func() {
-						p.Image(layer.MovingSVG, mRect, ui.Contain)
-					})
-				case "slide-switch":
-					targetX := float32(0)
-					if inst.Pressed {
-						targetX = 7.7
-					}
-					dx := lerpAngle(inst.ID, targetX)
-					p.Transform(ui.Translation(dx*z, 0), cr.X, cr.Y, func() {
-						p.Image(layer.MovingSVG, mRect, ui.Contain)
-					})
-				}
-			} else {
-				partSVG := sim.PartSVG(inst.Type, inst.Props["color"])
-				p.Image(partSVG, cr, ui.Contain)
-			}
-
-			if inst.ID == a.Sim.SelectedPart {
-				p.Stroke(ui.Rect{X: cr.X - 2, Y: cr.Y - 2, W: cr.W + 4, H: cr.H + 4}, Colors.Accent, 7, 1.4)
-			} else if inst.Warning != "" {
-				p.Stroke(ui.Rect{X: cr.X - 2, Y: cr.Y - 2, W: cr.W + 4, H: cr.H + 4}, Colors.Danger, 7, 1.5)
-			}
-			p.Text(cr.X+2, cr.Y-11*z, inst.ID, max(7.5, 9*z), Colors.TextMuted)
-
-			// Dynamic simulation state overlays on top of real vector SVG (exact SVG coordinates, scaled by z)
-			switch inst.Type {
-			case "led":
-				if inst.Brightness > 0.04 {
-					ledCol := ledColorForProp(inst.Props["color"])
-					cx, cy := cr.X+cr.W/2, cr.Y+24*z
-					p.Fill(ui.Rect{X: cx - 18*z, Y: cy - 18*z, W: 36 * z, H: 36 * z}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.35*inst.Brightness), 18*z)
-					p.Fill(ui.Rect{X: cx - 10*z, Y: cy - 10*z, W: 20 * z, H: 20 * z}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.85*inst.Brightness), 10*z)
-				}
-			case "rgb-led":
-				if inst.Brightness > 0.04 {
-					rCol := uint8(min(255, int(inst.R*255)))
-					gCol := uint8(min(255, int(inst.G*255)))
-					bCol := uint8(min(255, int(inst.B*255)))
-					cx, cy := cr.X+cr.W/2, cr.Y+24*z
-					p.Fill(ui.Rect{X: cx - 20*z, Y: cy - 20*z, W: 40 * z, H: 40 * z}, ui.RGBA(rCol, gCol, bCol, 0.38*inst.Brightness), 20*z)
-					p.Fill(ui.Rect{X: cx - 11*z, Y: cy - 11*z, W: 22 * z, H: 22 * z}, ui.RGBA(rCol, gCol, bCol, 0.88*inst.Brightness), 11*z)
-				}
-			case "traffic-light":
-				// Exact SVG lamp centers: R=(42,27), Y=(42,75), G=(42,123), r=15.7
-				cx := cr.X + 42*z
-				lamps := []struct {
-					y   float32
-					val float32
-					col ui.Color
-				}{
-					{cr.Y + 27*z, inst.R, ui.RGB(255, 59, 48)},
-					{cr.Y + 75*z, inst.B, ui.RGB(255, 204, 0)},
-					{cr.Y + 123*z, inst.G, ui.RGB(52, 199, 89)},
-				}
-				for _, lm := range lamps {
-					if lm.val > 0.05 {
-						p.Fill(ui.Rect{X: cx - 20*z, Y: lm.y - 20*z, W: 40 * z, H: 40 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.35), 20*z)
-						p.Fill(ui.Rect{X: cx - 15.5*z, Y: lm.y - 15.5*z, W: 31 * z, H: 31 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.90), 15.5*z)
-					}
-				}
-			case "led-bar":
-				// Exact SVG bars: x = 7 + i*10, y = 10, w = 6, h = 20
-				for i := 0; i < 10; i++ {
-					if (inst.SegMask & (1 << uint(i))) != 0 {
-						bx := cr.X + (7+float32(i)*10)*z
-						col := ui.RGB(255, 59, 48)
-						p.Fill(ui.Rect{X: bx, Y: cr.Y + 10*z, W: 6 * z, H: 20 * z}, col, 1*z)
-					}
-				}
-			case "seven-segment":
-				// Exact SVG transform translate(13 14.5) scale(.9 .86)
-				segCol := ui.RGB(248, 68, 68)
-				sx0, sy0 := cr.X+13*z, cr.Y+14.5*z
-				sw, sh, st := 28.8*z, 25.8*z, 3.8*z
-				if (inst.SegMask & (1 << 0)) != 0 { // A
-					p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0, W: sw - 8*z, H: st}, segCol, 1.5*z)
-				}
-				if (inst.SegMask & (1 << 1)) != 0 { // B
-					p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
-				}
-				if (inst.SegMask & (1 << 2)) != 0 { // C
-					p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + sh + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
-				}
-				if (inst.SegMask & (1 << 3)) != 0 { // D
-					p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0 + 2*sh - st, W: sw - 8*z, H: st}, segCol, 1.5*z)
-				}
-				if (inst.SegMask & (1 << 4)) != 0 { // E
-					p.Fill(ui.Rect{X: sx0 + 2*z, Y: sy0 + sh + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
-				}
-				if (inst.SegMask & (1 << 5)) != 0 { // F
-					p.Fill(ui.Rect{X: sx0 + 2*z, Y: sy0 + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
-				}
-				if (inst.SegMask & (1 << 6)) != 0 { // G
-					p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0 + sh - st/2, W: sw - 8*z, H: st}, segCol, 1.5*z)
-				}
-				if (inst.SegMask & (1 << 7)) != 0 { // DP
-					p.Fill(ui.Rect{X: sx0 + 31.5*z, Y: sy0 + 48*z, W: 5 * z, H: 5 * z}, segCol, 2.5*z)
-				}
-			case "stepper":
-				// Glow the 4 exact ULN2003AN coil LEDs A/B/C/D at (119, 34/52/70/88)
-				ledYs := [4]float32{34, 52, 70, 88}
-				for i, ly := range ledYs {
-					if (inst.SegMask & (1 << uint(i))) != 0 {
-						p.Fill(ui.Rect{X: cr.X + (119-5.5)*z, Y: cr.Y + (ly-5.5)*z, W: 11 * z, H: 11 * z}, ui.RGBA(239, 68, 68, 0.9), 5.5*z)
-					}
-				}
-			case "relay":
-				ledCol := Colors.Danger
-				lbl := "NC"
-				if inst.Pressed {
-					ledCol = Colors.Success
-					lbl = "NO"
-				}
-				p.Fill(ui.Rect{X: cr.X + 28*z, Y: cr.Y + 10*z, W: 8 * z, H: 8 * z}, ledCol, 4*z)
-				p.Text(cr.X+40*z, cr.Y+9*z, lbl, max(7.5, 8.5*z), ledCol)
-			case "button":
-				if inst.Pressed {
-					p.Fill(ui.Rect{X: cr.X + 8.4*z, Y: cr.Y + 8.4*z, W: 13.2 * z, H: 13.2 * z}, ui.RGBA(229, 192, 123, 0.8), 6.6*z)
-				}
-			case "pir", "touch", "obstacle", "tilt", "dip-switch":
-				if inst.Pressed {
-					p.Stroke(ui.Rect{X: cr.X + 2*z, Y: cr.Y + 2*z, W: cr.W - 4*z, H: cr.H - 4*z}, Colors.Success, 6*z, 2*z)
-					p.Text(cr.X+6*z, cr.Y+6*z, "ACTIVE", max(7.5, 8.5*z), Colors.Success)
-				}
-			case "ssd1306", "sh1106":
-				if a.Sim.oledBmp != nil {
-					p.Image(a.Sim.oledBmp, ui.Rect{X: cr.X + 8*z, Y: cr.Y + 22*z, W: (spec.Width - 16) * z, H: (spec.Height - 40) * z}, ui.Contain)
-				}
-			case "st7789", "st7789-320", "ili9341", "ili9341-touch", "st7735":
-				if a.Sim.tftBmp != nil {
-					p.Image(a.Sim.tftBmp, ui.Rect{X: cr.X + 10*z, Y: cr.Y + 20*z, W: (spec.Width - 20) * z, H: (spec.Height - 40) * z}, ui.Contain)
-				}
-			case "buzzer":
-				if inst.ActiveHz > 0 {
-					p.Stroke(ui.Rect{X: cr.X + 4*z, Y: cr.Y + 4*z, W: cr.W - 8*z, H: cr.H - 8*z}, Colors.Warning, 22*z, 1.8)
-				}
-			case "logic-probe":
-				lbl, col := "Z", Colors.TextMuted
-				if inst.ProbeLevel == sim.LevelHigh {
-					lbl, col = "HIGH", Colors.Success
-				} else if inst.ProbeLevel == sim.LevelLow {
-					lbl, col = "LOW", Colors.Accent
-				}
-				p.Text(cr.X+12*z, cr.Y+14*z, lbl, max(8, 10*z), col)
-			case "multimeter":
-				p.Text(cr.X+12*z, cr.Y+20*z, fmt.Sprintf("%.2fV", float64(inst.ProbeMV)/1000.0), max(8, 10.5*z), Colors.Success)
-			case "hc-sr04", "hcsr04":
-				p.Text(cr.X+28*z, cr.Y+42*z, fmt.Sprintf("%.0fcm", inst.Value), max(7.5, 9*z), Colors.Warning)
-			case "dht22", "dht11":
-				p.Text(cr.X+12*z, cr.Y+42*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), ui.RGB(28, 34, 44))
-			case "bme280", "bmp280":
-				p.Text(cr.X+8*z, cr.Y+26*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), Colors.Warning)
-			case "lcd1602", "lcd1602-i2c", "lcd2004-i2c":
-				p.Text(cr.X+18*z, cr.Y+28*z, inst.Props["line1"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
-				p.Text(cr.X+18*z, cr.Y+42*z, inst.Props["line2"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
-			case "ws2812", "neopixel", "neoring", "neomatrix":
-				if inst.Brightness > 0.05 {
-					palette := []ui.Color{Colors.Danger, Colors.Warning, Colors.Success, Colors.Accent, Colors.Purple}
-					for i := 0; i < 8; i++ {
-						p.Fill(ui.Rect{X: cr.X + (12+float32(i)*16)*z, Y: cr.Y + 16*z, W: 9 * z, H: 9 * z}, palette[i%len(palette)], 4.5*z)
-					}
+		b.WithReadLock(func() {
+			// Refresh OLED/TFT GPU bitmaps lazily ONLY when pixels changed
+			if hasOLED && b.OLED != nil && (b.OLED.Dirty || a.Sim.oledBmp == nil) {
+				a.Sim.oledRGBA = b.OLED.RenderRGBA(a.Sim.oledRGBA)
+				if a.Sim.oledBmp == nil {
+					a.Sim.oledBmp = ui.NewBitmap(a.Sim.oledRGBA).Pixelated()
+				} else {
+					a.Sim.oledBmp.Update(a.Sim.oledRGBA)
 				}
 			}
+			if hasTFT && b.TFT != nil && (b.TFT.Dirty || a.Sim.tftBmp == nil) {
+				if a.Sim.tftBmp == nil {
+					a.Sim.tftBmp = ui.NewBitmap(b.TFT.Pixels).Pixelated()
+				} else {
+					a.Sim.tftBmp.Update(b.TFT.Pixels)
+				}
+				b.TFT.Dirty = false
+			}
 
-			// Component pin hover highlights
-			for _, pp := range spec.Pins {
-				px, py := sx(inst.X+pp.X), sy(inst.Y+pp.Y)
-				termID := inst.ID + "." + pp.Name
-				if a.Sim.HoverTerminal == termID || a.Sim.WiringFrom == termID {
+			// 2a. Onboard LED_BUILTIN dynamic glow overlay
+			ledLit := b.BuiltInLEDBrightnessLocked()
+			if ledLit > 0.05 {
+				ledX := sx(bd.Width - 28)
+				ledY := sy(26)
+				p.Fill(ui.Rect{X: ledX - 6*z, Y: ledY - 6*z, W: 18 * z, H: 18 * z}, ui.RGBA(246, 229, 155, 0.45*ledLit), 9*z)
+				p.Fill(ui.Rect{X: ledX, Y: ledY, W: 6 * z, H: 6 * z}, ui.RGB(246, 229, 155), 3*z)
+			}
+
+			// 2b. Live logic rings & interactive pin hover highlights over exact Lioslab SVG pads
+			for _, bp := range bd.Pins {
+				px, py := sx(bp.X), sy(bp.Y)
+				termID := "board." + bp.Name
+				hovered := a.Sim.HoverTerminal == termID || a.Sim.WiringFrom == termID
+				if hovered {
 					p.Fill(ui.Rect{X: px - 6*z, Y: py - 6*z, W: 12 * z, H: 12 * z}, ui.RGBA(97, 175, 239, 0.35), 6*z)
 					p.Stroke(ui.Rect{X: px - 5.5*z, Y: py - 5.5*z, W: 11 * z, H: 11 * z}, Colors.Accent, 5.5*z, 1.5)
+				} else if bp.Pad >= 0 && bp.Pad < len(b.PinSnap) && b.PinSnap[bp.Pad].Level == sim.LevelHigh {
+					p.Stroke(ui.Rect{X: px - 5.5*z, Y: py - 5.5*z, W: 11 * z, H: 11 * z}, Colors.Success, 5.5*z, 1.4)
 				}
-				p.Text(px-6*z, py-14*z, pp.Name, max(7, 8*z), ui.RGBA(230, 236, 244, 0.85))
 			}
+
+			// 2c. Animated SVG moving layers + live dynamic simulation overlays
+			for _, inst := range d.Parts {
+				spec, ok := sim.PartSpecByType(inst.Type)
+				if !ok {
+					continue
+				}
+				cr := ui.Rect{X: sx(inst.X), Y: sy(inst.Y), W: spec.Width * z, H: spec.Height * z}
+
+				if layer := sim.PartAnimatedLayers(inst.Type); layer != nil && layer.BaseSVG != nil && layer.MovingSVG != nil {
+					mRect := cr
+					if layer.MovingRect[2] > 0 && layer.MovingRect[3] > 0 {
+						mRect = ui.Rect{
+							X: cr.X + layer.MovingRect[0]*z,
+							Y: cr.Y + layer.MovingRect[1]*z,
+							W: layer.MovingRect[2] * z,
+							H: layer.MovingRect[3] * z,
+						}
+					}
+					pivX := cr.X + layer.PivotX*z
+					pivY := cr.Y + layer.PivotY*z
+
+					switch inst.Type {
+					case "motor":
+						ang := a.Sim.animState[inst.ID]
+						if inst.Speed != 0 {
+							ang += inst.Speed * 420.0 * dt
+							for ang >= 360 {
+								ang -= 360
+							}
+							for ang < 0 {
+								ang += 360
+							}
+							a.Sim.animState[inst.ID] = ang
+							needsAnim = true
+						}
+						p.Transform(ui.Rotation(ang), pivX, pivY, func() {
+							p.Image(layer.MovingSVG, mRect, ui.Contain)
+						})
+					case "servo":
+						ang := lerpAngle(inst.ID, inst.Value-90.0)
+						p.Transform(ui.Rotation(ang), pivX, pivY, func() {
+							p.Image(layer.MovingSVG, mRect, ui.Contain)
+						})
+					case "stepper", "a4988":
+						ang := lerpAngle(inst.ID, inst.Value)
+						p.Transform(ui.Rotation(ang), pivX, pivY, func() {
+							p.Image(layer.MovingSVG, mRect, ui.Contain)
+						})
+					case "potentiometer":
+						ang := lerpAngle(inst.ID, -135.0+inst.Value/100.0*270.0)
+						p.Transform(ui.Rotation(ang), pivX, pivY, func() {
+							p.Image(layer.MovingSVG, mRect, ui.Contain)
+						})
+					case "slide-switch":
+						targetX := float32(0)
+						if inst.Pressed {
+							targetX = 7.7
+						}
+						dx := lerpAngle(inst.ID, targetX)
+						p.Transform(ui.Translation(dx*z, 0), cr.X, cr.Y, func() {
+							p.Image(layer.MovingSVG, mRect, ui.Contain)
+						})
+					}
+				}
+
+				if inst.ID != a.Sim.SelectedPart && inst.Warning != "" {
+					p.Stroke(ui.Rect{X: cr.X - 2, Y: cr.Y - 2, W: cr.W + 4, H: cr.H + 4}, Colors.Danger, 7, 1.5)
+				}
+
+				// Dynamic simulation state overlays on top of static SVG (exact SVG coordinates, scaled by z)
+				switch inst.Type {
+				case "led":
+					if inst.Brightness > 0.04 {
+						ledCol := ledColorForProp(inst.Props["color"])
+						cx, cy := cr.X+cr.W/2, cr.Y+24*z
+						p.Fill(ui.Rect{X: cx - 18*z, Y: cy - 18*z, W: 36 * z, H: 36 * z}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.35*inst.Brightness), 18*z)
+						p.Fill(ui.Rect{X: cx - 10*z, Y: cy - 10*z, W: 20 * z, H: 20 * z}, ui.RGBA(ledCol.R, ledCol.G, ledCol.B, 0.85*inst.Brightness), 10*z)
+					}
+				case "rgb-led":
+					if inst.Brightness > 0.04 {
+						rCol := uint8(min(255, int(inst.R*255)))
+						gCol := uint8(min(255, int(inst.G*255)))
+						bCol := uint8(min(255, int(inst.B*255)))
+						cx, cy := cr.X+cr.W/2, cr.Y+24*z
+						p.Fill(ui.Rect{X: cx - 20*z, Y: cy - 20*z, W: 40 * z, H: 40 * z}, ui.RGBA(rCol, gCol, bCol, 0.38*inst.Brightness), 20*z)
+						p.Fill(ui.Rect{X: cx - 11*z, Y: cy - 11*z, W: 22 * z, H: 22 * z}, ui.RGBA(rCol, gCol, bCol, 0.88*inst.Brightness), 11*z)
+					}
+				case "traffic-light":
+					// Exact SVG lamp centers: R=(42,27), Y=(42,75), G=(42,123), r=15.7
+					cx := cr.X + 42*z
+					lamps := []struct {
+						y   float32
+						val float32
+						col ui.Color
+					}{
+						{cr.Y + 27*z, inst.R, ui.RGB(255, 59, 48)},
+						{cr.Y + 75*z, inst.B, ui.RGB(255, 204, 0)},
+						{cr.Y + 123*z, inst.G, ui.RGB(52, 199, 89)},
+					}
+					for _, lm := range lamps {
+						if lm.val > 0.05 {
+							p.Fill(ui.Rect{X: cx - 20*z, Y: lm.y - 20*z, W: 40 * z, H: 40 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.35), 20*z)
+							p.Fill(ui.Rect{X: cx - 15.5*z, Y: lm.y - 15.5*z, W: 31 * z, H: 31 * z}, ui.RGBA(lm.col.R, lm.col.G, lm.col.B, 0.90), 15.5*z)
+						}
+					}
+				case "led-bar":
+					// Exact SVG bars: x = 7 + i*10, y = 10, w = 6, h = 20
+					for i := 0; i < 10; i++ {
+						if (inst.SegMask & (1 << uint(i))) != 0 {
+							bx := cr.X + (7+float32(i)*10)*z
+							col := ui.RGB(255, 59, 48)
+							p.Fill(ui.Rect{X: bx, Y: cr.Y + 10*z, W: 6 * z, H: 20 * z}, col, 1*z)
+						}
+					}
+				case "seven-segment":
+					// Exact SVG transform translate(13 14.5) scale(.9 .86)
+					segCol := ui.RGB(248, 68, 68)
+					sx0, sy0 := cr.X+13*z, cr.Y+14.5*z
+					sw, sh, st := 28.8*z, 25.8*z, 3.8*z
+					if (inst.SegMask & (1 << 0)) != 0 { // A
+						p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0, W: sw - 8*z, H: st}, segCol, 1.5*z)
+					}
+					if (inst.SegMask & (1 << 1)) != 0 { // B
+						p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
+					}
+					if (inst.SegMask & (1 << 2)) != 0 { // C
+						p.Fill(ui.Rect{X: sx0 + sw - st, Y: sy0 + sh + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
+					}
+					if (inst.SegMask & (1 << 3)) != 0 { // D
+						p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0 + 2*sh - st, W: sw - 8*z, H: st}, segCol, 1.5*z)
+					}
+					if (inst.SegMask & (1 << 4)) != 0 { // E
+						p.Fill(ui.Rect{X: sx0 + 2*z, Y: sy0 + sh + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
+					}
+					if (inst.SegMask & (1 << 5)) != 0 { // F
+						p.Fill(ui.Rect{X: sx0 + 2*z, Y: sy0 + 2*z, W: st, H: sh - 3*z}, segCol, 1.5*z)
+					}
+					if (inst.SegMask & (1 << 6)) != 0 { // G
+						p.Fill(ui.Rect{X: sx0 + 4*z, Y: sy0 + sh - st/2, W: sw - 8*z, H: st}, segCol, 1.5*z)
+					}
+					if (inst.SegMask & (1 << 7)) != 0 { // DP
+						p.Fill(ui.Rect{X: sx0 + 31.5*z, Y: sy0 + 48*z, W: 5 * z, H: 5 * z}, segCol, 2.5*z)
+					}
+				case "stepper":
+					// Glow the 4 exact ULN2003AN coil LEDs A/B/C/D at (119, 34/52/70/88)
+					ledYs := [4]float32{34, 52, 70, 88}
+					for i, ly := range ledYs {
+						if (inst.SegMask & (1 << uint(i))) != 0 {
+							p.Fill(ui.Rect{X: cr.X + (119-5.5)*z, Y: cr.Y + (ly-5.5)*z, W: 11 * z, H: 11 * z}, ui.RGBA(239, 68, 68, 0.9), 5.5*z)
+						}
+					}
+				case "relay":
+					ledCol := Colors.Danger
+					lbl := "NC"
+					if inst.Pressed {
+						ledCol = Colors.Success
+						lbl = "NO"
+					}
+					p.Fill(ui.Rect{X: cr.X + 28*z, Y: cr.Y + 10*z, W: 8 * z, H: 8 * z}, ledCol, 4*z)
+					p.Text(cr.X+40*z, cr.Y+9*z, lbl, max(7.5, 8.5*z), ledCol)
+				case "button":
+					if inst.Pressed {
+						p.Fill(ui.Rect{X: cr.X + 8.4*z, Y: cr.Y + 8.4*z, W: 13.2 * z, H: 13.2 * z}, ui.RGBA(229, 192, 123, 0.8), 6.6*z)
+					}
+				case "pir", "touch", "obstacle", "tilt", "dip-switch":
+					if inst.Pressed {
+						p.Stroke(ui.Rect{X: cr.X + 2*z, Y: cr.Y + 2*z, W: cr.W - 4*z, H: cr.H - 4*z}, Colors.Success, 6*z, 2*z)
+						p.Text(cr.X+6*z, cr.Y+6*z, "ACTIVE", max(7.5, 8.5*z), Colors.Success)
+					}
+				case "ssd1306", "sh1106":
+					if a.Sim.oledBmp != nil {
+						p.Image(a.Sim.oledBmp, ui.Rect{X: cr.X + 8*z, Y: cr.Y + 22*z, W: (spec.Width - 16) * z, H: (spec.Height - 40) * z}, ui.Contain)
+					}
+				case "st7789", "st7789-320", "ili9341", "ili9341-touch", "st7735":
+					if a.Sim.tftBmp != nil {
+						p.Image(a.Sim.tftBmp, ui.Rect{X: cr.X + 10*z, Y: cr.Y + 20*z, W: (spec.Width - 20) * z, H: (spec.Height - 40) * z}, ui.Contain)
+					}
+				case "buzzer":
+					if inst.ActiveHz > 0 {
+						p.Stroke(ui.Rect{X: cr.X + 4*z, Y: cr.Y + 4*z, W: cr.W - 8*z, H: cr.H - 8*z}, Colors.Warning, 22*z, 1.8)
+					}
+				case "logic-probe":
+					lbl, col := "Z", Colors.TextMuted
+					if inst.ProbeLevel == sim.LevelHigh {
+						lbl, col = "HIGH", Colors.Success
+					} else if inst.ProbeLevel == sim.LevelLow {
+						lbl, col = "LOW", Colors.Accent
+					}
+					p.Text(cr.X+12*z, cr.Y+14*z, lbl, max(8, 10*z), col)
+				case "multimeter":
+					p.Text(cr.X+12*z, cr.Y+20*z, fmt.Sprintf("%.2fV", float64(inst.ProbeMV)/1000.0), max(8, 10.5*z), Colors.Success)
+				case "hc-sr04", "hcsr04":
+					p.Text(cr.X+28*z, cr.Y+42*z, fmt.Sprintf("%.0fcm", inst.Value), max(7.5, 9*z), Colors.Warning)
+				case "dht22", "dht11":
+					p.Text(cr.X+12*z, cr.Y+42*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), ui.RGB(28, 34, 44))
+				case "bme280", "bmp280":
+					p.Text(cr.X+8*z, cr.Y+26*z, fmt.Sprintf("%.1f°C", inst.Value), max(7.5, 9*z), Colors.Warning)
+				case "lcd1602", "lcd1602-i2c", "lcd2004-i2c":
+					p.Text(cr.X+18*z, cr.Y+28*z, inst.Props["line1"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
+					p.Text(cr.X+18*z, cr.Y+42*z, inst.Props["line2"], max(7.5, 9.5*z), ui.RGB(18, 36, 16))
+				case "ws2812", "neopixel", "neoring", "neomatrix":
+					if inst.Brightness > 0.05 {
+						palette := []ui.Color{Colors.Danger, Colors.Warning, Colors.Success, Colors.Accent, Colors.Purple}
+						for i := 0; i < 8; i++ {
+							p.Fill(ui.Rect{X: cr.X + (12+float32(i)*16)*z, Y: cr.Y + 16*z, W: 9 * z, H: 9 * z}, palette[i%len(palette)], 4.5*z)
+						}
+					}
+				}
+
+				// Component pin hover highlights
+				for _, pp := range spec.Pins {
+					px, py := sx(inst.X+pp.X), sy(inst.Y+pp.Y)
+					termID := inst.ID + "." + pp.Name
+					if a.Sim.HoverTerminal == termID || a.Sim.WiringFrom == termID {
+						p.Fill(ui.Rect{X: px - 6*z, Y: py - 6*z, W: 12 * z, H: 12 * z}, ui.RGBA(97, 175, 239, 0.35), 6*z)
+						p.Stroke(ui.Rect{X: px - 5.5*z, Y: py - 5.5*z, W: 11 * z, H: 11 * z}, Colors.Accent, 5.5*z, 1.5)
+					}
+				}
+			}
+		})
+
+		// 3. True 60 FPS GPU Paint-Only Fast Path (MyGo paintPart):
+		// Repaints ONLY this canvas & logic strip without rebuilding app.View(c) or touching Editor/Sidebar!
+		if a.Sim.Running || needsAnim {
+			p.AnimationFrameRate(60)
 		}
 
-		if needsAnim {
-			// Cap GPU vector animation redraws to 30 FPS (cuts CPU/GPU draw churn 4x vs 120Hz ProMotion!)
-			p.AnimationFrameRate(30)
+		// 4. Subtle live 60 FPS virtual time HUD pill while running
+		if a.Sim.Running && r.W > 180 {
+			hudW := float32(128)
+			hudRect := ui.Rect{X: r.X + r.W - hudW - 10, Y: r.Y + 8, W: hudW, H: 20}
+			p.Fill(hudRect, ui.RGBA(18, 21, 27, 0.78), 5)
+			p.Stroke(hudRect, ui.RGBA(255, 255, 255, 0.08), 5, 1)
+			p.Fill(ui.Rect{X: hudRect.X + 7, Y: hudRect.Y + 7, W: 6, H: 6}, Colors.Success, 3)
+			p.Text(hudRect.X+18, hudRect.Y+4.5, fmt.Sprintf("%.1f ms · 60Hz", a.Sim.virtualTimeUs()/1000.0), 9.5, Colors.Text)
 		}
 
-		// 6. Live routed rubber-band wire preview while wiring pin-to-pin!
+		// 5. Live routed rubber-band wire preview while wiring pin-to-pin!
 		if a.Sim.WiringFrom != "" {
 			if sp, sSide, ok := worldTerm(a.Sim.WiringFrom); ok && a.Sim.MouseInside {
 				previewPts := sim.RouteWire(sp, sSide, sim.Pt{X: a.Sim.MouseX, Y: a.Sim.MouseY}, "left", nil, nil)
@@ -1779,59 +1892,64 @@ func (a *App) renderSimLogicStrip(c *ui.Context, b *sim.Bench) {
 		BorderWidth(1, 0, 0, 0).BorderColor(Colors.Border).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			p.Text(r.X+8, r.Y+4, "LOGIC ANALYZER", 8.5, Colors.TextDim)
-			pins := b.WatchedPins
-			if len(pins) > 3 {
-				pins = pins[:3]
-			}
-			for i, pinName := range pins {
-				rowY := r.Y + 18 + float32(i)*13
-				p.Text(r.X+8, rowY-2, pinName, 9, Colors.TextMuted)
-				xStart := r.X + 56
-				w := r.W - 66
-				if w < 20 {
-					continue
+			b.WithReadLock(func() {
+				pins := b.WatchedPins
+				if len(pins) > 3 {
+					pins = pins[:3]
 				}
-				p.Line(xStart, rowY+6, xStart+w, rowY+6, 1, ui.RGBA(255, 255, 255, 0.08))
-				// Plot recent transitions for pinName
-				col := Colors.Success
-				if i == 1 {
-					col = Colors.Accent
-				} else if i == 2 {
-					col = Colors.Warning
-				}
-				var pts []sim.LogicSample
-				for _, s := range b.Samples {
-					if s.Pin == pinName {
-						pts = append(pts, s)
+				for i, pinName := range pins {
+					rowY := r.Y + 18 + float32(i)*13
+					p.Text(r.X+8, rowY-2, pinName, 9, Colors.TextMuted)
+					xStart := r.X + 56
+					w := r.W - 66
+					if w < 20 {
+						continue
 					}
-				}
-				if len(pts) < 2 {
-					continue
-				}
-				if len(pts) > 80 {
-					pts = pts[len(pts)-80:]
-				}
-				tMin := pts[0].TimeUs
-				tSpan := pts[len(pts)-1].TimeUs - tMin
-				if tSpan == 0 {
-					tSpan = 1
-				}
-				prevX := xStart
-				prevY := rowY + 6
-				if pts[0].Level != 0 {
-					prevY = rowY
-				}
-				for _, s := range pts[1:] {
-					nx := xStart + float32(s.TimeUs-tMin)/float32(tSpan)*w
-					ny := rowY + 6
-					if s.Level != 0 {
-						ny = rowY
+					p.Line(xStart, rowY+6, xStart+w, rowY+6, 1, ui.RGBA(255, 255, 255, 0.08))
+					// Plot recent transitions for pinName
+					col := Colors.Success
+					if i == 1 {
+						col = Colors.Accent
+					} else if i == 2 {
+						col = Colors.Warning
 					}
-					p.Line(prevX, prevY, nx, prevY, 1.3, col)
-					p.Line(nx, prevY, nx, ny, 1.3, col)
-					prevX, prevY = nx, ny
+					var pts []sim.LogicSample
+					for _, s := range b.Samples {
+						if s.Pin == pinName {
+							pts = append(pts, s)
+						}
+					}
+					if len(pts) < 2 {
+						continue
+					}
+					if len(pts) > 80 {
+						pts = pts[len(pts)-80:]
+					}
+					tMin := pts[0].TimeUs
+					tSpan := pts[len(pts)-1].TimeUs - tMin
+					if tSpan == 0 {
+						tSpan = 1
+					}
+					prevX := xStart
+					prevY := rowY + 6
+					if pts[0].Level != 0 {
+						prevY = rowY
+					}
+					for _, s := range pts[1:] {
+						nx := xStart + float32(s.TimeUs-tMin)/float32(tSpan)*w
+						ny := rowY + 6
+						if s.Level != 0 {
+							ny = rowY
+						}
+						p.Line(prevX, prevY, nx, prevY, 1.3, col)
+						p.Line(nx, prevY, nx, ny, 1.3, col)
+						prevX, prevY = nx, ny
+					}
+					p.Line(prevX, prevY, xStart+w, prevY, 1.3, col)
 				}
-				p.Line(prevX, prevY, xStart+w, prevY, 1.3, col)
+			})
+			if a.Sim.Running {
+				p.AnimationFrameRate(60)
 			}
 		})
 }

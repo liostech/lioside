@@ -676,7 +676,7 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 			return "Simulator not initialized.", nil
 		}
 		var sb strings.Builder
-		sb.WriteString(a.Sim.Bench.SummaryForAI(a.Sim.VirtualTimeUs))
+		sb.WriteString(a.Sim.Bench.SummaryForAI(a.Sim.virtualTimeUs()))
 		if a.Sim.Bench.Engine != nil {
 			regs := sim.ReadRegisters(ctx, a.Sim.Bench.Engine, a.Sim.Bench.Board)
 			if len(regs) > 0 {
@@ -709,7 +709,7 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 			return "Paused simulator.", nil
 		case "step":
 			a.updateUI(func() { a.StepSimulation() })
-			return fmt.Sprintf("Stepped simulator to %.2f ms.", a.Sim.VirtualTimeUs/1000.0), nil
+			return fmt.Sprintf("Stepped simulator to %.2f ms.", a.Sim.virtualTimeUs()/1000.0), nil
 		case "rewind":
 			a.updateUI(func() { a.RewindSimulation() })
 			return "Rewound simulator to previous snapshot.", nil
@@ -879,7 +879,7 @@ func (a *App) buildAgentPromptBlocks(userText string) ([]acp.ContentBlock, []str
 	}
 
 	if a.Agent.AttachSim && a.Sim != nil && a.Sim.Bench != nil {
-		ctxParts = append(ctxParts, "--- Lioslab 2D Simulator State ---\n"+a.Sim.Bench.SummaryForAI(a.Sim.VirtualTimeUs))
+		ctxParts = append(ctxParts, "--- Lioslab 2D Simulator State ---\n"+a.Sim.Bench.SummaryForAI(a.Sim.virtualTimeUs()))
 		chips = append(chips, "Sim State")
 	}
 

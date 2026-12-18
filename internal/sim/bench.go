@@ -1328,10 +1328,16 @@ func (b *Bench) VisualHash() (hash uint64, hasSpinningMotor bool) {
 	return h, hasSpinningMotor
 }
 
-// BuiltInLEDBrightness returns 0..1 brightness for the board's onboard LED.
-func (b *Bench) BuiltInLEDBrightness() float32 {
+// WithReadLock executes fn while holding Bench's state mutex so MyGo's 60 FPS paint-only
+// Draw callback can read PinSnap, Parts, and Samples race-free alongside the background WASM loop.
+func (b *Bench) WithReadLock(fn func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	fn()
+}
+
+// BuiltInLEDBrightnessLocked returns 0..1 brightness for the onboard LED (caller holds b.mu).
+func (b *Bench) BuiltInLEDBrightnessLocked() float32 {
 	if b.Board == nil || b.Board.LEDPad < 0 || b.Board.LEDPad >= len(b.PinSnap) {
 		return 0
 	}
@@ -1344,6 +1350,13 @@ func (b *Bench) BuiltInLEDBrightness() float32 {
 		return float32(ps.Duty) / 255.0
 	}
 	return 1.0
+}
+
+// BuiltInLEDBrightness returns 0..1 brightness for the board's onboard LED.
+func (b *Bench) BuiltInLEDBrightness() float32 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.BuiltInLEDBrightnessLocked()
 }
 
 // SummaryForAI produces a compact diagnostic snapshot for the ACP Agent Panel's `+ Sim State` chip.
