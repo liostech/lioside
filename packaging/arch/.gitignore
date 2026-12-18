@@ -1,0 +1,6 @@
+# makepkg build output — the AUR submission is just PKGBUILD, .SRCINFO,
+# lioside.desktop, and 99-lioside-udev.rules
+/src/
+/pkg/
+*.pkg.tar.*
+*.pkg.tar.zst

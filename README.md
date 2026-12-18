@@ -77,6 +77,9 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/lioside ./cmd/lioside
 # Linux (.tar.gz with desktop entry, udev rules + bundled libliosim_native.so)
 ./scripts/package-linux.sh amd64 v0.1.0 dist
 
+# Arch Linux (PKGBUILD builds the Go binary + Rust simulator library from source)
+cd packaging/arch && makepkg -si
+
 # Windows (.zip with GUI lioside.exe + bundled liosim_native.dll)
 pwsh ./scripts/package-windows.ps1 -Arch amd64 -Version v0.1.0 -DistDir dist
 ```
@@ -103,6 +106,7 @@ internal/
   sim/                SoC ABI bridge (native Rust + wazero WASM), 2D bench, wire router, Wi-Fi/WPA2/BLE
 pkg/ext/              Public Go extension API (commands, hooks, diagnostics, event bus)
 scripts/              macOS and Linux release packaging scripts
+packaging/arch/       Arch Linux PKGBUILD, desktop entry, and udev rules
 ```
 
 ---
