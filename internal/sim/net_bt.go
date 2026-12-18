@@ -847,8 +847,8 @@ func (n *VirtualNet) handleDNSLocked(port uint32, srcIP [4]byte, srcPort uint16,
 		var resp bytes.Buffer
 		resp.Write(reqCopy)
 		b := resp.Bytes()
-		b[2] = 0x81 // QR=1, RD=1
-		b[3] = 0x80 // RA=1, RCODE=0
+		b[2] = 0x81                           // QR=1, RD=1
+		b[3] = 0x80                           // RA=1, RCODE=0
 		binary.BigEndian.PutUint16(b[6:8], 1) // ANCOUNT=1
 		binary.BigEndian.PutUint16(b[8:10], 0)
 		binary.BigEndian.PutUint16(b[10:12], 0)
@@ -1601,16 +1601,16 @@ func (b *VirtualBT) ConnectPhone() {
 	b.services = nil
 	// HCI LE Meta Event (0x3E), Subevent 0x01 (LE Connection Complete)
 	ev := []byte{
-		0x01,                               // Subevent: LE Connection Complete
-		0x00,                               // Status: Success
+		0x01, // Subevent: LE Connection Complete
+		0x00, // Status: Success
 		byte(b.phoneHandle), byte(b.phoneHandle >> 8),
 		0x01,                               // Role: Peripheral (board is peripheral)
 		0x01,                               // Peer Address Type: Random
 		0x99, 0x00, 0x4F, 0x49, 0x4C, 0xC2, // Virtual Phone MAC
-		0x18, 0x00,                         // Conn Interval 30ms
-		0x00, 0x00,                         // Latency 0
-		0xC8, 0x00,                         // Supervision Timeout 2s
-		0x00,                               // Master Clock Accuracy
+		0x18, 0x00, // Conn Interval 30ms
+		0x00, 0x00, // Latency 0
+		0xC8, 0x00, // Supervision Timeout 2s
+		0x00, // Master Clock Accuracy
 	}
 	b.pushEventLocked(0x3E, ev...)
 	b.requestPrimaryServicesLocked(0x0001)

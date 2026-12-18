@@ -17,10 +17,10 @@ type stubACPSession struct {
 	setModeID string
 }
 
-func (s *stubACPSession) ProviderID() string              { return "antigravity" }
-func (s *stubACPSession) SessionID() string               { return "sess-1" }
-func (s *stubACPSession) AgentName() string               { return s.name }
-func (s *stubACPSession) Modes() []acp.SessionMode             { return s.modes }
+func (s *stubACPSession) ProviderID() string                { return "antigravity" }
+func (s *stubACPSession) SessionID() string                 { return "sess-1" }
+func (s *stubACPSession) AgentName() string                 { return s.name }
+func (s *stubACPSession) Modes() []acp.SessionMode          { return s.modes }
 func (s *stubACPSession) CurrentMode() string               { return s.curMode }
 func (s *stubACPSession) ConfigOptions() []acp.ConfigOption { return s.opts }
 func (s *stubACPSession) SetMode(_ context.Context, modeID string) error {

@@ -65,14 +65,14 @@ type SimState struct {
 	InspectorTab     int  // kept for backwards state compatibility
 
 	// Virtual Wi-Fi & Bluetooth popover form state
-	WifiSSID       string
-	WifiPassword   string
-	WifiAPPassword string
-	WifiBridgeHost bool
-	NetHTTPMethod  string
-	NetHTTPPath    string
-	NetHTTPPort    string
-	NetHTTPBody    string
+	WifiSSID        string
+	WifiPassword    string
+	WifiAPPassword  string
+	WifiBridgeHost  bool
+	NetHTTPMethod   string
+	NetHTTPPath     string
+	NetHTTPPort     string
+	NetHTTPBody     string
 	NetUDPPort      string
 	NetUDPPayload   string
 	NetFwdHostPort  string
@@ -1551,7 +1551,7 @@ func (a *App) renderSimNetPopover(c *ui.Context, b *sim.Bench) {
 										if f.ActiveConns > 0 {
 											statusChip(c, fmt.Sprintf("%d", f.ActiveConns), Colors.AccentBg, Colors.Accent)
 										}
-										if zedGhostBtn(c, nil, "Open", false).Tooltip("Open "+urlStr+" in browser").Clicked() {
+										if zedGhostBtn(c, nil, "Open", false).Tooltip("Open " + urlStr + " in browser").Clicked() {
 											a.openMarkdownLink(urlStr)
 										}
 										if zedIconBtn(c, icCopy, "Copy "+urlStr, false).Clicked() {

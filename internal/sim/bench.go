@@ -401,8 +401,8 @@ type Bench struct {
 	Net *VirtualNet
 	BT  *VirtualBT
 
-	prevPinSnap  []PinState
-	forceEval    bool
+	prevPinSnap []PinState
+	forceEval   bool
 }
 
 // MarkDirty forces the next SyncStep to re-evaluate the 2D component netlist (e.g. after editing wires or controls).
