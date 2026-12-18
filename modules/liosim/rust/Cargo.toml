@@ -1,0 +1,24 @@
+[package]
+name = "liosim_native"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[lib]
+name = "liosim_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+lio-core = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
+soc-avr = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
+soc-esp = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
+soc-rp2040 = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
+soc-stm32f1 = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
+soc-nrf52 = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

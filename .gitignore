@@ -8,8 +8,10 @@ build/
 *.test
 coverage.*
 
-# Nix Devbox local state (keep devbox.json & devbox.lock)
+# Nix Devbox & MyGo/Rust local build state
 .devbox/
+.mygo/
+modules/liosim/rust/target/
 
 # PlatformIO local artifacts
 .pio/

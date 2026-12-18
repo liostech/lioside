@@ -455,7 +455,7 @@ func (a *App) StartSimulation() {
 		}
 
 		a.Sim.Bench.OnUARTByte = a.handleSimUARTByte
-		eng, err := sim.NewEngine(ctx, wasmBytes, board.Variant, a.Sim.Bench.EngineHooks())
+		eng, err := sim.NewAutoEngine(ctx, board.Family, wasmBytes, board.Variant, a.Sim.Bench.EngineHooks())
 		wasmBytes = nil // release transient WASM file buffer immediately
 		if err != nil {
 			a.updateUI(func() {
@@ -503,9 +503,9 @@ func (a *App) StartSimulation() {
 			a.Sim.Registers = sim.ReadRegisters(context.Background(), eng, board)
 
 			if fwPath != "" {
-				a.Sim.Status = "Running · " + filepath.Base(fwPath)
+				a.Sim.Status = fmt.Sprintf("Running (%s) · %s", eng.BackendName(), filepath.Base(fwPath))
 			} else {
-				a.Sim.Status = "Running (no firmware built yet — click Build first)"
+				a.Sim.Status = fmt.Sprintf("Running (%s, no firmware built yet)", eng.BackendName())
 			}
 			a.launchSimLoop()
 		})

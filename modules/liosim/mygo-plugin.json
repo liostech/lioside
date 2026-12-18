@@ -1,0 +1,10 @@
+{
+  "libraries": [
+    {
+      "name": "liosim_native",
+      "build": {
+        "cargo": "./rust"
+      }
+    }
+  ]
+}

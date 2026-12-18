@@ -12,6 +12,8 @@ import (
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
+
+	"github.com/liostech/lioside/modules/liosim"
 )
 
 var (
@@ -145,6 +147,80 @@ type Engine struct {
 
 	// Reusable zero-alloc FFI call stack guarded by e.mu (eliminates per-tick slice allocs in hot loop)
 	callStack [4]uint64
+
+	// Native Rust LLVM -O3 backend via MyGo FFI (purego, CGO_ENABLED=0) when libliosim_native is available
+	nativeMode   bool
+	nativePinBuf []byte
+	nativeEvBuf  []liosim.NativeEvent
+}
+
+// NewAutoEngine prefers the native Rust MyGo FFI engine (LLVM -O3, zero WASM overhead) when
+// libliosim_native is built/present (unless LIOSIDE_SIM_BACKEND=wasm), falling back seamlessly to wazero WASM.
+func NewAutoEngine(ctx context.Context, family string, wasmBytes []byte, variant uint32, hooks EngineHooks) (*Engine, error) {
+	if os.Getenv("LIOSIDE_SIM_BACKEND") != "wasm" {
+		if eng, err := NewNativeEngine(family, variant, hooks); err == nil {
+			return eng, nil
+		}
+	}
+	return NewEngine(ctx, wasmBytes, variant, hooks)
+}
+
+// NewNativeEngine instantiates a Lioslab SoC directly in the native Rust cdylib via MyGo FFI (purego, CGO_ENABLED=0).
+func NewNativeEngine(family string, variant uint32, hooks EngineHooks) (*Engine, error) {
+	famID, ok := liosim.FamilyID(family)
+	if !ok {
+		return nil, fmt.Errorf("unsupported native SoC family %q", family)
+	}
+	if !liosim.Available() {
+		return nil, errors.New("libliosim_native dynamic library not available")
+	}
+	if err := liosim.Init(famID, variant); err != nil {
+		return nil, err
+	}
+	pinCnt := liosim.PinCount()
+	e := &Engine{
+		nativeMode:   true,
+		hooks:        hooks,
+		clockHz:      liosim.ClockHz(),
+		vccMV:        liosim.VCCmV(),
+		pinCnt:       pinCnt,
+		nativePinBuf: make([]byte, int(pinCnt)*PinStateSize),
+		nativeEvBuf:  make([]liosim.NativeEvent, 4096),
+	}
+	return e, nil
+}
+
+// BackendName returns "rust-native" when executing on the native Rust MyGo FFI engine, or "wazero-wasm" otherwise.
+func (e *Engine) BackendName() string {
+	if e != nil && e.nativeMode {
+		return "rust-native"
+	}
+	return "wazero-wasm"
+}
+
+func (e *Engine) drainNativeEventsLocked() {
+	for {
+		n := liosim.DrainEvents(e.nativeEvBuf)
+		if n == 0 {
+			break
+		}
+		for i := 0; i < n; i++ {
+			ev := e.nativeEvBuf[i]
+			switch ev.Kind {
+			case liosim.EventUART:
+				if e.hooks.OnUART != nil {
+					e.hooks.OnUART(ev.PortOrPin, byte(ev.Value), ev.Cycle)
+				}
+			case liosim.EventPin:
+				if e.hooks.OnPin != nil {
+					e.hooks.OnPin(ev.PortOrPin, ev.Value, ev.Cycle)
+				}
+			}
+		}
+		if n < len(e.nativeEvBuf) {
+			break
+		}
+	}
 }
 
 // NewEngine compiles and instantiates a Lioslab WASM engine module (avr, esp, rp2040, stm32, nrf52, bcm).
@@ -269,10 +345,15 @@ func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks Engi
 	return e, nil
 }
 
-// Close releases the wazero runtime and compiled module.
+// Close releases the native Rust session or wazero runtime and compiled module.
 func (e *Engine) Close(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.Close()
+		e.nativeMode = false
+		return nil
+	}
 	if e.rt != nil {
 		err := e.rt.Close(ctx)
 		e.rt = nil
@@ -287,6 +368,12 @@ func (e *Engine) PinCount() int   { return int(e.pinCnt) }
 
 // RegionInfo returns linear memory offset, length, and guest base address of region id.
 func (e *Engine) RegionInfo(ctx context.Context, id uint32) (ptr, length, base uint32, ok bool) {
+	if e.nativeMode {
+		if id >= liosim.RegionCount() {
+			return 0, 0, 0, false
+		}
+		return 0, liosim.RegionLen(id), liosim.RegionBase(id), true
+	}
 	if e.fnRegionCnt == nil || e.fnRegionPtr == nil || e.fnRegionLen == nil {
 		return 0, 0, 0, false
 	}
@@ -312,6 +399,9 @@ func (e *Engine) RegionInfo(ctx context.Context, id uint32) (ptr, length, base u
 func (e *Engine) WriteRegion(ctx context.Context, id uint32, offset uint32, data []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		return liosim.WriteRegion(id, offset, data)
+	}
 	ptr, length, _, ok := e.RegionInfo(ctx, id)
 	if !ok {
 		return fmt.Errorf("region %d not available on this chip", id)
@@ -333,6 +423,11 @@ func (e *Engine) WriteRegion(ctx context.Context, id uint32, offset uint32, data
 func (e *Engine) Reset(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.Reset()
+		e.drainNativeEventsLocked()
+		return nil
+	}
 	_, err := e.fnReset.Call(ctx)
 	return err
 }
@@ -341,6 +436,11 @@ func (e *Engine) Reset(ctx context.Context) error {
 func (e *Engine) Run(ctx context.Context, cycles float64) (uint32, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		sc := liosim.Run(cycles)
+		e.drainNativeEventsLocked()
+		return sc, nil
+	}
 	e.callStack[0] = api.EncodeF64(cycles)
 	if err := e.fnRun.CallWithStack(ctx, e.callStack[:1]); err != nil {
 		return 0, err
@@ -352,6 +452,11 @@ func (e *Engine) Run(ctx context.Context, cycles float64) (uint32, error) {
 func (e *Engine) Step(ctx context.Context) (uint32, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		sc := liosim.Step()
+		e.drainNativeEventsLocked()
+		return sc, nil
+	}
 	if e.fnStep == nil {
 		return 0, errors.New("lio_step unavailable")
 	}
@@ -366,6 +471,9 @@ func (e *Engine) Step(ctx context.Context) (uint32, error) {
 func (e *Engine) Cycles(ctx context.Context) uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		return liosim.Cycles()
+	}
 	if e.fnCycles == nil {
 		return 0
 	}
@@ -380,6 +488,9 @@ func (e *Engine) Cycles(ctx context.Context) uint64 {
 func (e *Engine) TimeUs(ctx context.Context) float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		return liosim.TimeUs()
+	}
 	if e.fnTimeUs == nil {
 		return 0
 	}
@@ -390,7 +501,7 @@ func (e *Engine) TimeUs(ctx context.Context) float64 {
 	return math.Float64frombits(e.callStack[0])
 }
 
-// ReadPins decodes the live PinState table from WASM linear memory.
+// ReadPins decodes the live PinState table from WASM linear memory or native Rust memory.
 func (e *Engine) ReadPins() []PinState {
 	return e.ReadPinsInto(nil)
 }
@@ -399,14 +510,33 @@ func (e *Engine) ReadPins() []PinState {
 func (e *Engine) ReadPinsInto(dst []PinState) []PinState {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.mem == nil || e.pinCnt == 0 {
-		return dst[:0]
+	var raw []byte
+	var n int
+	if e.nativeMode {
+		if e.pinCnt == 0 {
+			return dst[:0]
+		}
+		need := int(e.pinCnt) * PinStateSize
+		if len(e.nativePinBuf) < need {
+			e.nativePinBuf = make([]byte, need)
+		}
+		copied := int(liosim.ReadPinsRaw(e.nativePinBuf[:need]))
+		if copied == 0 {
+			return dst[:0]
+		}
+		raw = e.nativePinBuf[:copied*PinStateSize]
+		n = copied
+	} else {
+		if e.mem == nil || e.pinCnt == 0 {
+			return dst[:0]
+		}
+		var ok bool
+		raw, ok = e.mem.Read(e.pinsPtr, e.pinCnt*PinStateSize)
+		if !ok {
+			return dst[:0]
+		}
+		n = int(e.pinCnt)
 	}
-	raw, ok := e.mem.Read(e.pinsPtr, e.pinCnt*PinStateSize)
-	if !ok {
-		return dst[:0]
-	}
-	n := int(e.pinCnt)
 	if cap(dst) < n {
 		dst = make([]PinState, n)
 	} else {
@@ -431,6 +561,10 @@ func (e *Engine) ReadPinsInto(dst []PinState) []PinState {
 func (e *Engine) SetPinExt(ctx context.Context, pin int, extMode uint8, millivolts uint16) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.PinExt(pin, extMode, millivolts)
+		return
+	}
 	if e.fnPinExt == nil || pin < 0 {
 		return
 	}
@@ -444,6 +578,10 @@ func (e *Engine) SetPinExt(ctx context.Context, pin int, extMode uint8, millivol
 func (e *Engine) SendUartRX(ctx context.Context, uartIdx uint32, b byte) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.UartRX(uartIdx, b)
+		return
+	}
 	if e.fnUartRX == nil {
 		return
 	}
@@ -456,6 +594,9 @@ func (e *Engine) SendUartRX(ctx context.Context, uartIdx uint32, b byte) {
 func (e *Engine) AddBreakpoint(ctx context.Context, addr uint32) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		return liosim.BPAdd(addr)
+	}
 	if e.fnBPAdd == nil {
 		return false
 	}
@@ -467,6 +608,10 @@ func (e *Engine) AddBreakpoint(ctx context.Context, addr uint32) bool {
 func (e *Engine) ClearBreakpoints(ctx context.Context) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.BPClear()
+		return
+	}
 	if e.fnBPClear != nil {
 		_, _ = e.fnBPClear.Call(ctx)
 	}
@@ -476,6 +621,9 @@ func (e *Engine) ClearBreakpoints(ctx context.Context) {
 func (e *Engine) Reg(ctx context.Context, id uint32) uint32 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		return liosim.Reg(id)
+	}
 	if e.fnReg == nil {
 		return 0
 	}
@@ -490,6 +638,14 @@ func (e *Engine) Reg(ctx context.Context, id uint32) uint32 {
 func (e *Engine) MemorySize() uint32 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		var total uint32
+		cnt := liosim.RegionCount()
+		for i := uint32(0); i < cnt; i++ {
+			total += liosim.RegionLen(i)
+		}
+		return total
+	}
 	if e.mem == nil {
 		return 0
 	}
@@ -500,6 +656,9 @@ func (e *Engine) MemorySize() uint32 {
 func (e *Engine) SetFlashSize(ctx context.Context, bytes uint32) uint32 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.nativeMode {
+		return liosim.SetFlashSize(bytes)
+	}
 	if e.fnSetFlashSz == nil || bytes == 0 {
 		return 0
 	}
