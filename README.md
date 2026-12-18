@@ -9,7 +9,34 @@ Desktop IDE for embedded firmware development written in Go (`CGO_ENABLED=0`) wi
 - **Try the simulator online:** [lioslab.dev](https://lioslab.dev)
 - **Simulator engine source:** [github.com/liostech/lioslab](https://github.com/liostech/lioslab)
 - **Downloads:** [GitHub Releases](https://github.com/liostech/lioside/releases)
-- **License:** [GNU AGPL-3.0](LICENSE)
+- **License:** [GNU AGPL-3.0](LICENSE) · **Security & Code Signing:** [SECURITY.md](SECURITY.md)
+
+---
+
+## Installation
+
+### macOS
+
+Recommended via Homebrew (automatically clears macOS quarantine flags):
+
+```bash
+brew install --cask liostech/tap/lioside
+```
+
+Or download the `.dmg` / `.zip` from [GitHub Releases](https://github.com/liostech/lioside/releases), drag `lioside.app` to `/Applications`, and run once before opening:
+
+```bash
+xattr -cr /Applications/lioside.app
+```
+
+### Linux
+
+- **Arch Linux:** `cd packaging/arch && makepkg -si`
+- **Other distros:** Download `lioside-*-linux-{amd64,arm64}.tar.gz` from [GitHub Releases](https://github.com/liostech/lioside/releases) and extract.
+
+### Windows
+
+Download `lioside-*-windows-amd64.zip` from [GitHub Releases](https://github.com/liostech/lioside/releases), extract, and run `lioside.exe`. *(If Windows SmartScreen prompts on unsigned preview builds, click **More info → Run anyway**.)*
 
 ---
 

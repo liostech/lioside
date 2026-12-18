@@ -70,6 +70,33 @@ try {
     Copy-Item (Join-Path $RootDir "LICENSE") (Join-Path $PkgDir "LICENSE")
     Copy-Item (Join-Path $RootDir "NOTICE") (Join-Path $PkgDir "NOTICE")
 
+    # Optional Authenticode signing when WINDOWS_CERT_PFX_BASE64 & WINDOWS_CERT_PASSWORD are provided
+    if ($env:WINDOWS_CERT_PFX_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+        $SignTool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+        if (-not $SignTool) {
+            $Found = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($Found) { $SignTool = $Found.FullName }
+        } else {
+            $SignTool = $SignTool.Source
+        }
+        if ($SignTool) {
+            $PfxPath = Join-Path $StageDir "codesign.pfx"
+            [IO.File]::WriteAllBytes($PfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $FilesToSign = @((Join-Path $PkgDir "lioside.exe"))
+            if (Test-Path (Join-Path $PkgDir "liosim_native.dll")) {
+                $FilesToSign += (Join-Path $PkgDir "liosim_native.dll")
+            }
+            foreach ($f in $FilesToSign) {
+                Write-Host "==> Signing $(Split-Path -Leaf $f)..."
+                & $SignTool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $PfxPath /p $env:WINDOWS_CERT_PASSWORD $f
+                if ($LASTEXITCODE -ne 0) { throw "signtool failed for $f (exit $LASTEXITCODE)" }
+            }
+            Remove-Item $PfxPath -Force -ErrorAction SilentlyContinue
+        } else {
+            Write-Warning "WINDOWS_CERT_PFX_BASE64 is set, but signtool.exe was not found."
+        }
+    }
+
     $ZipOut = Join-Path $OutDir "$PkgName.zip"
     if (Test-Path $ZipOut) { Remove-Item $ZipOut -Force }
     Compress-Archive -Path $PkgDir -DestinationPath $ZipOut -CompressionLevel Optimal

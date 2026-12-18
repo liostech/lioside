@@ -107,9 +107,18 @@ cat >"$CONTENTS/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc code sign so Apple Silicon Gatekeeper accepts the bundle locally
+# Code sign: uses Developer ID Application + hardened runtime when APPLE_SIGNING_IDENTITY is set,
+# otherwise falls back to ad-hoc signing so Apple Silicon accepts the bundle locally.
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_DIR"
+  if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+    echo "==> Signing macOS bundle with Developer ID (${APPLE_SIGNING_IDENTITY})..."
+    if [ -f "$CONTENTS/Resources/libliosim_native.dylib" ]; then
+      codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$CONTENTS/Resources/libliosim_native.dylib"
+    fi
+    codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
+  else
+    codesign --force --deep --sign - "$APP_DIR"
+  fi
 fi
 
 BASE_NAME="lioside-${VERSION}-darwin-${ARCH}"
@@ -119,6 +128,20 @@ ZIP_OUT="$ROOT_DIR/$DIST_DIR/${BASE_NAME}.zip"
 rm -f "$ZIP_OUT"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_OUT"
 echo "==> Created $ZIP_OUT"
+
+# Optional Apple notarization + stapling when App Store Connect API credentials are configured
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ -n "${APPLE_NOTARY_KEY_PATH:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ] && command -v xcrun >/dev/null 2>&1; then
+  echo "==> Submitting ${BASE_NAME}.zip to Apple notarization service..."
+  xcrun notarytool submit "$ZIP_OUT" \
+    --key "$APPLE_NOTARY_KEY_PATH" \
+    --key-id "$APPLE_NOTARY_KEY_ID" \
+    --issuer "$APPLE_NOTARY_ISSUER_ID" \
+    --wait
+  xcrun stapler staple "$APP_DIR"
+  rm -f "$ZIP_OUT"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_OUT"
+  echo "==> Notarized and re-packed $ZIP_OUT"
+fi
 
 # Create MyGo auto-updater .tar.gz (single root entry: lioside.app/) and signed manifest if key is set
 UPDATE_TAR="$ROOT_DIR/$DIST_DIR/${BASE_NAME}.tar.gz"

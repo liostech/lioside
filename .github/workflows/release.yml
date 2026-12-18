@@ -113,6 +113,8 @@ jobs:
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
           UPDATE_REPO: ${{ github.repository }}
         run: |
           $ver = if ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME }
@@ -146,4 +148,82 @@ jobs:
           tag_name: ${{ github.event.inputs.version || github.ref_name }}
           name: lioside ${{ github.event.inputs.version || github.ref_name }}
           generate_release_notes: true
+          body: |
+            ### Quick Install
+
+            **macOS (Homebrew — recommended, avoids Gatekeeper quarantine warning):**
+            ```bash
+            brew install --cask liostech/tap/lioside
+            ```
+            *(If installing manually from `.dmg` / `.zip`, run `xattr -cr /Applications/lioside.app` once before opening.)*
+
+            **Arch Linux (AUR / PKGBUILD):**
+            ```bash
+            cd packaging/arch && makepkg -si
+            ```
+
+            **Windows:** Extract `lioside-*-windows-amd64.zip` and run `lioside.exe` *(if SmartScreen prompts, click **More info → Run anyway** until Authenticode signing is active)*.
           files: dist/*
+
+      - name: Update Homebrew Tap (liostech/homebrew-tap)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          REL_TAG: ${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+          VER="${REL_TAG#v}"
+          ARM_SHA="$(awk '/darwin-arm64\.zip$/ {print $1}' dist/SHA256SUMS.txt)"
+          AMD_SHA="$(awk '/darwin-amd64\.zip$/ {print $1}' dist/SHA256SUMS.txt)"
+          if [ -z "$ARM_SHA" ] || [ -z "$AMD_SHA" ]; then
+            echo "Skipping Homebrew tap update (missing macOS zip checksums)"
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/liostech/homebrew-tap.git" tap-repo
+          cat > tap-repo/Casks/lioside.rb <<EOF
+          cask "lioside" do
+            version "${VER}"
+
+            on_arm do
+              sha256 "${ARM_SHA}"
+              url "https://github.com/liostech/lioside/releases/download/v#{version}/lioside-v#{version}-darwin-arm64.zip"
+            end
+
+            on_intel do
+              sha256 "${AMD_SHA}"
+              url "https://github.com/liostech/lioside/releases/download/v#{version}/lioside-v#{version}-darwin-amd64.zip"
+            end
+
+            name "lioside"
+            desc "Native embedded firmware IDE with PlatformIO, Lioslab 2D simulator, and ACP AI assistant"
+            homepage "https://github.com/liostech/lioside"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            app "lioside.app"
+
+            postflight do
+              system_command "/usr/bin/xattr",
+                             args: ["-cr", "#{appdir}/lioside.app"],
+                             sudo: false
+            end
+
+            zap trash: [
+              "~/Library/Application Support/lioside",
+              "~/Library/Caches/dev.liostech.lioside",
+              "~/Library/Preferences/dev.liostech.lioside.plist",
+            ]
+          end
+          EOF
+          git -C tap-repo config user.name "github-actions[bot]"
+          git -C tap-repo config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C tap-repo add Casks/lioside.rb
+          if ! git -C tap-repo diff --cached --quiet; then
+            git -C tap-repo commit -m "chore(cask): bump lioside to v${VER}"
+            git -C tap-repo push origin main
+          fi
