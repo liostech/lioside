@@ -25,6 +25,7 @@ var (
 	icTerminal     = svgIcon(`<rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.6"/><path d="M4.8 6.4 7 8.4 4.8 10.4M8.5 10.4h3"/>`)
 	icBug          = svgIcon(`<path d="M5.5 5.2a2.5 2.5 0 0 1 5 0v4.3a2.5 2.5 0 0 1-5 0V5.2Z"/><path d="M6 3 4.8 1.8M10 3l1.2-1.2M2.5 7.5h3M10.5 7.5h3M3 10.5l2.5-1M13 10.5l-2.5-1M3 4.8l2.5 1M13 4.8l-2.5 1"/>`)
 	icCpu          = svgIcon(`<rect x="4.2" y="4.2" width="7.6" height="7.6" rx="1.2"/><rect x="6.5" y="6.5" width="3" height="3" rx="0.4"/><path d="M6.2 1.8v2.4M9.8 1.8v2.4M6.2 11.8v2.4M9.8 11.8v2.4M1.8 6.2h2.4M1.8 9.8h2.4M11.8 6.2h2.4M11.8 9.8h2.4"/>`)
+	icPinout       = svgIcon(`<rect x="5" y="2.5" width="6" height="11" rx="1"/><path d="M1.8 5h3.2M1.8 8h3.2M1.8 11h3.2M11 5h3.2M11 8h3.2M11 11h3.2"/>`)
 	icPlug         = svgIcon(`<path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2.2a3.5 3.5 0 0 1-7 0V5.5Z"/><path d="M8 11.2V14"/>`)
 	icRefresh      = svgIcon(`<path d="M13 8a5 5 0 1 1-1.3-3.4M13 2.8v2.8h-2.8"/>`)
 	icPlus         = svgIcon(`<path d="M8 3.2v9.6M3.2 8h9.6"/>`)

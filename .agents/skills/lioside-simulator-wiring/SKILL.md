@@ -46,6 +46,7 @@ All wires use `"<owner>.<pin>"`:
 ## Boards with Built-in Onboard Hardware (Do NOT Add Duplicate External Parts)
 
 - **`esp32cyd`** (ESP32 Cheap Yellow Display 2.8"): Built-in ILI9341 320x240 TFT (SPI `MOSI=13, MISO=12, SCK=14, CS=15, DC=2, BL=21`), XPT2046 resistive touch (`CLK=25, CS=33, DIN=32, DO=39, IRQ=36`), active-low RGB LED (`R=4, G=16, B=17`), LDR (`GPIO34`), speaker (`GPIO26`), microSD (`CS=5`).
+- **`esp32s3cyd`** (LCDWIKI 2.8" ESP32-S3 Display `ES3C28P` / `ES3N28P`): Built-in ILI9341V 320x240 TFT (SPI `MOSI=11, MISO=13, SCK=12, CS=10, DC=46, BL=45`), FT6336G capacitive touch (I2C `0x38`, `SDA=16, SCL=15, INT=17, RST=18`), WS2812 RGB LED (`GPIO42`), ES8311 I2S audio (`AUDIO_EN=1, MCK=4, SCK=5, DI=6, LRC=7, DO=8`), microSD (`CLK=38, D0=39, CMD=40, D1=41, D3/CS=47, D2=48`), battery ADC (`GPIO9`), BOOT (`GPIO0`).
 - **`m5stack-core`**: Built-in ILI9341 TFT (`CS=14, DC=27, RST=33, BL=32`), 3 buttons (`A=39, B=38, C=37`), speaker (`GPIO25`), microSD (`CS=4`).
 - **`m5stack-cardputer`**: Built-in ST7789 240x135 TFT (`CS=37, DC=34, RST=33, BL=38`), speaker, microSD.
 - **`esp32cam`**: Built-in OV2640 camera, flash LED (`GPIO4`), status LED (`GPIO33`), microSD.

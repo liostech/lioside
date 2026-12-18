@@ -282,6 +282,10 @@ func ResolvePlatformIOBoard(pioBoard string) BoardCompatibility {
 		return okResult("xiao-rp2040")
 	case strings.Contains(b, "esp32cam") || strings.Contains(b, "esp32-cam") || strings.Contains(b, "ai-thinker"):
 		return okResult("esp32cam")
+	case strings.Contains(b, "es3c28p") || strings.Contains(b, "es3n28p") ||
+		strings.Contains(b, "esp32s3cyd") || strings.Contains(b, "esp32-s3-cyd") ||
+		(strings.Contains(b, "s3") && (strings.Contains(b, "cyd") || strings.Contains(b, "2432s028"))):
+		return okResult("esp32s3cyd")
 	case strings.Contains(b, "cyd") || strings.Contains(b, "2432s028"):
 		return okResult("esp32cyd")
 	case strings.Contains(b, "nano_esp32") || strings.Contains(b, "nano-esp32"):
@@ -380,6 +384,9 @@ func BoardByID(id string) *BoardDef {
 	id = strings.ToLower(strings.TrimSpace(id))
 	aliases := map[string]string{
 		"esp32-cyd":    "esp32cyd",
+		"esp32-s3-cyd": "esp32s3cyd",
+		"es3c28p":      "esp32s3cyd",
+		"es3n28p":      "esp32s3cyd",
 		"esp32-cam":    "esp32cam",
 		"xiao_esp32s3": "xiao-esp32s3",
 		"xiao_esp32c3": "xiao-esp32c3",

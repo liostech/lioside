@@ -872,6 +872,9 @@ func (b *Bench) AttachEngine(eng *Engine) {
 		hasOLED := b.HasOLED()
 		eng.SetI2CAddr(0x3C, hasOLED)
 		eng.SetI2CAddr(0x3D, hasOLED)
+		if b.Onboard.Display != nil && b.Onboard.Display.TouchI2CAddr != 0 {
+			eng.SetI2CAddr(b.Onboard.Display.TouchI2CAddr, true)
+		}
 		if b.Net != nil {
 			eng.SetWifiSSID(b.Net.Settings().SSID)
 		}
@@ -898,6 +901,11 @@ func (b *Bench) EngineHooks() EngineHooks {
 		OnI2C: func(_ uint32, op, data uint32, _ uint64) uint32 {
 			b.mu.Lock()
 			defer b.mu.Unlock()
+			if b.Onboard.Display != nil && b.Onboard.Display.TouchI2CAddr != 0 {
+				if v, handled := b.Touch.FT6336HandleI2C(b.Onboard.Display.TouchI2CAddr, op, data, b.Onboard.Display.WidthPx, b.Onboard.Display.HeightPx); handled {
+					return v
+				}
+			}
 			if b.Camera != nil {
 				if v, handled := b.Camera.HandleI2C(op, data); handled {
 					return v
@@ -2179,6 +2187,8 @@ func (b *Bench) SummaryForAI(timeUs float64) string {
 		desc := fmt.Sprintf("display=%s(%dx%d CS=%d DC=%d BL=%d)", d.Kind, d.WidthPx, d.HeightPx, d.CSPad, d.DCPad, d.BLPad)
 		if d.TouchCSPad >= 0 {
 			desc += fmt.Sprintf("+touch(XPT2046 CS=%d IRQ=%d)", d.TouchCSPad, d.TouchIRQ)
+		} else if d.TouchI2CAddr != 0 {
+			desc += fmt.Sprintf("+touch(FT6336G I2C=0x%02X IRQ=%d)", d.TouchI2CAddr, d.TouchIRQ)
 		}
 		onboardItems = append(onboardItems, desc)
 	}

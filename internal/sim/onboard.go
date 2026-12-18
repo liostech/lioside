@@ -11,20 +11,21 @@ import (
 
 // OnboardDisplay describes a screen or LED matrix physically integrated onto a board.
 type OnboardDisplay struct {
-	Kind       string  `json:"kind"` // "ili9341", "st7789", "epaper", "matrix5x5", "matrix53x11"
-	X          float32 `json:"x"`    // Overlay rectangle in board SVG coordinates
-	Y          float32 `json:"y"`
-	W          float32 `json:"w"`
-	H          float32 `json:"h"`
-	WidthPx    int     `json:"widthPx"`
-	HeightPx   int     `json:"heightPx"`
-	CSPad      int     `json:"csPad"`
-	DCPad      int     `json:"dcPad"`
-	BLPad      int     `json:"blPad"`      // -1 if always lit / no backlight pin
-	TouchCSPad int     `json:"touchCsPad"` // >=0 for XPT2046 resistive touch SPI CS
-	TouchIRQ   int     `json:"touchIrq"`   // >=0 for XPT2046 PENIRQ pad (active LOW)
-	RowPads    []int   `json:"rowPads,omitempty"`
-	ColPads    []int   `json:"colPads,omitempty"`
+	Kind         string  `json:"kind"` // "ili9341", "st7789", "epaper", "matrix5x5", "matrix53x11"
+	X            float32 `json:"x"`    // Overlay rectangle in board SVG coordinates
+	Y            float32 `json:"y"`
+	W            float32 `json:"w"`
+	H            float32 `json:"h"`
+	WidthPx      int     `json:"widthPx"`
+	HeightPx     int     `json:"heightPx"`
+	CSPad        int     `json:"csPad"`
+	DCPad        int     `json:"dcPad"`
+	BLPad        int     `json:"blPad"`                  // -1 if always lit / no backlight pin
+	TouchCSPad   int     `json:"touchCsPad"`             // >=0 for XPT2046 resistive touch SPI CS
+	TouchI2CAddr uint8   `json:"touchI2cAddr,omitempty"` // >0 for I2C capacitive touch (e.g. 0x38 FT6336G)
+	TouchIRQ     int     `json:"touchIrq"`               // >=0 for touch IRQ pad (active LOW)
+	RowPads      []int   `json:"rowPads,omitempty"`
+	ColPads      []int   `json:"colPads,omitempty"`
 }
 
 // OnboardButton describes a clickable physical button on a board (BOOT, A, B, C, KEY, UP, DN).
@@ -97,6 +98,30 @@ func OnboardSpecForBoard(b *BoardDef) OnboardHardware {
 		hw.LDRPad = 34
 		hw.SpeakerPad = 26
 		hw.SDCSPad = 5
+
+	case "esp32s3cyd", "es3c28p", "es3n28p", "esp32-s3-cyd":
+		// LCDWIKI 2.8" ESP32-S3 Display (ES3C28P): ILI9341V SPI TFT + FT6336G I2C Touch + WS2812 RGB + I2S Audio + SD
+		hw.Display = &OnboardDisplay{
+			Kind:         "ili9341",
+			X:            26,
+			Y:            16,
+			W:            224,
+			H:            168,
+			WidthPx:      320,
+			HeightPx:     240,
+			CSPad:        10,
+			DCPad:        46,
+			BLPad:        45,
+			TouchCSPad:   -1,
+			TouchI2CAddr: 0x38, // FT6336G I2C capacitive touch (SDA=IO16, SCL=IO15, INT=IO17, RST=IO18)
+			TouchIRQ:     17,
+		}
+		hw.RGB = &OnboardRGB{X: 289, Y: 24, RPad: -1, GPad: -1, BPad: -1, DINPad: 42}
+		hw.Buttons = []OnboardButton{
+			{ID: "board-boot", Label: "BOOT", Pad: 0, ActiveLow: true, X: 277, Y: 68, W: 24, H: 14},
+		}
+		hw.SpeakerPad = 8
+		hw.SDCSPad = 47
 
 	case "m5stack-core":
 		hw.Display = &OnboardDisplay{
@@ -269,13 +294,90 @@ func OnboardSpecForBoard(b *BoardDef) OnboardHardware {
 	return hw
 }
 
-// XPT2046 simulates the resistive touch SPI controller used on ESP32 CYD and ili9341-touch modules.
-// Normalised touch coordinates (tx, ty) in [0..1] map to 12-bit ADC readings 200..3900 matching Lioslab's cyd.test.ts.
+// XPT2046 simulates touch input for both XPT2046 resistive SPI (ESP32 CYD) and FT6336G I2C capacitive (ESP32-S3 ES3C28P).
+// Normalised touch coordinates (tx, ty) in [0..1] map to 12-bit SPI ADC readings or FT6336G pixel registers.
 type XPT2046 struct {
-	Touching bool
-	NormX    float32 // 0..1
-	NormY    float32 // 0..1
-	lastCmd  byte
+	Touching     bool
+	NormX        float32 // 0..1
+	NormY        float32 // 0..1
+	lastCmd      byte
+	i2cActive    bool
+	i2cWriteMode bool
+	i2cRegSet    bool
+	i2cReg       byte
+}
+
+// FT6336HandleI2C emulates the FocalTech FT6336G I2C capacitive touch controller at 7-bit address `addr` (0x38).
+func (x *XPT2046) FT6336HandleI2C(addr uint8, op, data uint32, widthPx, heightPx int) (uint32, bool) {
+	if addr == 0 {
+		return 0, false
+	}
+	switch op {
+	case I2COpStart:
+		a7 := byte((data >> 1) & 0x7F)
+		if a7 == addr {
+			x.i2cActive = true
+			x.i2cWriteMode = (data & 1) == 0
+			x.i2cRegSet = false
+			return 1, true
+		}
+		x.i2cActive = false
+		return 0, false
+	case I2COpStop:
+		if x.i2cActive {
+			x.i2cActive = false
+			return 0, true
+		}
+		return 0, false
+	case I2COpWrite:
+		if !x.i2cActive {
+			return 0, false
+		}
+		if !x.i2cRegSet {
+			x.i2cReg = byte(data & 0xFF)
+			x.i2cRegSet = true
+		}
+		return 1, true
+	case I2COpRead:
+		if !x.i2cActive {
+			return 0, false
+		}
+		reg := x.i2cReg
+		x.i2cReg++
+		if widthPx <= 0 {
+			widthPx = 320
+		}
+		if heightPx <= 0 {
+			heightPx = 240
+		}
+		px := uint16(min(widthPx-1, max(0, int(x.NormX*float32(widthPx)))))
+		py := uint16(min(heightPx-1, max(0, int(x.NormY*float32(heightPx)))))
+		switch reg {
+		case 0x02: // TD_STATUS: number of active touch points (0 or 1)
+			if x.Touching {
+				return 1, true
+			}
+			return 0, true
+		case 0x03: // P1_XH: event flag (0x80=Contact) | X[11:8]
+			if !x.Touching {
+				return 0x40, true
+			}
+			return uint32(0x80 | byte((px>>8)&0x0F)), true
+		case 0x04: // P1_XL: X[7:0]
+			return uint32(px & 0xFF), true
+		case 0x05: // P1_YH: touch ID 0 | Y[11:8]
+			return uint32((py >> 8) & 0x0F), true
+		case 0x06: // P1_YL: Y[7:0]
+			return uint32(py & 0xFF), true
+		case 0xA3: // Chip ID (FT6336G = 0x64)
+			return 0x64, true
+		case 0xA8: // FocalTech Vendor ID (0x11)
+			return 0x11, true
+		default:
+			return 0, true
+		}
+	}
+	return 0, false
 }
 
 // Transfer processes one SPI byte exchange with the XPT2046 touch controller.

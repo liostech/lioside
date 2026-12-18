@@ -51,6 +51,8 @@ type SimState struct {
 	SelectedBoard    bool
 	SelectionMode    string // "", "info", "config" (Lioslab web floating pill & expandable popover)
 	AddModalOpen     bool
+	PinoutModalOpen  bool
+	PinoutFilter     string
 	PartSearch       string
 	BoardPickerOpen  bool
 	BoardSearch      string
@@ -1203,8 +1205,16 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 			a.ResetSimulation()
 		}
 
-		// Searchable Board Selector Popover (29 official embedded Lioslab boards)
+		// Searchable Board Selector Popover (filtered to active PlatformIO MCU compatibility)
 		a.renderSimBoardPicker(c, b)
+
+		// Board Pinout Reference Diagram button (color-coded per-pin capabilities for every board)
+		if zedGhostBtn(c, icPinout, "Pinout", a.Sim.PinoutModalOpen).Tooltip("Open Interactive Color-Coded Board Pinout Reference").Clicked() {
+			a.Sim.PinoutModalOpen = !a.Sim.PinoutModalOpen
+			if a.Sim.PinoutFilter == "" {
+				a.Sim.PinoutFilter = "All"
+			}
+		}
 
 		// + Add Component button
 		if zedGhostBtn(c, icPlus, "Part", a.Sim.AddModalOpen).Tooltip("Add 2D Component (LED, Button, Pot, OLED, TFT, Sensor…)").Clicked() {
@@ -3951,16 +3961,27 @@ func (a *App) renderBoardPopoverBody(c *ui.Context, b *sim.Bench, d *sim.Diagram
 			if bd.LEDName != "" {
 				specRow("LED Pin", bd.LEDName)
 			}
+			ui.Box(c).Height(2)
+			if zedGhostBtn(c, icPinout, "View Full Pinout Diagram", false).Tooltip("Open interactive color-coded GPIO/SPI/I2C/UART/ADC pinout sheet").Clicked() {
+				a.Sim.SelectionMode = ""
+				a.Sim.PinoutFilter = "All"
+				a.Sim.PinoutModalOpen = true
+			}
 		})
 	} else {
 		ui.Column(c).FillWidth().Gap(8).Children(func() {
-			ui.Row(c).FillWidth().Gap(6).Children(func() {
+			ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
 				if zedGhostBtn(c, icRotateCW, fmt.Sprintf("Rotate (%d°)", d.BoardRotate), false).Clicked() {
 					a.RotateSimSelection()
 				}
 				if zedGhostBtn(c, icCpu, "Change Board…", false).Clicked() {
 					a.Sim.SelectionMode = ""
 					a.Sim.BoardPickerOpen = true
+				}
+				if zedGhostBtn(c, icPinout, "Pinout", false).Clicked() {
+					a.Sim.SelectionMode = ""
+					a.Sim.PinoutFilter = "All"
+					a.Sim.PinoutModalOpen = true
 				}
 			})
 			if a.Sim.Running {
@@ -4343,4 +4364,229 @@ func parseHexColor(hexStr string, fallback ui.Color) ui.Color {
 		return fallback
 	}
 	return ui.RGB(r, g, b)
+}
+
+func pinoutTagStyle(kind sim.PinTagKind) (bg, fg ui.Color) {
+	switch kind {
+	case sim.TagPower:
+		return ui.RGBA(224, 108, 117, 0.24), ui.RGB(252, 165, 165) // Red/coral power
+	case sim.TagGND:
+		return ui.RGBA(100, 116, 139, 0.28), ui.RGB(203, 213, 225) // Slate ground
+	case sim.TagI2C:
+		return ui.RGBA(56, 189, 248, 0.22), ui.RGB(125, 211, 252) // Cyan I2C
+	case sim.TagSPI:
+		return ui.RGBA(74, 222, 128, 0.22), ui.RGB(134, 239, 172) // Green SPI
+	case sim.TagUART:
+		return ui.RGBA(250, 204, 21, 0.22), ui.RGB(253, 224, 71) // Yellow UART
+	case sim.TagADC:
+		return ui.RGBA(148, 163, 184, 0.22), ui.RGB(226, 232, 240) // Cool gray-blue ADC
+	case sim.TagPWM:
+		return ui.RGBA(192, 132, 252, 0.22), ui.RGB(216, 180, 254) // Purple PWM
+	case sim.TagDAC:
+		return ui.RGBA(251, 146, 60, 0.24), ui.RGB(253, 186, 116) // Orange DAC
+	case sim.TagTouch:
+		return ui.RGBA(244, 114, 182, 0.22), ui.RGB(249, 168, 212) // Pink Touch
+	case sim.TagUSB:
+		return ui.RGBA(96, 165, 250, 0.22), ui.RGB(147, 197, 253) // Blue USB
+	case sim.TagOnboard:
+		return ui.RGBA(45, 212, 191, 0.22), ui.RGB(94, 234, 212) // Teal Onboard
+	case sim.TagWarn:
+		return ui.RGBA(245, 158, 11, 0.24), ui.RGB(252, 211, 77) // Amber Warning
+	default:
+		return Colors.Surface, Colors.TextMuted
+	}
+}
+
+// renderBoardPinoutDialog displays a RandomNerdTutorials-style color-coded pinout reference sheet
+// for any of the 30 built-in Lioslab boards (plus custom board.json boards).
+func (a *App) renderBoardPinoutDialog(c *ui.Context) {
+	if a.Sim == nil || !a.Sim.PinoutModalOpen || a.Sim.Bench == nil || a.Sim.Bench.Board == nil {
+		return
+	}
+	bd := a.Sim.Bench.Board
+	pinout := sim.PinoutForBoard(bd)
+	if a.Sim.PinoutFilter == "" {
+		a.Sim.PinoutFilter = "All"
+	}
+
+	renderTagPill := func(tag sim.PinTag) {
+		bg, fg := pinoutTagStyle(tag.Kind)
+		ui.Box(c).Padding(2, 5).Radius(3).Background(bg).Shrink(0).Children(func() {
+			ui.Text(c, tag.Label).Font("monospace").FontSize(9.5).FontWeight(600).TextColor(fg).NoWrap()
+		})
+	}
+
+	renderPinBadge := func(p sim.BoardPin) {
+		bg := Colors.Surface
+		fg := Colors.Text
+		if p.Kind == sim.PinVCC {
+			bg = ui.RGB(185, 28, 28)
+			fg = ui.RGB(255, 255, 255)
+		} else if p.Kind == sim.PinGND {
+			bg = ui.RGB(30, 34, 42)
+			fg = ui.RGB(226, 232, 240)
+		}
+		ui.Box(c).MinWidth(46).Padding(2, 6).Radius(3).Background(bg).Border(1, Colors.Border).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Text(c, p.Name).Font("monospace").FontSize(10).FontWeight(700).TextColor(fg).NoWrap()
+		})
+	}
+
+	ui.DialogBase(c, &a.Sim.PinoutModalOpen, func(backdrop ui.Element, panel ui.Element) {
+		backdrop.Background(ui.RGBA(0, 0, 0, 0.62)).AlignItems(ui.Center).Justify(ui.Center)
+		panel.
+			Width(880).
+			MaxHeight(640).
+			Background(Colors.Dock).
+			Border(1, Colors.Border).
+			Radius(10).
+			Padding(16).
+			Gap(10).
+			Shadow(0, 18, 44, 0, ui.RGBA(0, 0, 0, 0.6)).
+			Children(func() {
+				// Header row
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+					ui.Icon(c, icCpu).FontSize(15).TextColor(Colors.Accent)
+					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+						ui.Text(c, bd.Name+" — Pinout Reference").FontSize(14).FontWeight(700).TextColor(Colors.Text).NoWrap().Ellipsis("…")
+						ui.Text(c, fmt.Sprintf("%s · %s · %.1fV · %d pins",
+							strings.ToUpper(bd.Chip), strings.ToUpper(bd.Family), float64(bd.VCCmV)/1000.0, len(bd.Pins))).
+							Font("monospace").FontSize(10.5).TextColor(Colors.TextMuted).NoWrap()
+					})
+					if zedIconBtn(c, icClose, "Close Pinout", false).Clicked() {
+						a.Sim.PinoutModalOpen = false
+					}
+				})
+
+				// Interactive capability filter chips
+				filters := []string{"All", "I2C", "SPI", "UART", "ADC", "PWM", "Touch", "Power", "Onboard"}
+				ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Shrink(0).Children(func() {
+					for _, flt := range filters {
+						f := flt
+						active := strings.EqualFold(a.Sim.PinoutFilter, f)
+						chip := ui.ButtonBase(c).Key("pf-"+f).Padding(3, 8).Radius(4).Cursor(ui.CursorPointer)
+						fg := Colors.TextMuted
+						if active {
+							chip.Background(Colors.Selected).Border(1, Colors.Accent)
+							fg = Colors.Accent
+						} else {
+							chip.Background(Colors.Surface).Border(1, Colors.BorderSub)
+						}
+						chip.Children(func() {
+							ui.Text(c, f).FontSize(10.5).FontWeight(map[bool]int{true: 600, false: 400}[active]).TextColor(fg).NoWrap()
+						})
+						if chip.Clicked() {
+							a.Sim.PinoutFilter = f
+						}
+					}
+				})
+
+				// Scrollable Visual Pinout Diagram + Notes
+				ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Clip().Children(func() {
+					ui.Column(c).FillWidth().Gap(12).Children(func() {
+						// Main 3-column visual layout: Left Pins | Board SVG | Right Pins
+						ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+							if len(pinout.Left) > 0 {
+								ui.Column(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.End).Children(func() {
+									for i, entry := range pinout.Left {
+										if !entry.MatchesFilter(a.Sim.PinoutFilter) {
+											continue
+										}
+										ui.Row(c).Key(fmt.Sprintf("L-%d-%s", i, entry.Pin.Name)).Gap(4).AlignItems(ui.Center).Justify(ui.End).Wrap().Children(func() {
+											for j := len(entry.Tags) - 1; j >= 0; j-- {
+												renderTagPill(entry.Tags[j])
+											}
+											renderPinBadge(entry.Pin)
+										})
+									}
+								})
+							}
+
+							// Center Vector PCB Preview
+							boardSVG := sim.BoardSVG(bd)
+							maxW, maxH := float32(250), float32(340)
+							if len(pinout.Left) == 0 || len(pinout.Right) == 0 {
+								maxW = 340
+							}
+							scale := min(maxW/max(bd.Width, 1), maxH/max(bd.Height, 1))
+							if scale > 1.4 {
+								scale = 1.4
+							}
+							pw, ph := bd.Width*scale, bd.Height*scale
+							ui.Box(c).Width(pw+12).Height(ph+12).Padding(6).Radius(8).
+								Background(Colors.EditorBg).Border(1, Colors.BorderSub).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+								Children(func() {
+									if boardSVG != nil {
+										ui.Box(c).Width(pw).Height(ph).Draw(func(p *ui.Painter, r ui.Rect) {
+											p.Image(boardSVG, r, ui.Contain)
+										})
+									}
+								})
+
+							if len(pinout.Right) > 0 {
+								ui.Column(c).Grow(1).MinWidth(0).Gap(4).AlignItems(ui.Start).Children(func() {
+									for i, entry := range pinout.Right {
+										if !entry.MatchesFilter(a.Sim.PinoutFilter) {
+											continue
+										}
+										ui.Row(c).Key(fmt.Sprintf("R-%d-%s", i, entry.Pin.Name)).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
+											renderPinBadge(entry.Pin)
+											for _, tag := range entry.Tags {
+												renderTagPill(tag)
+											}
+										})
+									}
+								})
+							}
+						})
+
+						// Top & Bottom headers (for horizontal boards such as Arduino Uno / Nano / Mega)
+						if len(pinout.Top) > 0 || len(pinout.Bottom) > 0 {
+							ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
+								renderSideList := func(title string, list []sim.PinoutEntry) {
+									if len(list) == 0 {
+										return
+									}
+									ui.Column(c).Grow(1).MinWidth(0).Padding(8).Radius(6).Background(Colors.Surface).Border(1, Colors.BorderSub).Gap(4).Children(func() {
+										ui.Text(c, title).FontSize(10).FontWeight(600).TextColor(Colors.TextDim)
+										for i, entry := range list {
+											if !entry.MatchesFilter(a.Sim.PinoutFilter) {
+												continue
+											}
+											ui.Row(c).Key(fmt.Sprintf("%s-%d-%s", title, i, entry.Pin.Name)).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
+												renderPinBadge(entry.Pin)
+												for _, tag := range entry.Tags {
+													renderTagPill(tag)
+												}
+											})
+										}
+									})
+								}
+								renderSideList("TOP HEADER", pinout.Top)
+								renderSideList("BOTTOM HEADER", pinout.Bottom)
+							})
+						}
+
+						// Onboard Peripherals Summary (Displays, Touch, Audio, SD, RGB, Camera)
+						if len(pinout.OnboardNotes) > 0 {
+							ui.Column(c).FillWidth().Padding(8, 10).Radius(6).Background(Colors.Surface).Border(1, Colors.BorderSub).Gap(3).Children(func() {
+								ui.Text(c, "ONBOARD INTEGRATED PERIPHERALS").FontSize(9.5).FontWeight(700).TextColor(Colors.Accent)
+								for _, note := range pinout.OnboardNotes {
+									ui.Text(c, "• "+note).Font("monospace").FontSize(10).TextColor(Colors.Text)
+								}
+							})
+						}
+
+						// Hardware Warnings (SPI flash pins, input-only GPIOs, strapping pins)
+						if len(pinout.Warnings) > 0 {
+							ui.Column(c).FillWidth().Padding(8, 10).Radius(6).Background(Colors.WarningBg).Border(1, Colors.Warning).Gap(3).Children(func() {
+								for _, w := range pinout.Warnings {
+									ui.Text(c, w).FontSize(10.5).TextColor(Colors.Warning)
+								}
+							})
+						}
+					})
+				})
+			})
+	})
 }

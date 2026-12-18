@@ -271,6 +271,7 @@ func (a *App) renderDialogs(c *ui.Context) {
 
 	// 7. 2D Simulator Add Component Dialog
 	a.renderAddSimComponentDialog(c)
+	a.renderBoardPinoutDialog(c)
 
 	// 8. Linux 1-Click USB Port Permission Auto-Fix Dialog
 	a.renderUSBPermDialog(c)
