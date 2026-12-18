@@ -27,6 +27,7 @@ type Client struct {
 	nextID     int
 	pending    map[int]chan rpcMessage
 	rootDir    string
+	customPath string
 	ready      bool
 	status     string
 	openedDocs map[string]int
@@ -45,13 +46,19 @@ func NewClient(onDiags func(filePath string, diags []ext.Diagnostic), onStatus f
 	}
 }
 
-func discoverClangd() string {
-	for _, candidate := range []string{"clangd", "/usr/bin/clangd", "/opt/homebrew/opt/llvm/bin/clangd"} {
-		if p, err := exec.LookPath(candidate); err == nil {
-			return p
-		}
-	}
-	return ""
+// SetCustomPath configures an optional user-supplied clangd binary path override.
+func (c *Client) SetCustomPath(p string) {
+	c.mu.Lock()
+	c.customPath = strings.TrimSpace(p)
+	c.mu.Unlock()
+}
+
+func (c *Client) resolvedClangd() string {
+	c.mu.Lock()
+	custom := c.customPath
+	c.mu.Unlock()
+	bin, _ := DiscoverClangd(custom)
+	return bin
 }
 
 // Ready reports whether clangd initialized successfully.
@@ -82,7 +89,7 @@ func (c *Client) setStatus(st string) {
 func (c *Client) Start(ctx context.Context, rootDir string) error {
 	c.Stop()
 
-	bin := discoverClangd()
+	bin := c.resolvedClangd()
 	if bin == "" {
 		c.setStatus("LSP: fallback (no clangd)")
 		return errors.New("clangd not found")

@@ -597,13 +597,35 @@ func (a *App) renderStatusBar(c *ui.Context) {
 				}
 			} else {
 				lspCol := Colors.TextMuted
-				if strings.Contains(a.LSPStatus, "ready") {
+				lspTip := "C/C++ Language Server (clangd — Optional) — Click to install or configure"
+				if a.ClangdInstall.Installing {
+					lspCol = Colors.Accent
+					lspTip = "Installing clangd — Click to view progress"
+				} else if strings.Contains(a.LSPStatus, "ready") {
 					lspCol = Colors.Success
+					lspTip = "clangd active — Click to inspect, restart, or manage"
+				} else if !a.ClangdInstall.Status.Installed {
+					lspTip = "clangd not installed (optional) — Click to enable full C/C++ autocomplete & go-to-definition"
 				}
-				ui.Row(c).Gap(4).Padding(0, 4).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, icCheck).FontSize(11).TextColor(lspCol)
-					ui.Text(c, a.LSPStatus).FontSize(11).TextColor(Colors.TextMuted).NoWrap()
+				lspBtn := ui.ButtonBase(c).
+					Height(20).Padding(0, 5).Gap(4).Radius(4).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).
+					Tooltip(lspTip)
+				if lspBtn.Hovered() {
+					lspBtn.Background(Colors.SurfaceHov)
+				}
+				lspBtn.Children(func() {
+					if a.ClangdInstall.Installing {
+						ui.Spinner(c).FontSize(10).TextColor(Colors.Accent).Label("Installing clangd")
+						ui.Text(c, "Installing clangd…").FontSize(11).TextColor(Colors.Accent).NoWrap()
+					} else {
+						ui.Icon(c, icCheck).FontSize(11).TextColor(lspCol)
+						ui.Text(c, a.LSPStatus).FontSize(11).TextColor(Colors.TextMuted).NoWrap()
+					}
 				})
+				if lspBtn.Clicked() {
+					a.OpenClangdSettings()
+				}
 				if a.PIOAvailable && a.PIOVersion != "" {
 					ver := strings.Replace(a.PIOVersion, "PlatformIO Core, version ", "PIO ", 1)
 					if zedGhostBtn(c, nil, ver, false).Tooltip("PlatformIO Core Runtime — Click to inspect or reinstall").Clicked() {
@@ -673,6 +695,9 @@ func (a *App) paletteItems() []command.Item {
 		{ID: "app.check_updates", Title: "Check for Updates…", Detail: "Check GitHub Releases for newer signed lioside versions", Keywords: "update upgrade version release sparkle"},
 		{ID: "app.keybindings", Title: "Configure Keybindings / Shortcuts…", Detail: "Customize any keyboard shortcut", Keywords: "shortcuts keybindings hotkeys remap keys"},
 		{ID: "app.pio_install", Title: "PlatformIO: Install / Configure PlatformIO Core…", Detail: "1-click isolated installer or custom pio binary path", Keywords: "install setup platformio core runtime python pio"},
+		{ID: "lsp.install_clangd", Title: "LSP: Install / Configure clangd (Optional C/C++ Autocomplete)…", Detail: "Optional 1-click LLVM clangd installer for macOS, Linux & Windows", Keywords: "lsp clangd install autocomplete intellisense c++ cpp language server"},
+		{ID: "lsp.restart", Title: "LSP: Restart clangd Language Server", Detail: "Reload clangd and re-sync open C/C++ buffers", Keywords: "lsp clangd restart reload intellisense", Disabled: !hasProj},
+		{ID: "lsp.uninstall_clangd", Title: "LSP: Remove Managed clangd", Detail: "Delete lioside's managed clangd files and revert to fallback/system", Keywords: "lsp clangd remove uninstall delete", Disabled: !a.ClangdInstall.Status.Managed},
 		{ID: "view.agent", Title: "AI: Toggle AI Assistant Panel (ACP / LiteLLM)", Detail: "Antigravity, Claude Code, Codex, or LiteLLM Gateway", Keywords: "ai agent acp claude codex antigravity litellm assistant chat", Shortcut: a.CmdShortcut("view.agent")},
 		{ID: "agent.settings", Title: "AI: Configure ACP Agents & LiteLLM Gateway…", Detail: "Set Base URL, API Key, Model, or custom ACP CLI", Keywords: "ai acp litellm openrouter gateway api key model"},
 		{ID: "pio.simulate", Title: "Simulator: Run / Toggle Lioslab 2D Workbench", Detail: "Emulate MCU firmware with 2D board, parts, wiring & OLED/TFT", Keywords: "simulator sim lioslab wasm emulate board led oled tft", Shortcut: a.CmdShortcut("pio.simulate")},
@@ -761,6 +786,12 @@ func (a *App) dispatchCommand(id string) {
 		a.SettingsOpen = true
 	case "app.pio_install":
 		a.OpenPIOInstaller()
+	case "lsp.install_clangd":
+		a.OpenClangdSettings()
+	case "lsp.restart":
+		a.RestartLSPAsync()
+	case "lsp.uninstall_clangd":
+		a.UninstallClangdAsync()
 	case "app.zoom_in":
 		a.Prefs.EditorFontSize = min(24, a.Prefs.EditorFontSize+1)
 		a.ApplyEditorPrefs()

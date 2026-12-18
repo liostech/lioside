@@ -52,8 +52,9 @@ type AppState struct {
 	// User-customized keybindings: actionID -> spec (e.g. "pio.build": "Cmd+Shift+B")
 	Keybindings map[string]string `json:"keybindings,omitempty"`
 
-	// Optional custom PlatformIO CLI path override (e.g. custom venv, Nix, or bundled sidecar)
-	PIOPath string `json:"pio_path,omitempty"`
+	// Optional custom PlatformIO CLI & clangd LSP path overrides
+	PIOPath    string `json:"pio_path,omitempty"`
+	ClangdPath string `json:"clangd_path,omitempty"`
 
 	// AI Assistant (ACP v1 + LiteLLM / OpenAI-compatible Gateway)
 	ActiveAgentID        string `json:"active_agent_id,omitempty"`

@@ -513,10 +513,14 @@ func (a *App) renderSettingsModal(c *ui.Context) {
 					if zedGhostBtn(c, nil, lbl, active).Clicked() {
 						a.SettingsTab = idx
 						a.RecordingShortcutID = ""
+						if idx == 2 {
+							a.RefreshClangdStatusAsync()
+						}
 					}
 				}
 				tabBtn("General", 0)
 				tabBtn("Keybindings", 1)
+				tabBtn("Tools & LSP", 2)
 
 				ui.Box(c).Grow(1)
 				ui.Text(c, a.ShortcutLabel("app.settings")).Font(a.MonoFont()).FontSize(11).TextColor(Colors.TextDim)
@@ -529,6 +533,8 @@ func (a *App) renderSettingsModal(c *ui.Context) {
 
 		if a.SettingsTab == 1 {
 			a.renderKeybindingsTab(c)
+		} else if a.SettingsTab == 2 {
+			a.renderToolsLSPTab(c)
 		} else {
 			// Section: Typography
 			ui.Text(c, "EDITOR & TYPOGRAPHY").FontSize(10).FontWeight(700).TextColor(Colors.TextDim).Padding(12, 16, 4, 16)
@@ -688,15 +694,21 @@ func (a *App) renderSettingsModal(c *ui.Context) {
 						a.Prefs.ResetAllShortcuts()
 						a.SaveAppState()
 					}
+				} else if a.SettingsTab == 2 {
+					if zedGhostBtn(c, icRefresh, "Refresh Status", false).Tooltip("Re-check clangd and PlatformIO Core availability").Clicked() {
+						a.RefreshClangdStatusAsync()
+					}
 				} else {
 					if zedGhostBtn(c, icRefresh, "Reset Defaults", false).Tooltip("Restore default font and layout preferences").Clicked() {
 						recents := a.Prefs.RecentProjects
 						lastProj := a.Prefs.LastProject
 						keys := a.Prefs.Keybindings
+						clangdPath := a.Prefs.ClangdPath
 						a.Prefs = config.DefaultState()
 						a.Prefs.RecentProjects = recents
 						a.Prefs.LastProject = lastProj
 						a.Prefs.Keybindings = keys
+						a.Prefs.ClangdPath = clangdPath
 						a.ApplyEditorPrefs()
 					}
 				}
@@ -810,6 +822,177 @@ func (a *App) renderKeybindingsTab(c *ui.Context) {
 				})
 			}
 		})
+	})
+}
+
+func (a *App) renderToolsLSPTab(c *ui.Context) {
+	ci := &a.ClangdInstall
+	st := ci.Status
+
+	ui.Column(c).FillWidth().Padding(12, 16, 16, 16).Gap(12).Children(func() {
+		// Section: Optional clangd C/C++ Language Server
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, "C/C++ LANGUAGE SERVER (CLANGD)").FontSize(10).FontWeight(700).TextColor(Colors.TextDim).Grow(1)
+			statusChip(c, "Optional", Colors.Surface, Colors.TextMuted)
+		})
+
+		ui.Text(c, "Enable full C/C++ autocompletion, hover docs, go-to-definition, and live diagnostics on macOS, Linux, and Windows. Installing clangd is completely optional — lioside works without it using its built-in fallback.").
+			FontSize(11.5).TextColor(Colors.TextMuted)
+
+		// Status summary card
+		ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(6).
+			Background(Colors.Dock).Border(1, Colors.Border).
+			Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					if st.Installed {
+						ui.Icon(c, icCheck).FontSize(13).TextColor(Colors.Success)
+						lbl := "Installed (System)"
+						if st.Managed {
+							lbl = "Installed (Managed by lioside)"
+						} else if strings.TrimSpace(a.Prefs.ClangdPath) != "" {
+							lbl = "Installed (Custom Path)"
+						}
+						ui.Text(c, lbl).FontSize(12).FontWeight(600).TextColor(Colors.Success).Grow(1)
+						if st.Version != "" {
+							statusChip(c, st.Version, Colors.SuccessBg, Colors.Success)
+						}
+					} else {
+						ui.Icon(c, icInfo).FontSize(13).TextColor(Colors.TextMuted)
+						ui.Text(c, "Not Installed (Using built-in fallback)").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					}
+				})
+
+				if st.Path != "" {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "Binary:").FontSize(10.5).TextColor(Colors.TextDim)
+						ui.Text(c, st.Path).Font(a.MonoFont()).FontSize(10.5).TextColor(Colors.TextMuted)
+					})
+				}
+				if st.ManagedDir != "" {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "Managed dir:").FontSize(10.5).TextColor(Colors.TextDim)
+						ui.Text(c, st.ManagedDir).Font(a.MonoFont()).FontSize(10.5).TextColor(Colors.TextMuted)
+					})
+				}
+				if st.PlatformHint != "" {
+					ui.Text(c, st.PlatformHint).FontSize(10.5).TextColor(Colors.TextDim)
+				}
+			})
+
+		// Live install progress bar
+		if ci.Installing {
+			ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(6).
+				Background(Colors.Surface).Border(1, Colors.Border).
+				Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Spinner(c).FontSize(11).TextColor(Colors.Accent).Label("Installing clangd")
+						stage := ci.Stage
+						if stage == "" {
+							stage = "Installing clangd…"
+						}
+						ui.Text(c, stage).FontSize(11.5).FontWeight(500).TextColor(Colors.Text).Grow(1)
+						if ci.TotalBytes > 0 {
+							pct := float64(ci.DoneBytes) / float64(ci.TotalBytes) * 100
+							ui.Text(c, fmt.Sprintf("%.1f / %.1f MB (%.0f%%)", float64(ci.DoneBytes)/(1024*1024), float64(ci.TotalBytes)/(1024*1024), pct)).
+								Font(a.MonoFont()).FontSize(10.5).TextColor(Colors.TextMuted).NoWrap()
+						} else if ci.DoneBytes > 0 {
+							ui.Text(c, fmt.Sprintf("%.1f MB", float64(ci.DoneBytes)/(1024*1024))).
+								Font(a.MonoFont()).FontSize(10.5).TextColor(Colors.TextMuted).NoWrap()
+						}
+					})
+					prog := -1.0
+					if ci.TotalBytes > 0 {
+						prog = float64(ci.DoneBytes) / float64(ci.TotalBytes)
+						if prog > 1 {
+							prog = 1
+						}
+					}
+					ui.Progress(c, prog).TextColor(Colors.Accent).Background(Colors.Chrome).Height(4).FillWidth().Label("clangd download progress")
+					ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+						if compactBtn(c, "Cancel", false).Padding(0, 10).Clicked() {
+							a.CancelClangdInstall()
+						}
+					})
+				})
+		} else {
+			// Action buttons row
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				if st.CanAutoInstall {
+					lbl := "Install clangd"
+					bg := Colors.Accent
+					fg := ui.RGB(20, 24, 30)
+					if st.Installed {
+						lbl = "Reinstall / Update Managed"
+						bg = Colors.AccentBg
+						fg = Colors.Accent
+					}
+					if accentPill(c, lbl, bg, fg, false).Padding(0, 14).Clicked() {
+						a.InstallClangdAsync()
+					}
+				}
+				if st.Installed {
+					if compactBtn(c, "Restart LSP", false).Padding(0, 10).Tooltip("Restart clangd for the active project").Clicked() {
+						a.RestartLSPAsync()
+					}
+				}
+				if st.Managed {
+					if accentPill(c, "Remove Managed", Colors.DangerBg, Colors.Danger, false).Padding(0, 10).Tooltip("Delete lioside's managed clangd files").Clicked() {
+						a.UninstallClangdAsync()
+					}
+				}
+			})
+		}
+
+		// Optional custom binary path override
+		ui.Column(c).FillWidth().Gap(5).PaddingTop(4).
+			BorderWidth(1, 0, 0, 0).BorderColor(Colors.BorderSub).
+			Children(func() {
+				ui.Text(c, "Custom clangd Binary Path (Optional Override)").FontSize(11).FontWeight(500).TextColor(Colors.TextMuted).PaddingTop(6)
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					inp := ui.TextInput(c, &ci.CustomPath).Placeholder("Leave empty for auto-detect, or set /path/to/clangd").Grow(1)
+					if inp.Submitted() {
+						a.ApplyCustomClangdPath()
+					}
+					if accentPill(c, "Apply", Colors.AccentBg, Colors.Accent, false).Padding(0, 10).Clicked() {
+						a.ApplyCustomClangdPath()
+					}
+					if strings.TrimSpace(a.Prefs.ClangdPath) != "" {
+						if compactBtn(c, "Clear", false).Padding(0, 8).Clicked() {
+							ci.CustomPath = ""
+							a.ApplyCustomClangdPath()
+						}
+					}
+				})
+			})
+
+		if ci.Error != "" {
+			ui.Box(c).FillWidth().Padding(8, 10).Radius(5).
+				Background(Colors.DangerBg).Border(1, ui.RGBA(224, 108, 117, 0.45)).
+				Children(func() {
+					ui.Text(c, ci.Error).Font(a.MonoFont()).FontSize(10.5).TextColor(Colors.Danger)
+				})
+		}
+
+		// Companion section: PlatformIO Core
+		ui.Column(c).FillWidth().Gap(6).PaddingTop(8).
+			BorderWidth(1, 0, 0, 0).BorderColor(Colors.BorderSub).
+			Children(func() {
+				ui.Text(c, "PLATFORMIO CORE").FontSize(10).FontWeight(700).TextColor(Colors.TextDim)
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					pioDesc := "Not found"
+					if a.PIOAvailable {
+						pioDesc = a.PIOVersion
+						if pioDesc == "" {
+							pioDesc = a.PIO.Binary()
+						}
+					}
+					ui.Text(c, pioDesc).Font(a.MonoFont()).FontSize(11).TextColor(Colors.TextMuted).Grow(1)
+					if compactBtn(c, "Configure PlatformIO…", false).Padding(0, 10).Clicked() {
+						a.SettingsOpen = false
+						a.OpenPIOInstaller()
+					}
+				})
+			})
 	})
 }
 

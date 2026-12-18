@@ -132,6 +132,18 @@ type PIOInstallState struct {
 	cancel         context.CancelFunc
 }
 
+// ClangdInstallState tracks optional clangd C/C++ language server installation & status.
+type ClangdInstallState struct {
+	Status     lsp.ClangdInfo
+	Installing bool
+	Stage      string
+	DoneBytes  int64
+	TotalBytes int64
+	Error      string
+	CustomPath string
+	cancel     context.CancelFunc
+}
+
 // OpenTab holds a live file buffer, editor state, diff state, and debug breakpoints.
 type OpenTab struct {
 	Path          string
@@ -272,13 +284,14 @@ type App struct {
 	// Persisted user preferences & recent projects
 	Prefs               config.AppState
 	SettingsOpen        bool
-	SettingsTab         int    // 0 = General, 1 = Keybindings
+	SettingsTab         int    // 0 = General, 1 = Keybindings, 2 = Tools & LSP
 	RecordingShortcutID string // non-empty while capturing a new key combo
 	ShortcutFilter      string
 
 	// Overlays / Modals
 	Palette          command.State
 	PIOInstall       PIOInstallState
+	ClangdInstall    ClangdInstallState
 	NewProjOpen      bool
 	NewProjName      string
 	NewProjParent    string
@@ -392,6 +405,8 @@ func NewApp() *App {
 			})
 		},
 	)
+	a.LSP.SetCustomPath(prefs.ClangdPath)
+	a.ClangdInstall.CustomPath = prefs.ClangdPath
 	a.Registry = ext.NewRegistry(hostBridge{app: a})
 	a.Registry.OnChange(func() {
 		a.invalidateUI()
@@ -428,6 +443,10 @@ func (a *App) bootstrapAsync() {
 		})
 	}
 	a.RefreshPorts()
+	clangdInfo := lsp.CheckClangdStatus(a.Prefs.ClangdPath)
+	a.updateUI(func() {
+		a.ClangdInstall.Status = clangdInfo
+	})
 	if a.ShowAgentPanel && a.Agent != nil {
 		a.updateUI(func() {
 			a.ConnectAgentAsync()
@@ -440,6 +459,9 @@ func (a *App) Shutdown() {
 	a.SaveAppState()
 	if a.BuildCancel != nil {
 		a.BuildCancel()
+	}
+	if a.ClangdInstall.cancel != nil {
+		a.ClangdInstall.cancel()
 	}
 	if a.Agent != nil {
 		a.DisconnectAgent()
@@ -2274,6 +2296,171 @@ func (a *App) restartLSPAndSync(dir string) {
 			}
 		}
 	})
+}
+
+// --- Optional clangd C/C++ Language Server Installer ---
+
+// OpenClangdSettings opens Settings directly on the Tools & LSP tab and refreshes clangd status.
+func (a *App) OpenClangdSettings() {
+	a.RecordingShortcutID = ""
+	a.SettingsTab = 2
+	a.SettingsOpen = true
+	a.RefreshClangdStatusAsync()
+}
+
+// RefreshClangdStatusAsync probes system & managed clangd installations in the background (never downloads).
+func (a *App) RefreshClangdStatusAsync() {
+	customPath := a.Prefs.ClangdPath
+	go func() {
+		st := lsp.CheckClangdStatus(customPath)
+		a.updateUI(func() {
+			a.ClangdInstall.Status = st
+		})
+	}()
+}
+
+// InstallClangdAsync downloads and installs the official LLVM clangd binary for macOS, Linux, or Windows into lioside's managed tools dir.
+func (a *App) InstallClangdAsync() {
+	if a.ClangdInstall.Installing {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	a.ClangdInstall.Installing = true
+	a.ClangdInstall.Stage = "Checking latest official LLVM clangd release…"
+	a.ClangdInstall.DoneBytes = 0
+	a.ClangdInstall.TotalBytes = 0
+	a.ClangdInstall.Error = ""
+	a.ClangdInstall.cancel = cancel
+
+	projDir := a.ProjectDir
+	go func() {
+		defer cancel()
+		binPath, err := lsp.InstallClangd(ctx, func(stage string, done, total int64) {
+			a.updateUI(func() {
+				a.ClangdInstall.Stage = stage
+				a.ClangdInstall.DoneBytes = done
+				a.ClangdInstall.TotalBytes = total
+			})
+		})
+		if err != nil {
+			a.updateUI(func() {
+				a.ClangdInstall.Installing = false
+				a.ClangdInstall.cancel = nil
+				if ctx.Err() == context.Canceled {
+					a.ClangdInstall.Stage = "Cancelled"
+					a.ClangdInstall.Error = ""
+				} else {
+					a.ClangdInstall.Error = err.Error()
+				}
+			})
+			if ctx.Err() != context.Canceled {
+				a.queueToast("clangd Install Failed", err.Error(), true)
+			}
+			return
+		}
+
+		// Clear any stale custom path override so the newly installed managed clangd is active.
+		st := lsp.CheckClangdStatus("")
+		a.updateUI(func() {
+			a.ClangdInstall.Installing = false
+			a.ClangdInstall.cancel = nil
+			a.ClangdInstall.Stage = ""
+			a.ClangdInstall.Error = ""
+			a.ClangdInstall.CustomPath = ""
+			a.ClangdInstall.Status = st
+			a.Prefs.ClangdPath = ""
+			a.LSP.SetCustomPath("")
+			a.SaveAppState()
+		})
+
+		if projDir != "" {
+			a.restartLSPAndSync(projDir)
+		}
+		a.queueToast("clangd Installed", "C/C++ autocomplete & go-to-definition enabled ("+filepath.Base(binPath)+").", false)
+	}()
+}
+
+// CancelClangdInstall aborts an in-progress optional clangd download.
+func (a *App) CancelClangdInstall() {
+	if a.ClangdInstall.cancel != nil {
+		a.ClangdInstall.cancel()
+	}
+}
+
+// UninstallClangdAsync removes lioside's managed clangd binary and switches back to system clangd or built-in fallback.
+func (a *App) UninstallClangdAsync() {
+	if a.ClangdInstall.Installing {
+		return
+	}
+	projDir := a.ProjectDir
+	customPath := a.Prefs.ClangdPath
+	go func() {
+		if a.LSP != nil {
+			a.LSP.Stop()
+		}
+		if err := lsp.UninstallManagedClangd(""); err != nil {
+			a.updateUI(func() {
+				a.ClangdInstall.Error = err.Error()
+			})
+			a.queueToast("Remove clangd Failed", err.Error(), true)
+			return
+		}
+		st := lsp.CheckClangdStatus(customPath)
+		a.updateUI(func() {
+			a.ClangdInstall.Error = ""
+			a.ClangdInstall.Status = st
+		})
+		if projDir != "" {
+			a.restartLSPAndSync(projDir)
+		}
+		a.queueToast("Managed clangd Removed", "Reverted to system clangd or built-in fallback.", false)
+	}()
+}
+
+// ApplyCustomClangdPath validates and saves a user-provided clangd binary path (or clears it when empty).
+func (a *App) ApplyCustomClangdPath() {
+	p := strings.TrimSpace(a.ClangdInstall.CustomPath)
+	if p != "" {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			a.ClangdInstall.Error = "File not found: " + p
+			return
+		}
+	}
+	a.ClangdInstall.Error = ""
+	a.ClangdInstall.CustomPath = p
+	a.Prefs.ClangdPath = p
+	a.LSP.SetCustomPath(p)
+	a.SaveAppState()
+
+	projDir := a.ProjectDir
+	go func() {
+		st := lsp.CheckClangdStatus(p)
+		a.updateUI(func() {
+			a.ClangdInstall.Status = st
+		})
+		if projDir != "" {
+			a.restartLSPAndSync(projDir)
+		}
+		if p == "" {
+			a.queueToast("clangd Path Cleared", "Using automatic clangd discovery.", false)
+		} else {
+			a.queueToast("clangd Path Applied", p, false)
+		}
+	}()
+}
+
+// RestartLSPAsync restarts clangd for the active workspace and re-syncs open C/C++ buffers.
+func (a *App) RestartLSPAsync() {
+	if a.ProjectDir == "" {
+		a.RefreshClangdStatusAsync()
+		return
+	}
+	dir := a.ProjectDir
+	go func() {
+		a.restartLSPAndSync(dir)
+		a.queueToast("LSP Restarted", a.LSPStatus, false)
+	}()
 }
 
 // --- Serial Monitor ---
