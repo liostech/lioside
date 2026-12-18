@@ -1136,7 +1136,11 @@ func (a *App) saveActiveFile(autoSyncINI bool) {
 			a.SyncProjectDepsAsync()
 		}
 	} else if strings.EqualFold(tab.Name, "lioslab.json") {
+		a.reloadSimDiagramFromDisk()
 		a.triggerWorkspaceScan()
+	} else if strings.EqualFold(tab.Name, "board.json") {
+		sim.LoadCustomBoards(a.ProjectDir)
+		a.invalidateSimCanvas()
 	}
 	if lang.IsCCPP(tab.Path) {
 		a.PublishDiagnostics("compiler", tab.Path, nil)

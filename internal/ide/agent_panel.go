@@ -150,15 +150,26 @@ func (a *App) renderAgentStatusStrip(c *ui.Context) {
 			}
 			// When live config dropdowns (Model / Thinking / Mode) are loaded, keep status ultra-compact so selectors fit cleanly!
 			if len(a.Agent.ConfigOptions) > 0 || prof.Kind == acp.ProviderLiteLLM {
-				ui.Text(c, map[bool]string{true: "Ready", false: status}[a.Agent.Connected && !a.Agent.Streaming && !a.Agent.Connecting]).
-					FontSize(10.5).TextColor(Colors.TextDim).NoWrap()
-				ui.ScrollHorizontal(c).Grow(1).FillHeight().Scrollbars(false).Children(func() {
+				stLbl := "Ready"
+				if a.Agent.Connecting {
+					stLbl = "Connecting…"
+				} else if a.Agent.Streaming {
+					stLbl = "Working…"
+				} else if !a.Agent.Connected {
+					stLbl = status
+				}
+				ui.Box(c).MaxWidth(110).MinWidth(0).Clip().Shrink(0).Children(func() {
+					ui.Text(c, stLbl).FontSize(10.5).TextColor(Colors.TextDim).NoWrap().Ellipsis("…")
+				})
+				ui.ScrollHorizontal(c).Grow(1).MinWidth(0).FillHeight().Scrollbars(false).Children(func() {
 					ui.Row(c).FillHeight().Gap(5).AlignItems(ui.Center).Children(func() {
 						a.renderAgentConfigStrip(c, prof)
 					})
 				})
 			} else {
-				ui.Text(c, status).FontSize(11).TextColor(Colors.TextMuted).NoWrap().Grow(1)
+				ui.Box(c).Grow(1).MinWidth(0).Clip().Children(func() {
+					ui.Text(c, status).FontSize(11).TextColor(Colors.TextMuted).NoWrap().Ellipsis("…")
+				})
 				if !a.Agent.Connecting && !a.Agent.Connected && prof.Available {
 					if zedGhostBtn(c, icPlug, "Connect", false).Tooltip("Connect to ACP Agent now to load Model & Mode options").Clicked() {
 						a.ConnectAgentAsync()
@@ -366,21 +377,21 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 			// Collapsible Thinking block
 			if msg.Thought != "" {
 				thBtn := ui.ButtonBase(c).
-					FillWidth().Padding(4, 6).Gap(5).Radius(4).
-					Background(Colors.Surface).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					FillWidth().MinWidth(0).Padding(4, 8).Gap(5).Radius(4).
+					Background(Colors.Surface).AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Clip()
 				thBtn.Children(func() {
 					chev := icChevronRight
 					if msg.ShowThought {
 						chev = icChevronDown
 					}
-					ui.Icon(c, chev).FontSize(10).TextColor(Colors.TextMuted)
-					ui.Text(c, "Thinking").FontSize(11).FontWeight(500).TextColor(Colors.TextMuted)
+					ui.Icon(c, chev).FontSize(10).TextColor(Colors.TextMuted).Shrink(0)
+					ui.Text(c, "Thinking").FontSize(11).FontWeight(500).TextColor(Colors.TextMuted).NoWrap()
 				})
 				if thBtn.Clicked() {
 					msg.ShowThought = !msg.ShowThought
 				}
 				if msg.ShowThought {
-					ui.Box(c).FillWidth().Padding(6, 8).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
+					ui.Box(c).FillWidth().MinWidth(0).Padding(6, 8).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Clip().Children(func() {
 						ui.Text(c, msg.Thought).Font("monospace").FontSize(10.5).TextColor(Colors.TextDim)
 					})
 				}
@@ -421,7 +432,7 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 				row := ui.ButtonBase(c).
 					FillWidth().MinWidth(0).Padding(5, 8).Gap(6).Radius(4).
 					Background(Colors.Surface).Border(1, Colors.BorderSub).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Clip()
+					AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer).Clip()
 				if row.Hovered() {
 					row.Background(Colors.SurfaceHov)
 				}
@@ -429,22 +440,25 @@ func (a *App) renderAgentMessage(c *ui.Context, msg *AgentMessage) {
 					if tc.Status == "in_progress" || tc.Status == "pending" {
 						ui.Spinner(c).FontSize(10).TextColor(Colors.Accent).Label(tc.Title)
 					} else {
-						ui.Icon(c, tcIcon).FontSize(11).TextColor(tcCol)
+						ui.Icon(c, tcIcon).FontSize(11).TextColor(tcCol).Shrink(0)
 					}
-					title := tc.Title
-					if title == "" {
-						title = tc.Kind
-					}
-					ui.Text(c, title).Font("monospace").FontSize(11).TextColor(Colors.Text).NoWrap().Ellipsis("…").Grow(1).MinWidth(0)
+					title := compactToolTitle(tc.Title, tc.Kind)
+					ui.Box(c).Grow(1).MinWidth(0).Clip().Children(func() {
+						ui.Text(c, title).Font("monospace").FontSize(10.5).TextColor(Colors.Text).NoWrap().Ellipsis("…")
+					})
 					if tc.Status != "" {
-						ui.Text(c, tc.Status).FontSize(10).TextColor(tcCol).NoWrap().Shrink(0)
+						statusLbl := tc.Status
+						if statusLbl == "in_progress" {
+							statusLbl = "running"
+						}
+						ui.Text(c, statusLbl).FontSize(10).TextColor(tcCol).NoWrap().Shrink(0)
 					}
 				})
 				if row.Clicked() {
 					tc.Expanded = !tc.Expanded
 				}
 				if tc.Expanded && (tc.Input != "" || tc.Output != "") {
-					ui.Column(c).FillWidth().Padding(6, 8).Gap(4).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
+					ui.Column(c).FillWidth().MinWidth(0).Padding(6, 8).Gap(4).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Clip().Children(func() {
 						if tc.Input != "" {
 							ui.Text(c, "In: "+tc.Input).Font("monospace").FontSize(10).TextColor(Colors.TextDim)
 						}
@@ -878,11 +892,28 @@ func (a *App) openMarkdownLink(dest string) {
 
 func (a *App) renderAgentMarkdown(c *ui.Context, raw string, streaming bool) {
 	opts := a.ensureAgentMarkdownOpts()
-	ui.Box(c).FillWidth().MinWidth(0).Padding(1, 2).Children(func() {
+	ui.Box(c).FillWidth().MinWidth(0).Padding(1, 2).Clip().Children(func() {
 		if streaming {
 			markdown.Stream(c, raw, opts).FillWidth().MinWidth(0)
 		} else {
 			markdown.View(c, raw, opts).FillWidth().MinWidth(0)
 		}
 	})
+}
+
+// compactToolTitle keeps long ACP tool paths readable inside narrow sidebars while full details remain in expand view.
+func compactToolTitle(title, kind string) string {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return kind
+	}
+	if strings.Contains(t, "/mcp/lioside/") {
+		if idx := strings.LastIndex(t, "/"); idx >= 0 && idx+1 < len(t) {
+			return "MCP: " + strings.TrimSuffix(t[idx+1:], ".json")
+		}
+	}
+	if len(t) > 56 {
+		return t[:53] + "…"
+	}
+	return t
 }

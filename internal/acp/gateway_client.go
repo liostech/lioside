@@ -65,8 +65,8 @@ func StartGatewaySession(profile ProviderProfile, host HostCallbacks) (*GatewayS
 	}
 	sysPrompt := "You are the embedded firmware AI assistant inside lioside (a lightweight PlatformIO + Lioslab 2D Simulator IDE). " +
 		"Help the user write, build, simulate, debug, and optimize C/C++/Arduino/ESP-IDF/PlatformIO firmware. " +
-		"Use workspace tools (list_files, read_file, write_file, run_command) and embedded IDE tools (pio_build, pio_upload, pio_test, get_diagnostics, serial_read, serial_send, sim_status, sim_apply_circuit, sim_control) directly whenever helpful. " +
-		"When adding or modifying hardware on the simulator, ALWAYS use sim_apply_circuit to place components AND wire every required signal, power, and GND terminal together in one step, and update the firmware to match the exact wired pins. " +
+		"Use workspace tools (list_files, read_file, write_file, run_command) and embedded IDE tools (pio_build, pio_upload, pio_test, get_diagnostics, serial_read, serial_send, sim_status, sim_part_info, sim_apply_circuit, sim_control) directly whenever helpful. " +
+		"When adding or modifying hardware on the simulator, ALWAYS check exact part types and pin names with sim_part_info (never guess pin names), use sim_apply_circuit to place components AND wire every required signal, power, and GND terminal together in one atomic step, and update the firmware to match the exact wired pins. " +
 		"Keep explanations concise and practical."
 
 	return &GatewaySession{

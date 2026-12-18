@@ -883,6 +883,9 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 		}
 		return sb.String(), nil
 
+	case "sim_part_info":
+		return sim.FormatPartCatalogQuery(strArg("query")), nil
+
 	case "sim_control":
 		if a.Sim == nil || a.Sim.Bench == nil {
 			return "", errors.New("simulator unavailable")
@@ -916,6 +919,8 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 				if a.Sim.Bench.Board != nil {
 					boardName = a.Sim.Bench.Board.Name
 				}
+				a.syncOpenSimDiagramTab()
+				a.invalidateSimCanvas()
 			})
 			if boardName == "" {
 				boardName = sim.BoardByID(boardID).Name
@@ -942,7 +947,8 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 					}
 				})
 				if createdID != "" {
-					a.Sim.Bench.MarkDirty()
+					a.syncOpenSimDiagramTab()
+					a.invalidateSimCanvas()
 				}
 			})
 			if createdID == "" {
@@ -952,7 +958,11 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 				createdID, createdName, createdType, strings.Join(pinNames, ", ")), nil
 		case "remove_part":
 			pid := strArg("partId")
-			a.updateUISync(ctx, func() { a.RemoveSimComponent(pid) })
+			a.updateUISync(ctx, func() {
+				a.RemoveSimComponent(pid)
+				a.syncOpenSimDiagramTab()
+				a.invalidateSimCanvas()
+			})
 			return "Removed component " + pid, nil
 		case "set_wire", "add_wire":
 			pp := strArg("partPin")
@@ -992,7 +1002,8 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 					_ = sim.SaveDiagram(a.ProjectDir, d)
 				})
 				if wireErr == nil {
-					a.Sim.Bench.MarkDirty()
+					a.syncOpenSimDiagramTab()
+					a.invalidateSimCanvas()
 				}
 			})
 			if wireErr != nil {
@@ -1012,7 +1023,7 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 						}
 					}
 				})
-				a.Sim.Bench.MarkDirty()
+				a.invalidateSimCanvas()
 			})
 			return "Toggled " + pid, nil
 		case "set_value":
@@ -1026,7 +1037,7 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 						}
 					}
 				})
-				a.Sim.Bench.MarkDirty()
+				a.invalidateSimCanvas()
 			})
 			return fmt.Sprintf("Set %s value to %.1f.", pid, val), nil
 		case "press_board_button":
@@ -1040,6 +1051,7 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 			}
 			a.updateUISync(ctx, func() {
 				a.Sim.Bench.SetBoardButton(btnID, pressed)
+				a.invalidateUI()
 			})
 			return fmt.Sprintf("Set onboard button %s pressed=%v.", btnID, pressed), nil
 		case "touch_screen":
@@ -1051,6 +1063,7 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 			ty := float32(numArg("y", 0.5))
 			a.updateUISync(ctx, func() {
 				a.Sim.Bench.SetTouch(pressed, tx, ty)
+				a.invalidateUI()
 			})
 			return fmt.Sprintf("Set touchscreen touching=%v at (%.2f, %.2f).", pressed, tx, ty), nil
 		default:
@@ -1176,7 +1189,8 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 				_ = sim.SaveDiagram(a.ProjectDir, d)
 			})
 			if applyErr == nil {
-				b.MarkDirty()
+				a.syncOpenSimDiagramTab()
+				a.invalidateSimCanvas()
 			}
 		})
 
@@ -1287,9 +1301,17 @@ func (a *App) buildAgentPromptBlocks(userText string) ([]acp.ContentBlock, []str
 		chips = append(chips, "Serial Log")
 	}
 
-	if a.Agent.AttachSim && a.Sim != nil && a.Sim.Bench != nil {
+	if a.Sim != nil && a.Sim.Bench != nil && (a.Agent.AttachSim || sim.PromptMentionsHardware(userText)) {
 		ctxParts = append(ctxParts, "--- Lioslab 2D Simulator State ---\n"+a.Sim.Bench.SummaryForAI(a.Sim.virtualTimeUs()))
-		chips = append(chips, "Sim State")
+		if partCtx := sim.FormatPartsContextForPrompt(userText, a.Sim.Bench.Diagram); partCtx != "" {
+			ctxParts = append(ctxParts, partCtx)
+		}
+		ctxParts = append(ctxParts, sim.WiringSkillSummary())
+		if a.Agent.AttachSim {
+			chips = append(chips, "Sim State")
+		} else {
+			chips = append(chips, "Sim Guide")
+		}
 	}
 
 	blocks := make([]acp.ContentBlock, 0, 2)
@@ -1392,9 +1414,73 @@ func (a *App) acpWriteFile(rawPath, content string) error {
 			a.ReloadWorkspace()
 			a.OpenFile(target)
 		}
+		base := filepath.Base(target)
+		if strings.EqualFold(base, "lioslab.json") {
+			a.reloadSimDiagramFromDisk()
+		} else if strings.EqualFold(base, "board.json") {
+			sim.LoadCustomBoards(a.ProjectDir)
+			a.invalidateSimCanvas()
+		}
 		a.queueToast("Agent Updated File", shortRelPath(a.ProjectDir, target), false)
 	})
 	return nil
+}
+
+// invalidateSimCanvas drops routed wire & offscreen static canvas caches and schedules a repaint
+// so AI/MCP or external edits to the 2D simulator ALWAYS appear immediately on screen.
+func (a *App) invalidateSimCanvas() {
+	if a.Sim != nil {
+		a.Sim.wireCacheKey = ""
+		a.Sim.cachedWires = nil
+		a.Sim.staticCanvasKey = ""
+		a.Sim.staticCanvas = nil
+		if a.Sim.Bench != nil {
+			a.Sim.Bench.MarkDirty()
+		}
+	}
+	a.invalidateUI()
+}
+
+// syncOpenSimDiagramTab refreshes an open clean lioslab.json editor buffer right after MCP/UI saves it.
+func (a *App) syncOpenSimDiagramTab() {
+	if a.ProjectDir == "" {
+		return
+	}
+	dPath := filepath.Clean(sim.DiagramPath(a.ProjectDir))
+	raw, err := os.ReadFile(dPath)
+	if err != nil {
+		return
+	}
+	text := string(raw)
+	for _, tab := range a.Tabs {
+		if tab != nil && filepath.Clean(tab.Path) == dPath && tab.Editor != nil && tab.Editor.Buffer != nil {
+			if tab.Editor.Buffer.String() != text {
+				tab.Editor.Buffer.Reset(text)
+				tab.Editor.Buffer.MarkSaved()
+				if tab.Original != nil {
+					tab.Original.Reset(text)
+				}
+			}
+			break
+		}
+	}
+}
+
+// reloadSimDiagramFromDisk immediately parses <project>/lioslab.json and applies it to the live bench.
+func (a *App) reloadSimDiagramFromDisk() {
+	if a.ProjectDir == "" {
+		return
+	}
+	raw, err := os.ReadFile(sim.DiagramPath(a.ProjectDir))
+	if err != nil {
+		return
+	}
+	var d sim.Diagram
+	if json.Unmarshal(raw, &d) != nil || d.Board == "" {
+		return
+	}
+	canon, _ := json.Marshal(&d)
+	a.hotReloadSimDiagram(&d, canon)
 }
 
 func (a *App) acpListFiles() ([]string, error) {

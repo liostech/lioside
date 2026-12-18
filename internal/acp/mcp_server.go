@@ -94,6 +94,16 @@ func EmbeddedToolCatalog() []EmbeddedToolDef {
 			},
 		},
 		{
+			Name:        "sim_part_info",
+			Description: "Look up exact Lioslab simulator component types, pin terminal names, and electrical wiring rules (mirroring Lioslab's part catalog). Call this BEFORE wiring unfamiliar parts so you never guess pin names or part types. Omit query to list all valid component types grouped by category.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "Optional component type or keyword to inspect (e.g. 'servo', 'buzzer', 'oled', 'led', 'button', 'potentiometer', 'dht22', 'hc-sr04', 'ili9341'), or empty to list all valid component types by category"},
+				},
+			},
+		},
+		{
 			Name:        "sim_control",
 			Description: "Control the Lioslab 2D simulator: start, pause, step, rewind, reset, switch_board, add_part, remove_part, set_wire, add_wire, toggle_button, set_value, press_board_button, or touch_screen. For adding and wiring one or more components together, prefer sim_apply_circuit.",
 			InputSchema: map[string]any{

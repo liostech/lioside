@@ -337,8 +337,15 @@ func (a *App) hotReloadSimDiagram(incoming *sim.Diagram, incomingCanonical []byt
 		return
 	}
 
-	// Preserve default sensor/potentiometer values if omitted in external JSON
+	// Normalize board ID, part types, default sensor values, and wire terminal aliases from external/AI edits
+	bd := sim.BoardByID(incoming.Board)
+	if bd != nil && bd.ID != "" {
+		incoming.Board = bd.ID
+	}
 	for _, p := range incoming.Parts {
+		if spec, ok := sim.PartSpecByType(p.Type); ok {
+			p.Type = spec.Type
+		}
 		if p.Type == "potentiometer" && p.Value == 0 {
 			p.Value = 50
 		}
@@ -349,9 +356,22 @@ func (a *App) hotReloadSimDiagram(incoming *sim.Diagram, incomingCanonical []byt
 			p.Value = 25
 		}
 	}
+	for i := range incoming.Wires {
+		if nf, err := incoming.NormalizeTerminal(bd, incoming.Wires[i].From); err == nil && nf != "" {
+			incoming.Wires[i].From = nf
+		}
+		if nt, err := incoming.NormalizeTerminal(bd, incoming.Wires[i].To); err == nil && nt != "" {
+			incoming.Wires[i].To = nt
+		}
+	}
 
 	a.Sim.Bench.WithReadLock(func() {
 		a.Sim.Bench.Diagram = incoming
 	})
+	a.Sim.wireCacheKey = ""
+	a.Sim.cachedWires = nil
+	a.Sim.staticCanvasKey = ""
+	a.Sim.staticCanvas = nil
 	a.Sim.Bench.MarkDirty()
+	a.invalidateUI()
 }

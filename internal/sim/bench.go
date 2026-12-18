@@ -366,18 +366,22 @@ func (d *Diagram) NormalizeTerminal(board *BoardDef, term string) (string, error
 					return p.ID + "." + sp.Name, nil
 				}
 			}
-			// Friendly terminal aliases (+/pos/sig/1, -/neg/gnd/2, anode/A, cathode/K)
+			// Friendly terminal aliases (+/pos/sig/1, -/neg/gnd/2, anode/A, cathode/K, servo V+/PWM, power VCC/VDD/VIN)
 			up := strings.ToUpper(pinName)
 			var want []string
 			switch up {
-			case "+", "POS", "POSITIVE", "PLUS", "SIG", "SIGNAL", "IN", "VCC", "ANODE", "A":
-				want = []string{"+", "A", "SIG", "IN", "VCC", "1"}
-			case "-", "NEG", "NEGATIVE", "MINUS", "GND", "GROUND", "CATHODE", "K", "C":
-				want = []string{"-", "K", "C", "GND", "2"}
+			case "SIG", "SIGNAL", "CTRL", "CONTROL", "PWM", "DATA", "DIN", "IN":
+				want = []string{"PWM", "SIG", "DATA", "DIN", "IN", "+", "A", "W", "OUT"}
+			case "VCC", "V+", "VDD", "VIN", "5V", "3V3", "3.3V", "PWR", "POWER":
+				want = []string{"VCC", "V+", "VDD", "VIN", "+", "2"}
+			case "+", "POS", "POSITIVE", "PLUS", "ANODE", "A":
+				want = []string{"+", "A", "V+", "VCC", "SIG", "PWM", "IN", "1"}
+			case "-", "NEG", "NEGATIVE", "MINUS", "GND", "GROUND", "VSS", "CATHODE", "K", "C", "COM":
+				want = []string{"-", "GND", "VSS", "K", "C", "COM", "2"}
 			case "1":
-				want = []string{"1", "+", "A"}
+				want = []string{"1", "1a", "+", "A"}
 			case "2":
-				want = []string{"2", "-", "K", "C"}
+				want = []string{"2", "2a", "-", "K", "C"}
 			}
 			for _, w := range want {
 				for _, sp := range spec.Pins {

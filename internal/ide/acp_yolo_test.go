@@ -215,4 +215,73 @@ func TestSimControlAddPartAndWireNormalization(t *testing.T) {
 	if !a.Sim.Bench.Touch.Touching {
 		t.Fatalf("expected Touch.Touching=true")
 	}
+
+	// 6. sim_part_info returns exact pinouts & sim_apply_circuit invalidates cached canvas/wires
+	partOut, err := a.executeEmbeddedTool(context.Background(), "sim_part_info", map[string]any{"query": "servo"})
+	if err != nil {
+		t.Fatalf("sim_part_info failed: %v", err)
+	}
+	if !strings.Contains(partOut, "<id>.PWM") || !strings.Contains(partOut, "<id>.V+") || !strings.Contains(partOut, "<id>.GND") {
+		t.Fatalf("expected exact servo pins in sim_part_info, got:\n%s", partOut)
+	}
+
+	a.Sim.wireCacheKey = "stale-wire-cache"
+	a.Sim.staticCanvasKey = "stale-canvas-cache"
+	if _, err := a.executeEmbeddedTool(context.Background(), "sim_apply_circuit", map[string]any{
+		"parts": []any{map[string]any{"id": "servo1", "type": "servo"}},
+		"wires": []any{
+			map[string]any{"from": "board.5V", "to": "servo1.VCC"},
+			map[string]any{"from": "board.GND", "to": "servo1.GND"},
+			map[string]any{"from": "board.IO27", "to": "servo1.SIG"},
+		},
+	}); err != nil {
+		t.Fatalf("sim_apply_circuit servo failed: %v", err)
+	}
+	if a.Sim.wireCacheKey != "" || a.Sim.staticCanvasKey != "" {
+		t.Fatalf("expected sim_apply_circuit to invalidate canvas & wire caches, got wire=%q static=%q",
+			a.Sim.wireCacheKey, a.Sim.staticCanvasKey)
+	}
+}
+
+func TestAgentAutoInjectsSimContextAndCompactsToolTitles(t *testing.T) {
+	a := &App{
+		ProjectDir:  t.TempDir(),
+		ProjectName: "Test esp32",
+		Sim:         newSimState(),
+		Agent:       newAgentState(acp.PresetConfig{}, "antigravity"),
+	}
+	a.Sim.Bench = sim.NewBench(sim.DefaultDiagram("esp32s3"))
+	a.Agent.AttachSim = false // Even without manual "+ Sim" chip, hardware prompts auto-attach context
+
+	blocks, chips := a.buildAgentPromptBlocks("Help Me add servo on this simulator")
+	if len(blocks) < 2 {
+		t.Fatalf("expected ide_context + user blocks, got %d", len(blocks))
+	}
+	ctxText := blocks[0].Text
+	for _, want := range []string{
+		"Lioslab 2D Simulator State",
+		`type="servo"`,
+		"<id>.PWM",
+		"<id>.V+",
+		"sim_apply_circuit",
+	} {
+		if !strings.Contains(ctxText, want) {
+			t.Fatalf("expected %q auto-injected into prompt context, got:\n%s", want, ctxText)
+		}
+	}
+	foundGuideChip := false
+	for _, ch := range chips {
+		if ch == "Sim Guide" {
+			foundGuideChip = true
+		}
+	}
+	if !foundGuideChip {
+		t.Fatalf("expected Sim Guide chip, got %v", chips)
+	}
+
+	// Verify ACP tool title compaction prevents long MCP schema path overlap
+	got := compactToolTitle("File ../../../.gemini/antigravity-cli/mcp/lioside/sim_apply_circuit.json", "read")
+	if got != "MCP: sim_apply_circuit" {
+		t.Fatalf("compactToolTitle got %q, want %q", got, "MCP: sim_apply_circuit")
+	}
 }
