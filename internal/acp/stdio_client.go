@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -46,13 +45,7 @@ func StartStdioSession(ctx context.Context, profile ProviderProfile, cwd string,
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
-	if len(profile.Env) > 0 {
-		env := os.Environ()
-		for k, v := range profile.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
+	cmd.Env = enrichedEnv(profile.Env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("acp stdin pipe: %w", err)

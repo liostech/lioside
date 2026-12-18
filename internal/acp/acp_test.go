@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -316,5 +317,34 @@ func TestEmbeddedMCPServerTools(t *testing.T) {
 	_ = resp2.Body.Close()
 	if calledTool != "sim_control" || !strings.Contains(string(callMsg.Result), "ran sim_control with start") {
 		t.Fatalf("unexpected tools/call result: tool=%q body=%s", calledTool, string(callMsg.Result))
+	}
+}
+
+func TestDiscoverProvidersScansLocalBin(t *testing.T) {
+	fakeHome := t.TempDir()
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binName := "agy"
+	if os.PathSeparator == '\\' {
+		binName = "agy.exe"
+	}
+	fakeAgy := filepath.Join(localBin, binName)
+	if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("PATH", "")
+
+	found, ok := lookPathWithUserDirs("agy")
+	if !ok || found != fakeAgy {
+		t.Fatalf("expected lookPathWithUserDirs(agy) to find %q, got (%q, %v)", fakeAgy, found, ok)
+	}
+	p := buildAntigravityProfile()
+	if !p.Available || p.Command != fakeAgy {
+		t.Fatalf("expected Antigravity profile available at %q, got %+v", fakeAgy, p)
 	}
 }
