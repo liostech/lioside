@@ -397,9 +397,12 @@ type Bench struct {
 
 	// Per-pad external pin drive cache (avoids redundant WASM SetPinExt FFI calls when unchanged)
 	lastExtDrive map[int]uint32
-	// Virtual Wi-Fi / LAN & Bluetooth / BLE HCI controllers
-	Net *VirtualNet
-	BT  *VirtualBT
+	// Virtual Wi-Fi / LAN, Bluetooth / BLE, Audio (I2S), Camera (OV2640), and Folder-Mounted SD Card
+	Net    *VirtualNet
+	BT     *VirtualBT
+	Audio  *VirtualAudio
+	Camera *VirtualCamera
+	SD     *VirtualSDCard
 
 	prevPinSnap []PinState
 	forceEval   bool
@@ -528,7 +531,88 @@ func NewBench(d *Diagram) *Bench {
 		WatchedPins: watched,
 		Net:         NewVirtualNet(),
 		BT:          NewVirtualBT(),
+		Audio:       NewVirtualAudio(),
+		Camera:      NewVirtualCamera(),
+		SD:          NewVirtualSDCard(),
 	}
+}
+
+// HasCamera reports whether the active board has an onboard OV2640 camera or a camera module is placed.
+func (b *Bench) HasCamera() bool {
+	if b == nil {
+		return false
+	}
+	if b.Board != nil {
+		id := strings.ToLower(b.Board.ID)
+		if strings.Contains(id, "cam") || strings.Contains(id, "sense") {
+			return true
+		}
+	}
+	if b.Diagram != nil {
+		for _, p := range b.Diagram.Parts {
+			if p.Type == "ov2640-cam" || p.Type == "ov2640-module" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasSDCard reports whether the board has an onboard microSD slot, a placed SD module, or a mounted folder.
+func (b *Bench) HasSDCard() bool {
+	if b == nil {
+		return false
+	}
+	if b.SD != nil && b.SD.Snapshot().MountedDir != "" {
+		return true
+	}
+	if b.Board != nil {
+		id := strings.ToLower(b.Board.ID)
+		if strings.Contains(id, "cyd") || strings.Contains(id, "cam") || strings.Contains(id, "sense") || strings.Contains(id, "m5stack") || strings.Contains(id, "cardputer") {
+			return true
+		}
+	}
+	if b.Diagram != nil {
+		for _, p := range b.Diagram.Parts {
+			if p.Type == "sdcard" || p.Type == "cyd-sdcard" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SDCardCSPad resolves the MCU pad index wired to an SD card's CS pin (or -1 if always selected).
+func (b *Bench) SDCardCSPad() int {
+	if b == nil || b.Board == nil {
+		return -1
+	}
+	if b.Diagram != nil {
+		for _, p := range b.Diagram.Parts {
+			if p.Type == "sdcard" || p.Type == "cyd-sdcard" {
+				term := b.Diagram.ConnectedBoardPin(p.ID + ".CS")
+				if strings.HasPrefix(term, "board.") {
+					if bp, ok := b.Board.FindPin(strings.TrimPrefix(term, "board.")); ok && bp.Pad >= 0 {
+						return bp.Pad
+					}
+				}
+			}
+		}
+	}
+	// Onboard microSD slot CS defaults matching Lioslab boards.ts
+	switch strings.ToLower(b.Board.ID) {
+	case "esp32-cyd":
+		return 5
+	case "esp32-cam":
+		return 13
+	case "xiao-esp32s3-sense":
+		return 21
+	case "m5stack-core":
+		return 4
+	case "m5stack-cardputer":
+		return 12
+	}
+	return -1
 }
 
 // HasOLED reports whether the active circuit diagram includes an I2C OLED display.
@@ -568,12 +652,21 @@ func (b *Bench) AttachEngine(eng *Engine) {
 	b.lastExtDrive = nil
 	if eng != nil {
 		b.PinSnap = eng.ReadPinsInto(b.PinSnap)
-		// Sync I2C peripheral ACK addresses (e.g. SSD1306 0x3C/0x3D) and Wi-Fi SSID to native Rust engine
+		// Sync I2C peripheral ACK addresses (e.g. SSD1306 0x3C/0x3D), Wi-Fi SSID, Audio, Camera, and SD Card
 		hasOLED := b.HasOLED()
 		eng.SetI2CAddr(0x3C, hasOLED)
 		eng.SetI2CAddr(0x3D, hasOLED)
 		if b.Net != nil {
 			eng.SetWifiSSID(b.Net.Settings().SSID)
+		}
+		if b.Audio != nil {
+			b.Audio.ApplyToEngine(eng)
+		}
+		if b.Camera != nil {
+			b.Camera.SetEnabled(eng, b.HasCamera())
+		}
+		if b.SD != nil {
+			b.SD.PushToEngine(eng, b.HasSDCard(), b.SDCardCSPad())
 		}
 	}
 }
@@ -589,6 +682,11 @@ func (b *Bench) EngineHooks() EngineHooks {
 		OnI2C: func(_ uint32, op, data uint32, _ uint64) uint32 {
 			b.mu.Lock()
 			defer b.mu.Unlock()
+			if b.Camera != nil {
+				if v, handled := b.Camera.HandleI2C(op, data); handled {
+					return v
+				}
+			}
 			if b.OLED == nil && b.HasOLED() {
 				b.OLED = NewSSD1306(0x3C)
 			}
@@ -649,6 +747,12 @@ func (b *Bench) EngineHooks() EngineHooks {
 			}
 			return b.BT.HandleBT(op, data)
 		},
+		OnAudio: func(op, bus uint32, buf []byte) uint32 {
+			if b.Audio == nil {
+				return 0
+			}
+			return b.Audio.HandleAudio(op, bus, buf)
+		},
 	}
 }
 
@@ -681,10 +785,13 @@ func (b *Bench) SyncStep(ctx context.Context, cycles float64) (uint32, error) {
 	// 1. Push interactive inputs (buttons, switches, potentiometers) to MCU pads
 	b.applyExternalInputs(ctx, eng)
 
-	// 2. Step WASM CPU
+	// 2. Step WASM / native Rust CPU
 	stopCode, err := eng.Run(ctx, cycles)
 	if err != nil {
 		return stopCode, err
+	}
+	if b.SD != nil {
+		b.SD.PullDirtyAndSync(eng)
 	}
 
 	// 3. Snapshot pin table in place (zero-alloc) & evaluate outputs ONLY when pins/inputs changed or dynamic motors need integration
@@ -1519,6 +1626,9 @@ func (b *Bench) evaluatePartsLocked() {
 			mLvl, _, _, _, mOk := b.resolveTerminalLevelLocked(p.ID + ".-")
 			if ok && (lvl == LevelHigh || duty > 0) && (!mOk || mLvl == LevelLow) {
 				p.ActiveHz = 440 + float32(duty)*4
+				if b.Engine != nil {
+					b.Engine.AudioBeep(p.ActiveHz, 22)
+				}
 			} else {
 				p.ActiveHz = 0
 			}

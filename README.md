@@ -34,6 +34,7 @@ The built-in simulator is powered by [Lioslab](https://github.com/liostech/liosl
 - **Peripherals & debugging:** LEDs, buttons, switches, potentiometers, resistors, motors, servos, steppers, SSD1306 I2C OLED, ST7789/ILI9341 SPI TFT, sensors, DWARF source breakpoints, CPU register inspector, time-travel rewind, and Logic Analyzer `.vcd` export.
 - **Virtual Wi-Fi & LAN bridge:** Emulates open (`lioslab`) and WPA2-PSK (`lioslab-wpa`) networks with full 4-way EAPOL handshake, DHCP, ARP, ICMP, DNS, and real host TCP/UDP bridging. Includes a multi-port **LAN TCP Port Forwarder** (`0.0.0.0:<hostPort> → board:<boardPort>`) so browsers or phones on the same Wi-Fi network can open web servers and WebSockets running on the simulated board.
 - **Virtual Bluetooth / BLE:** H4 HCI controller with advertising inspection, a virtual phone GATT client (service/characteristic discovery, Read, Write, Notify), and live HCI log.
+- **I2S Audio, OV2640 Camera & Folder-Mounted SD Card:** Native `cpal` audio output for I2S speakers (`max98357a`) and PWM buzzers, I2S microphone input (`inmp441` via live mic, tone/noise, or `.wav` clip), OV2640 camera sensor (`0x30` SCCB + JPEG frame feed from local photos or SMPTE bars), and a 16 MB FAT16 SPI microSD card that mounts directly from any local folder with two-way file sync.
 
 ### AI Assistant (ACP v1 & LiteLLM)
 
@@ -75,6 +76,9 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/lioside ./cmd/lioside
 
 # Linux (.tar.gz with desktop entry, udev rules + bundled libliosim_native.so)
 ./scripts/package-linux.sh amd64 v0.1.0 dist
+
+# Windows (.zip with GUI lioside.exe + bundled liosim_native.dll)
+pwsh ./scripts/package-windows.ps1 -Arch amd64 -Version v0.1.0 -DistDir dist
 ```
 
 ---

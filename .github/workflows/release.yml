@@ -69,6 +69,9 @@ jobs:
       - name: Setup Rust toolchain for native simulator cdylib
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Linux audio dev headers (ALSA for cpal)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
       - name: Package Linux .tar.gz & signed auto-update manifest
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
@@ -85,9 +88,45 @@ jobs:
           name: release-linux-${{ matrix.arch }}
           path: dist/*
 
+  build-windows:
+    name: Package Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Rust toolchain for native simulator cdylib
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Package Windows .zip & signed auto-update manifest
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          UPDATE_REPO: ${{ github.repository }}
+        run: |
+          $ver = if ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME }
+          ./scripts/package-windows.ps1 -Arch "${{ matrix.arch }}" -Version $ver -DistDir dist
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: dist/*
+
   publish:
     name: Publish GitHub Release
-    needs: [build-macos, build-linux]
+    needs: [build-macos, build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

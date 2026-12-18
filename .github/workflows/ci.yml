@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -30,6 +30,7 @@ jobs:
           cache: true
 
       - name: Check gofmt
+        shell: bash
         run: |
           UNFMT="$(gofmt -l .)"
           if [ -n "$UNFMT" ]; then
@@ -39,9 +40,11 @@ jobs:
           fi
 
       - name: Vet
+        shell: bash
         run: CGO_ENABLED=0 go vet ./...
 
       - name: Unit Tests
+        shell: bash
         run: CGO_ENABLED=0 go test -v ./...
 
   build-macos:
@@ -103,6 +106,9 @@ jobs:
       - name: Setup Rust toolchain for native simulator cdylib
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Linux audio dev headers (ALSA for cpal)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
       - name: Package Linux .tar.gz
         run: |
           VER="dev-${GITHUB_SHA::7}"
@@ -120,4 +126,38 @@ jobs:
         with:
           name: lioside-linux-${{ matrix.arch }}
           path: dist/lioside-*-linux-${{ matrix.arch }}.tar.gz
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    needs: test
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Rust toolchain for native simulator cdylib
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Package Windows .zip
+        shell: pwsh
+        run: |
+          $ver = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
+          ./scripts/package-windows.ps1 -Arch "${{ matrix.arch }}" -Version $ver -DistDir dist
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lioside-windows-${{ matrix.arch }}
+          path: dist/lioside-*-windows-${{ matrix.arch }}.zip
           retention-days: 14

@@ -37,6 +37,16 @@ const (
 	BtOpSend  uint32 = 0
 	BtOpRecv  uint32 = 1
 	BtOpReset uint32 = 2
+
+	AudioOpTX  uint32 = 0
+	AudioOpRX  uint32 = 1
+	AudioOpCFG uint32 = 2
+
+	MicModeOff   uint32 = 0
+	MicModeTone  uint32 = 1
+	MicModeNoise uint32 = 2
+	MicModeLive  uint32 = 3
+	MicModeWAV   uint32 = 4
 )
 
 // NativeEvent mirrors #[repr(C)] NativeEvent in modules/liosim/rust/src/lib.rs (24 bytes).
@@ -137,6 +147,18 @@ var fns struct {
 	NetRecv      func(outOp, outPort, dst uintptr, maxLen uint32) uint32   `ffi:"liosim_net_recv"`
 	BTSend       func(src uintptr, length uint32) int32                    `ffi:"liosim_bt_send"`
 	BTRecv       func(outOp, dst uintptr, maxLen uint32) int32             `ffi:"liosim_bt_recv"`
+	AudioSpeaker func(muted, vol uint32)                                   `ffi:"liosim_audio_set_speaker"`
+	AudioMicMode func(mode, freqHz uint32)                                 `ffi:"liosim_audio_set_mic_mode"`
+	AudioLoadWAV func(samples uintptr, count, rate uint32)                 `ffi:"liosim_audio_load_wav"`
+	AudioStatus  func(outTxRate, outRxRate, outSpkVU, outMicVU uintptr)    `ffi:"liosim_audio_status"`
+	AudioBeep    func(freqHz, durationMs float32)                          `ffi:"liosim_audio_beep"`
+	CamEnabled   func(enabled uint32)                                      `ffi:"liosim_cam_set_enabled"`
+	CamSetFrame  func(src uintptr, length, fmt uint32) int32               `ffi:"liosim_cam_set_frame"`
+	SDSetConfig  func(enabled uint32, csPad int32)                         `ffi:"liosim_sd_set_config"`
+	SDClear      func()                                                    `ffi:"liosim_sd_clear"`
+	SDPutSector  func(lba uint32, src uintptr) int32                       `ffi:"liosim_sd_put_sector"`
+	SDGetSector  func(lba uint32, dst uintptr) int32                       `ffi:"liosim_sd_get_sector"`
+	SDPopDirty   func(outLba, dst uintptr) int32                           `ffi:"liosim_sd_pop_dirty"`
 }
 
 // Available reports whether the native Rust liosim_native shared library is present and bound.
@@ -304,4 +326,123 @@ func BTRecv(dst []byte) (op uint32, n int, ok bool) {
 		return 0, 0, false
 	}
 	return op, int(got), true
+}
+
+// AudioSetSpeaker configures native speaker mute and volume (0..100).
+func AudioSetSpeaker(muted bool, volumePct uint32) {
+	if fns.AudioSpeaker == nil {
+		return
+	}
+	m := uint32(0)
+	if muted {
+		m = 1
+	}
+	fns.AudioSpeaker(m, volumePct)
+}
+
+// AudioSetMicMode selects the virtual I2S mic source (Off/Tone/Noise/Live/WAV) and tone frequency.
+func AudioSetMicMode(mode, freqHz uint32) {
+	if fns.AudioMicMode == nil {
+		return
+	}
+	fns.AudioMicMode(mode, freqHz)
+}
+
+// AudioLoadWAV uploads mono 16-bit PCM samples into the native WAV mic loop buffer.
+func AudioLoadWAV(samples []int16, sampleRate uint32) {
+	if fns.AudioLoadWAV == nil {
+		return
+	}
+	if len(samples) == 0 {
+		fns.AudioLoadWAV(0, 0, sampleRate)
+		return
+	}
+	fns.AudioLoadWAV(uintptr(unsafe.Pointer(&samples[0])), uint32(len(samples)), sampleRate)
+	runtime.KeepAlive(samples)
+}
+
+// AudioStatus reads current I2S TX/RX sample rates and live speaker/mic VU levels (0..1000).
+func AudioStatus() (txRate, rxRate, spkVU, micVU uint32) {
+	if fns.AudioStatus == nil {
+		return 16000, 16000, 0, 0
+	}
+	fns.AudioStatus(
+		uintptr(unsafe.Pointer(&txRate)),
+		uintptr(unsafe.Pointer(&rxRate)),
+		uintptr(unsafe.Pointer(&spkVU)),
+		uintptr(unsafe.Pointer(&micVU)),
+	)
+	return
+}
+
+// AudioBeep synthesizes a short PWM piezo buzzer tone slice through the native speaker stream.
+func AudioBeep(freqHz, durationMs float32) {
+	if fns.AudioBeep != nil {
+		fns.AudioBeep(freqHz, durationMs)
+	}
+}
+
+// CamSetEnabled enables or disables the native OV2640 SCCB (I2C 0x30) responder.
+func CamSetEnabled(enabled bool) {
+	if fns.CamEnabled == nil {
+		return
+	}
+	v := uint32(0)
+	if enabled {
+		v = 1
+	}
+	fns.CamEnabled(v)
+}
+
+// CamSetFrame uploads a JPEG (fmt=0) or raw (fmt=1) camera frame (<= 64 KB) into ESP32 LCD_CAM.
+// Passing an empty slice reverts to the built-in 320x240 SMPTE test pattern.
+func CamSetFrame(data []byte, format uint32) int {
+	if fns.CamSetFrame == nil {
+		return 0
+	}
+	if len(data) == 0 {
+		return int(fns.CamSetFrame(0, 0, format))
+	}
+	n := fns.CamSetFrame(uintptr(unsafe.Pointer(&data[0])), uint32(len(data)), format)
+	runtime.KeepAlive(data)
+	return int(n)
+}
+
+// SDSetConfig enables/disables the native SPI SD card and binds its chip-select pad (-1 = always selected).
+func SDSetConfig(enabled bool, csPad int) {
+	if fns.SDSetConfig == nil {
+		return
+	}
+	v := uint32(0)
+	if enabled {
+		v = 1
+	}
+	fns.SDSetConfig(v, int32(csPad))
+}
+
+// SDClear clears all sectors in the native sparse SD card image.
+func SDClear() {
+	if fns.SDClear != nil {
+		fns.SDClear()
+	}
+}
+
+// SDPutSector writes one 512-byte sector into the native SD card image.
+func SDPutSector(lba uint32, sector []byte) bool {
+	if fns.SDPutSector == nil || len(sector) < 512 {
+		return false
+	}
+	rc := fns.SDPutSector(lba, uintptr(unsafe.Pointer(&sector[0])))
+	runtime.KeepAlive(sector)
+	return rc == 0
+}
+
+// SDPopDirty pops one firmware-written 512-byte sector from the native SD card so Go can sync it to disk.
+func SDPopDirty(dst []byte) (lba uint32, ok bool) {
+	if fns.SDPopDirty == nil || len(dst) < 512 {
+		return 0, false
+	}
+	got := fns.SDPopDirty(uintptr(unsafe.Pointer(&lba)), uintptr(unsafe.Pointer(&dst[0])))
+	runtime.KeepAlive(dst)
+	return lba, got > 0
 }

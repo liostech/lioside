@@ -4,10 +4,17 @@
 //! Eliminates WASM compilation, linear-memory bounds checks, and JIT overhead completely.
 #![allow(clippy::missing_safety_doc, dead_code)]
 
+mod audio;
+mod cam_sd;
+
+use audio::AudioEngine;
+use cam_sd::{Ov2640Sccb, SpiSdCard};
 use core::ptr::addr_of_mut;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use lio_core::{
     Host, Machine, PinState, ABI_VERSION,
+    AUDIO_CFG, AUDIO_RX, AUDIO_TX,
     BT_RECV, BT_RESET, BT_SEND,
     I2C_READ, I2C_START, I2C_STOP, I2C_WRITE,
     NET_LINK, NET_NAME, NET_RECV, NET_SEND,
@@ -448,6 +455,32 @@ static mut NET_WIFI_SSID: [u8; 32] = *b"lioslab-wpa\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
 static mut NET_WIFI_SSID_LEN: usize = 11;
 static mut BT_TX_QUEUE: VecDeque<BtPacket> = VecDeque::new();
 static mut BT_RX_QUEUE: VecDeque<Vec<u8>> = VecDeque::new();
+static mut OV2640: Ov2640Sccb = Ov2640Sccb::new();
+static mut CAM_FRAME_BUF: [u8; 65536] = [0u8; 65536];
+static mut SD_CARD: Option<SpiSdCard> = None;
+static AUDIO_ENGINE: OnceLock<AudioEngine> = OnceLock::new();
+
+fn audio_engine() -> &'static AudioEngine {
+    AUDIO_ENGINE.get_or_init(AudioEngine::new)
+}
+
+fn sd_card_mut() -> &'static mut SpiSdCard {
+    unsafe { (*addr_of_mut!(SD_CARD)).get_or_insert_with(SpiSdCard::new) }
+}
+
+fn sd_cs_selected(cs_pad: i32) -> bool {
+    if cs_pad < 0 {
+        return true;
+    }
+    if let Some(s) = session_mut() {
+        let pads = s.as_machine().pads();
+        let idx = cs_pad as usize;
+        if idx < pads.count {
+            return pads.pins[idx].level == 0;
+        }
+    }
+    true
+}
 
 fn i2c_has_addr(addr7: u8) -> bool {
     let a = (addr7 & 0x7F) as usize;
@@ -480,21 +513,33 @@ const NATIVE_HOST: Host = Host {
             _pad: 0,
         });
         unsafe {
+            let cam = &mut *addr_of_mut!(OV2640);
             match op {
                 I2C_START => {
                     let addr7 = ((data >> 1) & 0x7F) as u8;
+                    if cam.on_start(addr7) {
+                        *addr_of_mut!(I2C_SELECTED) = false;
+                        return 1;
+                    }
                     let hit = i2c_has_addr(addr7);
                     *addr_of_mut!(I2C_SELECTED) = hit;
                     if hit { 1 } else { 0 }
                 }
                 I2C_STOP => {
+                    cam.on_stop();
                     *addr_of_mut!(I2C_SELECTED) = false;
                     0
                 }
                 I2C_WRITE => {
+                    if cam.is_selected() {
+                        return cam.on_write((data & 0xFF) as u8);
+                    }
                     if *addr_of_mut!(I2C_SELECTED) { 1 } else { 0 }
                 }
                 I2C_READ => {
+                    if cam.is_selected() {
+                        return cam.on_read();
+                    }
                     if *addr_of_mut!(I2C_SELECTED) { 0x00 } else { 0xFF }
                 }
                 _ => 0,
@@ -502,6 +547,16 @@ const NATIVE_HOST: Host = Host {
         }
     },
     spi: |bus, mosi, bits, cycle| {
+        let sd = sd_card_mut();
+        if sd.enabled && sd_cs_selected(sd.cs_pad) {
+            if bits <= 8 {
+                return sd.transfer_byte((mosi & 0xFF) as u8) as u32;
+            } else if bits == 16 {
+                let hi = sd.transfer_byte(((mosi >> 8) & 0xFF) as u8) as u32;
+                let lo = sd.transfer_byte((mosi & 0xFF) as u8) as u32;
+                return (hi << 8) | lo;
+            }
+        }
         push_event(NativeEvent {
             cycle,
             kind: EV_SPI,
@@ -590,7 +645,29 @@ const NATIVE_HOST: Host = Host {
             _ => 0,
         }
     },
-    audio: |_, _, _, _| 0,
+    audio: |op, _bus, buf, len| unsafe {
+        if buf.is_null() || len == 0 {
+            return 0;
+        }
+        let eng = audio_engine();
+        match op {
+            AUDIO_CFG => {
+                let slice = core::slice::from_raw_parts(buf, len as usize);
+                eng.on_cfg(slice);
+                0
+            }
+            AUDIO_TX => {
+                let slice = core::slice::from_raw_parts(buf, len as usize);
+                eng.on_tx(slice);
+                len
+            }
+            AUDIO_RX => {
+                let slice = core::slice::from_raw_parts_mut(buf, len as usize);
+                eng.on_rx(slice) as u32
+            }
+            _ => 0,
+        }
+    },
 };
 
 fn alloc_u8_zeroed(owned: &mut Vec<OwnedBuf>, len: usize) -> (usize, *mut u8, &'static mut [u8]) {
@@ -795,9 +872,16 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn liosim_close() {
+    if let Some(a) = AUDIO_ENGINE.get() {
+        a.stop_streams();
+    }
     unsafe {
         *addr_of_mut!(ACTIVE_SESSION) = None;
         *addr_of_mut!(I2C_SELECTED) = false;
+        (*addr_of_mut!(OV2640)).reset();
+        if let Some(sd) = (*addr_of_mut!(SD_CARD)).as_mut() {
+            sd.reset_protocol();
+        }
         let q = &mut *addr_of_mut!(EVENT_QUEUE);
         q.clear();
         q.shrink_to_fit();
@@ -818,8 +902,15 @@ pub extern "C" fn liosim_close() {
 
 #[no_mangle]
 pub extern "C" fn liosim_reset() {
+    if let Some(a) = AUDIO_ENGINE.get() {
+        a.stop_streams();
+    }
     unsafe {
         *addr_of_mut!(I2C_SELECTED) = false;
+        (*addr_of_mut!(OV2640)).reset();
+        if let Some(sd) = (*addr_of_mut!(SD_CARD)).as_mut() {
+            sd.reset_protocol();
+        }
         (*addr_of_mut!(NET_TX_QUEUE)).clear();
         (*addr_of_mut!(NET_RX_QUEUE)).clear();
         (*addr_of_mut!(BT_TX_QUEUE)).clear();
@@ -1077,4 +1168,129 @@ pub unsafe extern "C" fn liosim_bt_recv(out_op: *mut u32, dst: *mut u8, max_len:
     let n = pkt.data.len().min(max_len as usize);
     core::ptr::copy_nonoverlapping(pkt.data.as_ptr(), dst, n);
     n as i32
+}
+
+// ---------------------------------------------------------------- Audio FFI
+
+#[no_mangle]
+pub extern "C" fn liosim_audio_set_speaker(muted: u32, volume_pct: u32) {
+    audio_engine().set_speaker(muted != 0, volume_pct);
+}
+
+#[no_mangle]
+pub extern "C" fn liosim_audio_set_mic_mode(mode: u32, freq_hz: u32) {
+    audio_engine().set_mic_mode(mode, freq_hz);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_audio_load_wav(samples: *const i16, count: u32, sample_rate: u32) {
+    if samples.is_null() || count == 0 {
+        audio_engine().load_wav_i16(&[], 16000);
+        return;
+    }
+    let slice = core::slice::from_raw_parts(samples, count as usize);
+    audio_engine().load_wav_i16(slice, sample_rate);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_audio_status(
+    out_tx_rate: *mut u32,
+    out_rx_rate: *mut u32,
+    out_spk_vu: *mut u32,
+    out_mic_vu: *mut u32,
+) {
+    use std::sync::atomic::Ordering;
+    let a = audio_engine();
+    if !out_tx_rate.is_null() {
+        *out_tx_rate = a.tx_rate.load(Ordering::Relaxed);
+    }
+    if !out_rx_rate.is_null() {
+        *out_rx_rate = a.rx_rate.load(Ordering::Relaxed);
+    }
+    if !out_spk_vu.is_null() {
+        *out_spk_vu = a.speaker_vu.load(Ordering::Relaxed);
+    }
+    if !out_mic_vu.is_null() {
+        *out_mic_vu = a.mic_vu.load(Ordering::Relaxed);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn liosim_audio_beep(freq_hz: f32, duration_ms: f32) {
+    audio_engine().push_buzzer_slice(freq_hz, duration_ms);
+}
+
+// ---------------------------------------------------------------- Camera FFI
+
+#[no_mangle]
+pub extern "C" fn liosim_cam_set_enabled(enabled: u32) {
+    unsafe {
+        (*addr_of_mut!(OV2640)).enabled = enabled != 0;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_cam_set_frame(src: *const u8, len: u32, fmt: u32) -> i32 {
+    let buf = &mut *addr_of_mut!(CAM_FRAME_BUF);
+    let n = if src.is_null() || len == 0 {
+        0usize
+    } else {
+        let clamped = (len as usize).min(buf.len());
+        core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), clamped);
+        clamped
+    };
+    if let Some(ActiveSoc::EspXtensa { soc, .. }) = session_mut() {
+        let static_slice: &'static [u8] = &*addr_of_mut!(CAM_FRAME_BUF);
+        soc.set_cam_frame(static_slice, n, fmt);
+        return n as i32;
+    }
+    n as i32
+}
+
+// ---------------------------------------------------------------- SD Card FFI
+
+#[no_mangle]
+pub extern "C" fn liosim_sd_set_config(enabled: u32, cs_pad: i32) {
+    let sd = sd_card_mut();
+    sd.enabled = enabled != 0;
+    sd.cs_pad = cs_pad;
+}
+
+#[no_mangle]
+pub extern "C" fn liosim_sd_clear() {
+    sd_card_mut().clear_sectors();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_sd_put_sector(lba: u32, src: *const u8) -> i32 {
+    if src.is_null() {
+        return -1;
+    }
+    let slice = core::slice::from_raw_parts(src, 512);
+    sd_card_mut().put_sector(lba, slice);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_sd_get_sector(lba: u32, dst: *mut u8) -> i32 {
+    if dst.is_null() {
+        return -1;
+    }
+    let s = sd_card_mut().get_sector(lba);
+    core::ptr::copy_nonoverlapping(s.as_ptr(), dst, 512);
+    512
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_sd_pop_dirty(out_lba: *mut u32, dst: *mut u8) -> i32 {
+    let Some((lba, s)) = sd_card_mut().pop_dirty() else {
+        return 0;
+    };
+    if !out_lba.is_null() {
+        *out_lba = lba;
+    }
+    if !dst.is_null() {
+        core::ptr::copy_nonoverlapping(s.as_ptr(), dst, 512);
+    }
+    1
 }

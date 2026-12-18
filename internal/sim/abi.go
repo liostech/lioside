@@ -89,6 +89,16 @@ const (
 	BtOpRecv  uint32 = 1
 	BtOpReset uint32 = 2
 
+	AudioOpTX  uint32 = 0
+	AudioOpRX  uint32 = 1
+	AudioOpCFG uint32 = 2
+
+	MicModeOff   uint32 = 0
+	MicModeTone  uint32 = 1
+	MicModeNoise uint32 = 2
+	MicModeLive  uint32 = 3
+	MicModeWAV   uint32 = 4
+
 	StopBudget     uint32 = 0
 	StopBreakpoint uint32 = 1
 	StopLockup     uint32 = 2
@@ -131,6 +141,8 @@ type EngineHooks struct {
 	// - BtOpSend / BtOpReset: data holds H4 HCI packet from MCU; return nil
 	// - BtOpRecv: return next H4 HCI packet for MCU (or nil)
 	OnBT func(op uint32, data []byte) []byte
+	// OnAudio handles Lioslab AUDIO_CFG / AUDIO_TX / AUDIO_RX in wazero-wasm mode.
+	OnAudio func(op, bus uint32, buf []byte) uint32
 }
 
 // Engine wraps one instantiated Lioslab Rust->WASM SoC engine using wazero (pure Go, CGO_ENABLED=0).
@@ -165,6 +177,9 @@ type Engine struct {
 	fnReg        api.Function
 	fnPeek       api.Function
 	fnSetFlashSz api.Function
+	fnCamBuf     api.Function
+	fnCamCap     api.Function
+	fnCamCommit  api.Function
 
 	// Reusable zero-alloc FFI call stack guarded by e.mu (eliminates per-tick slice allocs in hot loop)
 	callStack [4]uint64
@@ -329,6 +344,125 @@ func (e *Engine) SetWifiSSID(ssid string) {
 	}
 }
 
+// SetAudioSpeaker updates native speaker mute and volume (0..100).
+func (e *Engine) SetAudioSpeaker(muted bool, volumePct uint32) {
+	if e != nil && e.nativeMode {
+		liosim.AudioSetSpeaker(muted, volumePct)
+	}
+}
+
+// SetAudioMicMode updates native I2S mic source mode and tone frequency.
+func (e *Engine) SetAudioMicMode(mode, freqHz uint32) {
+	if e != nil && e.nativeMode {
+		liosim.AudioSetMicMode(mode, freqHz)
+	}
+}
+
+// LoadAudioWAV uploads 16-bit mono PCM samples for WAV mic playback.
+func (e *Engine) LoadAudioWAV(samples []int16, sampleRate uint32) {
+	if e != nil && e.nativeMode {
+		liosim.AudioLoadWAV(samples, sampleRate)
+	}
+}
+
+// NativeAudioStatus reads live I2S sample rates and VU levels from native Rust audio engine.
+func (e *Engine) NativeAudioStatus() (txRate, rxRate, spkVU, micVU uint32, ok bool) {
+	if e == nil || !e.nativeMode {
+		return 0, 0, 0, 0, false
+	}
+	txRate, rxRate, spkVU, micVU = liosim.AudioStatus()
+	return txRate, rxRate, spkVU, micVU, true
+}
+
+// AudioBeep emits a short piezo buzzer tone slice through the native speaker stream.
+func (e *Engine) AudioBeep(freqHz, durationMs float32) {
+	if e != nil && e.nativeMode {
+		liosim.AudioBeep(freqHz, durationMs)
+	}
+}
+
+// SetCameraEnabled enables/disables the native OV2640 SCCB (I2C 0x30) responder.
+func (e *Engine) SetCameraEnabled(enabled bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.CamSetEnabled(enabled)
+	}
+}
+
+// SetCameraFrame pushes a JPEG (fmt=0) or raw (fmt=1) frame (<= 64 KB) into ESP32 LCD_CAM.
+// Passing nil/empty reverts to Lioslab's built-in 320x240 SMPTE test pattern.
+func (e *Engine) SetCameraFrame(ctx context.Context, data []byte, format uint32) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nativeMode {
+		return liosim.CamSetFrame(data, format)
+	}
+	if e.fnCamBuf == nil || e.fnCamCommit == nil || e.mem == nil {
+		return 0
+	}
+	if len(data) == 0 {
+		_, _ = e.fnCamCommit.Call(ctx, 0, 0)
+		return 0
+	}
+	resPtr, err := e.fnCamBuf.Call(ctx)
+	if err != nil || len(resPtr) == 0 || resPtr[0] == 0 {
+		return 0
+	}
+	maxCap := 65536
+	if e.fnCamCap != nil {
+		if rc, err := e.fnCamCap.Call(ctx); err == nil && len(rc) > 0 && rc[0] > 0 {
+			maxCap = int(rc[0])
+		}
+	}
+	n := len(data)
+	if n > maxCap {
+		n = maxCap
+	}
+	if !e.mem.Write(uint32(resPtr[0]), data[:n]) {
+		return 0
+	}
+	_, _ = e.fnCamCommit.Call(ctx, uint64(n), uint64(format))
+	return n
+}
+
+// SetSDConfig enables/disables the native SPI SD card and binds its CS pad (-1 = always selected).
+func (e *Engine) SetSDConfig(enabled bool, csPad int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.SDSetConfig(enabled, csPad)
+	}
+}
+
+// SDClear clears all sectors in the native SD card.
+func (e *Engine) SDClear() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.SDClear()
+	}
+}
+
+// SDPutSector loads one 512-byte sector into the native SD card.
+func (e *Engine) SDPutSector(lba uint32, sector []byte) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.SDPutSector(lba, sector)
+	}
+}
+
+// SDPopDirty drains one firmware-written sector from the native SD card.
+func (e *Engine) SDPopDirty(dst []byte) (uint32, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.nativeMode {
+		return 0, false
+	}
+	return liosim.SDPopDirty(dst)
+}
+
 // NewEngine compiles and instantiates a Lioslab WASM engine module (avr, esp, rp2040, stm32, nrf52, bcm).
 func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks EngineHooks) (*Engine, error) {
 	if len(wasmBytes) == 0 {
@@ -432,7 +566,26 @@ func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks Engi
 		}
 		return 0
 	}).Export("host_bt").
-		NewFunctionBuilder().WithFunc(func(_ context.Context, _, _, _, _ uint32) uint32 { return 0 }).Export("host_audio").
+		NewFunctionBuilder().WithFunc(func(_ context.Context, m api.Module, op, bus, ptr, length uint32) uint32 {
+		if e.hooks.OnAudio == nil || m == nil || m.Memory() == nil || length == 0 {
+			return 0
+		}
+		if op == AudioOpRX {
+			tmp := make([]byte, length)
+			n := e.hooks.OnAudio(op, bus, tmp)
+			if n > length {
+				n = length
+			}
+			if n > 0 {
+				m.Memory().Write(ptr, tmp[:n])
+			}
+			return n
+		}
+		if raw, ok := m.Memory().Read(ptr, length); ok {
+			return e.hooks.OnAudio(op, bus, raw)
+		}
+		return 0
+	}).Export("host_audio").
 		Instantiate(ctx)
 	if err != nil {
 		_ = rt.Close(ctx)
@@ -475,6 +628,9 @@ func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks Engi
 	e.fnReg = mod.ExportedFunction("lio_reg")
 	e.fnPeek = mod.ExportedFunction("lio_peek")
 	e.fnSetFlashSz = mod.ExportedFunction("lio_set_flash_size")
+	e.fnCamBuf = mod.ExportedFunction("lio_cam_buf")
+	e.fnCamCap = mod.ExportedFunction("lio_cam_cap")
+	e.fnCamCommit = mod.ExportedFunction("lio_cam_commit")
 
 	if e.fnInit == nil || e.fnRun == nil || e.fnReset == nil {
 		_ = rt.Close(ctx)

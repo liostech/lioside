@@ -60,11 +60,14 @@ type SimState struct {
 	ToolsPopoverOpen bool
 	NetPopoverOpen   bool
 	BTPopoverOpen    bool
+	AudioPopoverOpen bool
+	CamPopoverOpen   bool
+	SDPopoverOpen    bool
 	ShowLogicStrip   bool // toggled from toolbar (default false so canvas gets maximum room)
 	ShowLevels       bool // voltage-colored wires toggle (matching Lioslab web showLevels)
 	InspectorTab     int  // kept for backwards state compatibility
 
-	// Virtual Wi-Fi & Bluetooth popover form state
+	// Virtual Wi-Fi, Bluetooth, Audio, Camera & SD Card popover form state
 	WifiSSID        string
 	WifiPassword    string
 	WifiAPPassword  string
@@ -79,6 +82,11 @@ type SimState struct {
 	NetFwdBoardPort string
 	NetFwdLANExpose bool
 	BTWritePayload  string
+	AudioMicFreq    string
+	AudioVol        float64
+	CamPatternShift int
+	camPreviewBmp   *ui.Bitmap
+	camPreviewSrc   *image.RGBA
 
 	// Layout & 2D Viewport Zoom/Pan state
 	Layout     int     // SimLayoutDock, SimLayoutSide, SimLayoutFull
@@ -186,6 +194,8 @@ func newSimState() *SimState {
 		NetFwdBoardPort:      "80",
 		NetFwdLANExpose:      true,
 		BTWritePayload:       "ping",
+		AudioMicFreq:         "440",
+		AudioVol:             80,
 	}
 }
 
@@ -1164,6 +1174,9 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 		a.renderSimCPUPopover(c, b)
 		a.renderSimNetPopover(c, b)
 		a.renderSimBTPopover(c, b)
+		a.renderSimAudioPopover(c, b)
+		a.renderSimCameraPopover(c, b)
+		a.renderSimSDPopover(c, b)
 		a.renderSimToolsPopover(c)
 
 		ui.Box(c).Grow(1)
@@ -1767,6 +1780,372 @@ func (a *App) renderSimBTPopover(c *ui.Context, b *sim.Bench) {
 				}
 			})
 	})
+}
+
+// renderSimAudioPopover renders I2S Speaker (MAX98357A / Buzzer) and I2S Mic (INMP441) controls + live VU meters.
+func (a *App) renderSimAudioPopover(c *ui.Context, b *sim.Bench) {
+	if b == nil || b.Audio == nil {
+		return
+	}
+	st := b.Audio.Snapshot(b.Engine)
+	active := a.Sim.AudioPopoverOpen || st.SpeakerVU > 10 || st.MicMode == sim.MicModeLive
+	trigger := zedIconBtn(c, icVolume, "Virtual Audio: I2S Speaker (MAX98357A / Buzzer) & Mic (INMP441)", active)
+	if trigger.Clicked() {
+		a.Sim.AudioPopoverOpen = !a.Sim.AudioPopoverOpen
+		if a.Sim.AudioPopoverOpen {
+			a.Sim.AudioVol = float64(st.SpeakerVol)
+			a.Sim.AudioMicFreq = strconv.Itoa(int(st.MicFreqHz))
+		}
+	}
+
+	ui.PopoverBase(c, trigger, &a.Sim.AudioPopoverOpen, func(panel ui.Element) {
+		panel.
+			Width(340).
+			Padding(10).
+			Gap(8).
+			Radius(8).
+			Background(Colors.Chrome).
+			Border(1, Colors.Border).
+			Shadow(0, 12, 32, 0, ui.RGBA(0, 0, 0, 0.55)).
+			Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Icon(c, icVolume).FontSize(12.5).TextColor(Colors.Accent)
+					ui.Text(c, "I2S Audio (Speaker & Mic)").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					if st.SpeakerMuted {
+						statusChip(c, "Muted", Colors.WarningBg, Colors.Warning)
+					} else {
+						statusChip(c, fmt.Sprintf("%d%%", st.SpeakerVol), Colors.SuccessBg, Colors.Success)
+					}
+					if zedIconBtn(c, icClose, "Close", false).Clicked() {
+						a.Sim.AudioPopoverOpen = false
+					}
+				})
+
+				// Speaker section (MAX98357A + Buzzer)
+				ui.Column(c).FillWidth().Padding(6, 8).Gap(5).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, fmt.Sprintf("SPEAKER OUT · %d Hz", st.TxRate)).Font("monospace").FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim).Grow(1)
+						muteLbl := "Mute"
+						if st.SpeakerMuted {
+							muteLbl = "Unmute"
+						}
+						if zedGhostBtn(c, nil, muteLbl, st.SpeakerMuted).Clicked() {
+							b.Audio.SetSpeaker(b.Engine, !st.SpeakerMuted, uint32(a.Sim.AudioVol))
+						}
+					})
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, "Vol").FontSize(10).TextColor(Colors.TextMuted)
+						if ui.Slider(c, &a.Sim.AudioVol, 0, 100).Grow(1).Changed() {
+							b.Audio.SetSpeaker(b.Engine, st.SpeakerMuted, uint32(a.Sim.AudioVol))
+						}
+						ui.Text(c, fmt.Sprintf("%d%%", int(a.Sim.AudioVol))).Font("monospace").FontSize(10).TextColor(Colors.TextMuted).Width(32)
+					})
+					// Speaker VU meter bar
+					spkW := float32(st.SpeakerVU) / 1000.0
+					if spkW > 1 {
+						spkW = 1
+					}
+					ui.Box(c).FillWidth().Height(5).Radius(3).Background(Colors.EditorBg).Clip().Children(func() {
+						if spkW > 0.01 {
+							ui.Box(c).Width(304 * spkW).FillHeight().Background(Colors.Success)
+						}
+					})
+				})
+
+				// Microphone section (INMP441)
+				ui.Column(c).FillWidth().Padding(6, 8).Gap(5).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+					ui.Text(c, fmt.Sprintf("MICROPHONE IN (INMP441) · %d Hz", st.RxRate)).Font("monospace").FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim)
+					modes := []struct {
+						id    uint32
+						label string
+					}{
+						{sim.MicModeOff, "Off"},
+						{sim.MicModeTone, "Tone"},
+						{sim.MicModeNoise, "Noise"},
+						{sim.MicModeLive, "Live Mic"},
+						{sim.MicModeWAV, "WAV"},
+					}
+					ui.Row(c).FillWidth().Gap(3).Wrap().Children(func() {
+						for _, m := range modes {
+							mode := m
+							if zedGhostBtn(c, nil, mode.label, st.MicMode == mode.id).Clicked() {
+								freq := uint32(440)
+								if n, err := strconv.Atoi(strings.TrimSpace(a.Sim.AudioMicFreq)); err == nil && n >= 50 && n <= 8000 {
+									freq = uint32(n)
+								}
+								b.Audio.SetMicMode(b.Engine, mode.id, freq)
+							}
+						}
+					})
+					if st.MicMode == sim.MicModeTone {
+						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "Tone Hz").FontSize(10).TextColor(Colors.TextMuted)
+							ui.TextInput(c, &a.Sim.AudioMicFreq).Placeholder("440").Width(72)
+							if zedGhostBtn(c, icCheck, "Set", false).Clicked() {
+								if n, err := strconv.Atoi(strings.TrimSpace(a.Sim.AudioMicFreq)); err == nil && n >= 50 && n <= 8000 {
+									b.Audio.SetMicMode(b.Engine, sim.MicModeTone, uint32(n))
+								}
+							}
+						})
+					}
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						if zedGhostBtn(c, icOpenFolder, "Load .WAV…", false).Tooltip("Load a 8/16-bit PCM .wav clip to feed into the simulated I2S microphone").Clicked() {
+							a.pickSimAudioWAV(b)
+						}
+						if st.WavName != "" {
+							ui.Text(c, fmt.Sprintf("%s (%.1fs)", st.WavName, st.WavDuration)).Font("monospace").FontSize(9.5).TextColor(Colors.Accent).NoWrap().Grow(1)
+						}
+					})
+					// Mic VU meter bar
+					micW := float32(st.MicVU) / 1000.0
+					if micW > 1 {
+						micW = 1
+					}
+					ui.Box(c).FillWidth().Height(5).Radius(3).Background(Colors.EditorBg).Clip().Children(func() {
+						if micW > 0.01 {
+							ui.Box(c).Width(304 * micW).FillHeight().Background(Colors.Accent)
+						}
+					})
+				})
+			})
+	})
+}
+
+func (a *App) pickSimAudioWAV(b *sim.Bench) {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: a.Win,
+			Title:  "Select PCM .wav Audio Clip for Virtual Microphone",
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		err = b.Audio.LoadWAVFile(b.Engine, paths[0])
+		a.updateUI(func() {
+			if err != nil {
+				a.queueToast("WAV Load Failed", err.Error(), true)
+				return
+			}
+			a.queueToast("Virtual Mic WAV Loaded", filepath.Base(paths[0]), false)
+		})
+	}()
+}
+
+// renderSimCameraPopover renders OV2640 Camera Module controls, photo/pattern frame feed, and live preview.
+func (a *App) renderSimCameraPopover(c *ui.Context, b *sim.Bench) {
+	if b == nil || b.Camera == nil {
+		return
+	}
+	st := b.Camera.Snapshot()
+	active := a.Sim.CamPopoverOpen || st.Enabled
+	trigger := zedIconBtn(c, icCamera, "Virtual Camera (OV2640 SCCB 0x30 + ESP32 LCD_CAM JPEG Feed)", active)
+	if trigger.Clicked() {
+		a.Sim.CamPopoverOpen = !a.Sim.CamPopoverOpen
+	}
+
+	ui.PopoverBase(c, trigger, &a.Sim.CamPopoverOpen, func(panel ui.Element) {
+		panel.
+			Width(320).
+			Padding(10).
+			Gap(8).
+			Radius(8).
+			Background(Colors.Chrome).
+			Border(1, Colors.Border).
+			Shadow(0, 12, 32, 0, ui.RGBA(0, 0, 0, 0.55)).
+			Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Icon(c, icCamera).FontSize(12.5).TextColor(Colors.Accent)
+					ui.Text(c, "OV2640 Camera Module").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					if st.Enabled {
+						statusChip(c, "0x30 Ready", Colors.SuccessBg, Colors.Success)
+					} else {
+						statusChip(c, "Off", Colors.Surface, Colors.TextDim)
+					}
+					if zedIconBtn(c, icClose, "Close", false).Clicked() {
+						a.Sim.CamPopoverOpen = false
+					}
+				})
+
+				// Enable toggle (also auto-enabled for ESP32-CAM / XIAO Sense / placed OV2640 part)
+				camOn := st.Enabled
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Column(c).Grow(1).Children(func() {
+						ui.Text(c, "OV2640 SCCB Sensor (I2C 0x30)").FontSize(11).FontWeight(500).TextColor(Colors.Text)
+						ui.Text(c, "PID 0x2642 · 320×240 JPEG frame DMA").FontSize(9.5).TextColor(Colors.TextDim)
+					})
+					if ui.Switch(c, &camOn).Changed() {
+						b.Camera.SetEnabled(b.Engine, camOn)
+					}
+				})
+
+				// Live 160x120 preview frame
+				if st.Preview != nil {
+					if a.Sim.camPreviewSrc != st.Preview || a.Sim.camPreviewBmp == nil {
+						a.Sim.camPreviewBmp = ui.NewBitmap(st.Preview)
+						a.Sim.camPreviewSrc = st.Preview
+					}
+					ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(6).Radius(5).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Gap(4).Children(func() {
+						ui.Box(c).Width(160).Height(120).Draw(func(p *ui.Painter, r ui.Rect) {
+							p.Image(a.Sim.camPreviewBmp, r, 1)
+						})
+						meta := st.SourceName
+						if st.FrameBytes > 0 {
+							meta = fmt.Sprintf("%s · %.1f KB JPEG", st.SourceName, float64(st.FrameBytes)/1024.0)
+						}
+						ui.Text(c, meta).Font("monospace").FontSize(9.5).TextColor(Colors.TextMuted)
+					})
+				}
+
+				ui.Row(c).FillWidth().Gap(5).Wrap().Children(func() {
+					if zedGhostBtn(c, icOpenFolder, "Load Photo…", false).Tooltip("Load a .jpg or .png photo (auto-resized to 320×240 JPEG <= 64 KB)").Clicked() {
+						a.pickSimCameraImage(b)
+					}
+					if zedGhostBtn(c, icRefresh, "Cycle Bars", false).Tooltip("Push a new shifted color-bar JPEG frame").Clicked() {
+						a.Sim.CamPatternShift++
+						b.Camera.SetEnabled(b.Engine, true)
+						_ = b.Camera.GenerateGradientFrame(b.Engine, a.Sim.CamPatternShift)
+					}
+					if zedGhostBtn(c, nil, "SMPTE", false).Tooltip("Revert to built-in SMPTE color-bars JPEG").Clicked() {
+						b.Camera.ResetPattern(b.Engine)
+					}
+				})
+			})
+	})
+}
+
+func (a *App) pickSimCameraImage(b *sim.Bench) {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: a.Win,
+			Title:  "Select Image (.jpg / .png) for OV2640 Camera Feed",
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		b.Camera.SetEnabled(b.Engine, true)
+		err = b.Camera.LoadImageFile(b.Engine, paths[0])
+		a.updateUI(func() {
+			if err != nil {
+				a.queueToast("Camera Image Error", err.Error(), true)
+				return
+			}
+			a.queueToast("Camera Frame Loaded", filepath.Base(paths[0])+" pushed to OV2640", false)
+		})
+	}()
+}
+
+// renderSimSDPopover renders Folder-Mounted FAT16 microSD Card controls & live root file browser.
+func (a *App) renderSimSDPopover(c *ui.Context, b *sim.Bench) {
+	if b == nil || b.SD == nil {
+		return
+	}
+	st := b.SD.Snapshot()
+	active := a.Sim.SDPopoverOpen || st.MountedDir != "" || st.Enabled
+	tip := "Virtual microSD Card (FAT16 · Mount any local folder)"
+	if st.MountedDir != "" {
+		tip = "Virtual SD Card · Mounted: " + filepath.Base(st.MountedDir)
+	}
+	trigger := zedIconBtn(c, icSDCard, tip, active)
+	if trigger.Clicked() {
+		a.Sim.SDPopoverOpen = !a.Sim.SDPopoverOpen
+	}
+
+	ui.PopoverBase(c, trigger, &a.Sim.SDPopoverOpen, func(panel ui.Element) {
+		panel.
+			Width(340).
+			Padding(10).
+			Gap(8).
+			Radius(8).
+			Background(Colors.Chrome).
+			Border(1, Colors.Border).
+			Shadow(0, 12, 32, 0, ui.RGBA(0, 0, 0, 0.55)).
+			Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Icon(c, icSDCard).FontSize(12.5).TextColor(Colors.Accent)
+					ui.Text(c, "microSD Card (FAT16 · 16 MB)").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					if st.MountedDir != "" {
+						statusChip(c, "Folder Linked", Colors.SuccessBg, Colors.Success)
+					} else if st.Enabled {
+						statusChip(c, "In-Memory", Colors.AccentBg, Colors.Accent)
+					} else {
+						statusChip(c, "Off", Colors.Surface, Colors.TextDim)
+					}
+					if zedIconBtn(c, icClose, "Close", false).Clicked() {
+						a.Sim.SDPopoverOpen = false
+					}
+				})
+
+				// Mounted folder status & native OS folder picker
+				ui.Column(c).FillWidth().Padding(6, 8).Gap(5).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+					dirLbl := "No host folder mounted (using in-memory FAT16)"
+					if st.MountedDir != "" {
+						dirLbl = st.MountedDir
+					}
+					ui.Text(c, dirLbl).Font("monospace").FontSize(9.5).TextColor(Colors.TextMuted)
+					ui.Row(c).FillWidth().Gap(5).Wrap().Children(func() {
+						if accentPill(c, "Mount Folder…", Colors.AccentBg, Colors.Accent, false).Tooltip("Mount any local folder onto the virtual FAT16 microSD card (two-way sync)").Clicked() {
+							a.pickSimSDFolder(b)
+						}
+						if st.MountedDir != "" {
+							if zedGhostBtn(c, icRefresh, "Reload", false).Tooltip("Re-read files from mounted folder into SD card").Clicked() {
+								if err := b.SD.MountFolder(b.Engine, st.MountedDir, b.SDCardCSPad()); err != nil {
+									a.queueToast("SD Reload Failed", err.Error(), true)
+								}
+							}
+							if zedGhostBtn(c, icClose, "Unmount", false).Clicked() {
+								b.SD.UnmountFolder(b.Engine, b.HasSDCard(), b.SDCardCSPad())
+							}
+						}
+					})
+				})
+
+				// Live root files on the virtual SD card
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+						ui.Text(c, fmt.Sprintf("CARD FILES (%d)", len(st.Files))).FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim).Grow(1)
+						if st.Writes > 0 {
+							ui.Text(c, fmt.Sprintf("%d sector writes synced", st.Writes)).Font("monospace").FontSize(9.5).TextColor(Colors.Success)
+						}
+					})
+					ui.Scroll(c).FillWidth().MaxHeight(130).Padding(4, 6).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
+						ui.Column(c).FillWidth().Gap(2).Children(func() {
+							if len(st.Files) == 0 {
+								ui.Text(c, "(empty card)").Font("monospace").FontSize(10).TextColor(Colors.TextDim)
+							} else {
+								for _, f := range st.Files {
+									ui.Row(c).Key(f.Name).FillWidth().AlignItems(ui.Center).Children(func() {
+										ui.Text(c, f.Name).Font("monospace").FontSize(10).TextColor(Colors.Text).Grow(1).NoWrap()
+										ui.Text(c, fmt.Sprintf("%d B", f.Size)).Font("monospace").FontSize(9.5).TextColor(Colors.TextDim).NoWrap()
+									})
+								}
+							}
+						})
+					})
+				})
+			})
+	})
+}
+
+func (a *App) pickSimSDFolder(b *sim.Bench) {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:            a.Win,
+			Title:             "Choose Folder to Mount as Virtual microSD Card (FAT16)",
+			Directory:         true,
+			CreateDirectories: true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		err = b.SD.MountFolder(b.Engine, paths[0], b.SDCardCSPad())
+		a.updateUI(func() {
+			if err != nil {
+				a.queueToast("SD Mount Failed", err.Error(), true)
+				return
+			}
+			a.queueToast("SD Card Mounted", filepath.Base(paths[0])+" linked to virtual microSD", false)
+		})
+	}()
 }
 
 // renderSimBoardPicker renders a fixed-height searchable dropdown for all 30 official Lioslab boards.

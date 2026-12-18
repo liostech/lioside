@@ -58,6 +58,9 @@ var (
 	icFit          = svgIcon(`<path d="M2.5 5.5V2.5h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3"/>`)
 	icWifi         = svgIcon(`<path d="M2.2 6.2a8.2 8.2 0 0 1 11.6 0M4.5 8.8a5 5 0 0 1 7 0M6.8 11.4a1.8 1.8 0 0 1 2.4 0"/><circle cx="8" cy="13.2" r="0.6" fill="currentColor"/>`)
 	icBluetooth    = svgIcon(`<path d="M5 4.8l6 6.2-3 2.8V2.2l3 2.8-6 6.2"/>`)
+	icVolume       = svgIcon(`<path d="M2.4 6.2h2.4l3.2-2.8v9.2L4.8 9.8H2.4V6.2Z"/><path d="M10.4 5.6a3.4 3.4 0 0 1 0 4.8M12.2 3.8a5.8 5.8 0 0 1 0 8.4"/>`)
+	icCamera       = svgIcon(`<path d="M2.2 5.2A1.4 1.4 0 0 1 3.6 3.8h1.5l1-1.3h3.8l1 1.3h1.5a1.4 1.4 0 0 1 1.4 1.4v6.6a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4V5.2Z"/><circle cx="8" cy="8.4" r="2.4"/>`)
+	icSDCard       = svgIcon(`<path d="M5 2.2h6.6a1.2 1.2 0 0 1 1.2 1.2v9.2a1.2 1.2 0 0 1-1.2 1.2H4.4a1.2 1.2 0 0 1-1.2-1.2V5.2L5 2.2Z"/><path d="M6.4 4.4v2M8.4 4.4v2M10.4 4.4v2"/>`)
 )
 
 func fileIconFor(name string) (*ui.SVG, ui.Color) {

@@ -9,6 +9,7 @@ name = "liosim_native"
 crate-type = ["cdylib"]
 
 [dependencies]
+cpal = "0.15"
 lio-core = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
 soc-avr = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
 soc-esp = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
