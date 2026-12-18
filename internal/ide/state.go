@@ -316,6 +316,9 @@ type App struct {
 	// Toast queue for background goroutines
 	toastMu      sync.Mutex
 	pendingToast []ui.Toast
+
+	// Real-time workspace file monitor (File Manager, open tabs, platformio.ini, lioslab.json)
+	watcher *workspaceWatcher
 }
 
 // NewApp initializes lioside services, restores persisted preferences/state, and starts extension host.
@@ -457,6 +460,7 @@ func (a *App) bootstrapAsync() {
 // Shutdown cleanly persists state and stops serial monitor, debugger, clangd LSP, and extensions.
 func (a *App) Shutdown() {
 	a.SaveAppState()
+	a.stopWorkspaceWatcher()
 	if a.BuildCancel != nil {
 		a.BuildCancel()
 	}
@@ -871,6 +875,7 @@ func (a *App) OpenProject(dir string) {
 
 	a.ReloadWorkspace()
 	a.SyncSimDiagramForWorkspace()
+	a.startWorkspaceWatcher(dir)
 	a.appendOutput("=== Opened workspace: " + dir + " ===")
 
 	// Auto-open main source or platformio.ini
@@ -1130,6 +1135,8 @@ func (a *App) saveActiveFile(autoSyncINI bool) {
 		if autoSyncINI && prevSig != newSig && a.PIO.Available() && !a.BuildRunning {
 			a.SyncProjectDepsAsync()
 		}
+	} else if strings.EqualFold(tab.Name, "lioslab.json") {
+		a.triggerWorkspaceScan()
 	}
 	if lang.IsCCPP(tab.Path) {
 		a.PublishDiagnostics("compiler", tab.Path, nil)

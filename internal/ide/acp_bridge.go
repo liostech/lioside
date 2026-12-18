@@ -609,6 +609,9 @@ func (a *App) makeACPCallbacks(_ *AgentMessage) acp.HostCallbacks {
 				case acp.UpdateToolCall:
 					if ev.ToolCall != nil {
 						upsertToolCall(msg, ev.ToolCall)
+						if ev.ToolCall.Status == "completed" {
+							a.triggerWorkspaceScan()
+						}
 					}
 				case acp.UpdateConfigOptions:
 					a.Agent.ConfigOptions = ev.ConfigOptions
