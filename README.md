@@ -1,119 +1,136 @@
 <p align="left">
-  <img src="assets/icon.svg" width="56" height="56" alt="lioside logo">
+  <img src="assets/icon.svg" width="52" height="52" alt="lioside logo">
 </p>
 
 # lioside
 
-A lightweight, GPU-accelerated native desktop IDE for embedded firmware development — built in pure Go (`CGO_ENABLED=0`) with [MyGo](https://mygo.run) and backed by [PlatformIO Core](https://platformio.org).
+Desktop IDE for embedded firmware development written in Go (`CGO_ENABLED=0`) with [MyGo](https://mygo.run), [PlatformIO Core](https://platformio.org), and the [Lioslab](https://github.com/liostech/lioslab) MCU simulation engine.
 
-## Features
+- **Try the simulator online:** [lioslab.dev](https://lioslab.dev)
+- **Simulator engine source:** [github.com/liostech/lioslab](https://github.com/liostech/lioslab)
+- **Downloads:** [GitHub Releases](https://github.com/liostech/lioside/releases)
+- **License:** [GNU AGPL-3.0](LICENSE)
 
-- **Native & Ultra-Lightweight** — Single pure-Go binary rendered directly on the GPU (Metal on macOS, D3D11 on Windows, Vulkan/OpenGL on Linux) with embedded **JetBrains Mono** fonts and zero Electron or WebView overhead.
-- **Zed-Inspired Interface** — Compact integrated titlebar with board/env, serial port, and baud selectors; flush editor tabs; resizable sidebar & bottom dock; bottom-right toast notifications; hover tooltips; Command Palette (`⌘K`); persistent app state & Recent Projects.
-- **Full File Manager** — Create files & folders, rename/move (with live open-tab & LSP tracking), duplicate, delete with confirmation, copy relative path, and reveal in Finder/file manager via header actions, hover controls, or right-click context menus.
-- **Automated Project Provisioning** — Create projects for ESP32, ESP32-S3, RP2040/Pico, Arduino, STM32, Teensy, and nRF52 with a live 4-step pipeline: scaffold → `pio pkg install` → `compile_commands.json` + sanitizer → `clangd` LSP indexing.
-- **Boards, Platforms, Libraries & Devices Hub** — Live search against the PlatformIO Registry v3 API, 1-click install/uninstall for libraries & platforms (with automatic `include/lv_conf.h` setup for LVGL), board/environment management, and connected USB/serial device inspection.
-- **Pure-Go Serial Monitor, Upload, GDB Debug & Unit Tests** — Native termios serial I/O with arbitrary baud rates (including `74880` & `921600`) and hardware RTS/DTR reset; 1-click Build (`⌘B`), Upload (`⌘U`), PlatformIO Unit Test Runner (`⌘T`), and hardware GDB debugging (`⌘⇧D`) with clickable gutter breakpoints.
-- **2D Interactive Lioslab Simulator (`⌘⇧R`)** — Emulate Arduino, ESP32/C3/S3, RP2040 Pico, STM32 Blue Pill, and micro:bit V2 firmware natively in pure Go (`wazero`, `CGO_ENABLED=0`) using on-demand cached [Lioslab](https://github.com/liostech/lioslab) Rust→WASM engines (`lio-abi` v6). Place & wire 2D components (LEDs, RGB, Buttons, Switches, Potentiometers, Resistors, Buzzer, SSD1306 OLED, ST7789 SPI TFT, Servo, HC-SR04, DHT22), save circuits to `lioslab.json`, pipe virtual UART to Serial Monitor, rewind time-travel snapshots, and export Logic Analyzer `.vcd` traces.
-- **AI Assistant via ACP v1 & LiteLLM Gateway (`⌘⇧A`)** — Zed-style right dock AI panel supporting **Agent Client Protocol (ACP v1)** over `stdio` (**Antigravity**, **Claude Code**, **Codex**, or custom ACP CLIs) plus a built-in OpenAI-compatible / **LiteLLM Proxy** agentic gateway with streaming SSE, workspace-scoped tool calling, approval gates, and 1-click embedded context chips (`+ File`, `+ Problems`, `+ pio.ini`, `+ Serial`, `+ Sim`).
-- **Language Intelligence & Diagnostics** — C/C++/Arduino (`.ino`) syntax highlighting + `clangd` JSON-RPC 2.0 LSP (`compile_commands.json` sanitizer eliminates cross-compiler GCC flag false positives), plus built-in `platformio.ini` syntax highlighting, autocomplete, hover docs, go-to-definition, and live diagnostics.
-- **Seamless PlatformIO Onboarding** — Detects system, Devbox, or bundled sidecar PlatformIO Core installations, or installs an isolated managed PlatformIO Core in 1 click directly from the IDE.
-- **Configurable Settings & Keybindings** — Customize editor font, font size, line height, tab size, UI scale, soft wrap, relative line numbers, and record custom keyboard shortcuts (`⌘,`).
-- **Extensible Plugin API (`pkg/ext`)** — Register custom commands, sidebar panels, pre/post build & upload hooks, real-time diagnostic providers, and event bus subscribers.
+---
 
-## Architecture
+## Overview
 
-```text
-cmd/lioside/          Application entrypoint, icon export, & window setup
-assets/               Embedded SVG/PNG icon & JetBrains Mono TTF font family
-internal/
-  acp/                ACP v1 JSON-RPC stdio client & LiteLLM/OpenAI-compatible agent gateway
-  config/             Persistent app state (state.json) & configurable keybindings
-  debug/              PlatformIO GDB/MI debug session manager
-  extensions/         Built-in extensions (platformio.ini linter, firmware stats)
-  ide/                Zed-style GPU UI (titlebar, explorer, editor, dock, ACP panel, 2D simulator)
-  lang/               C/C++/Arduino & platformio.ini language definitions & lexer
-  lsp/                clangd JSON-RPC 2.0 client, embedded fallback, & platformio.ini LSP
-  pio/                PlatformIO CLI wrapper, Registry v3 client, compileDB sanitizer, test runner, installer
-  serial/             Pure-Go termios serial monitor & port discovery (macOS/Linux/other)
-  sim/                Pure-Go wazero Lioslab WASM runtime, on-demand cache, 2D bench, OLED/TFT & VCD
-pkg/ext/              Public extension SDK (commands, hooks, diagnostics, event bus)
-```
+`lioside` compiles to a native GPU-rendered binary (Metal on macOS, Vulkan/OpenGL on Linux, D3D11 on Windows) with no Electron or WebView layer. It pairs a PlatformIO C/C++ workspace with a local 2D hardware simulator and an ACP-compatible AI assistant panel.
 
-## Development Setup (Nix + Devbox)
+### Firmware & PlatformIO
 
-The toolchain (`go` + `platformio-core`) is defined in [`devbox.json`](devbox.json):
+- **Project workflow:** Create, build (`⌘B`), flash (`⌘U`), run Unity unit tests (`⌘T`), and debug over GDB/MI (`⌘⇧D`) with gutter breakpoints.
+- **LSP & diagnostics:** `clangd` JSON-RPC client with a `compile_commands.json` sanitizer for cross-compiler flags, plus a built-in language server for `platformio.ini` (completions, hover docs, diagnostics).
+- **Package management:** Search and install PlatformIO Registry v3 libraries and platforms, manage boards/environments, and auto-detect USB serial hardware by VID/PID.
+- **Serial monitor:** Native termios I/O supporting custom baud rates (`74880`, `921600`, etc.), timestamps, hex view, RTS/DTR reset, and virtual UART routing from the simulator.
+- **PlatformIO setup:** Uses an existing system/Devbox `pio` binary or installs an isolated managed PlatformIO Core on first launch.
+
+### 2D Hardware Simulator ([Lioslab](https://github.com/liostech/lioslab))
+
+The built-in simulator is powered by [Lioslab](https://github.com/liostech/lioslab). If you want to try the simulator directly in a browser before installing the desktop IDE, open **[lioslab.dev](https://lioslab.dev)**.
+
+- **Native Rust + WASM execution:** Runs Lioslab's 5 MCU SoC families (AVR, ESP32/C3/S3/C6/H2/P4, RP2040/RP2350, STM32F1/F4, nRF52 across 30 boards) via a native Rust cdylib (`modules/liosim`) loaded over MyGo FFI (`purego`, `CGO_ENABLED=0`), falling back to `wazero` WASM when the native library is absent.
+- **2D workbench:** Dock, Split, or Full layouts with scroll/pinch zoom, pan, component rotation (`R`), orthogonal rounded wire routing with draggable segments and manual bends, live voltage coloring, and `lioslab.json` persistence.
+- **Peripherals & debugging:** LEDs, buttons, switches, potentiometers, resistors, motors, servos, steppers, SSD1306 I2C OLED, ST7789/ILI9341 SPI TFT, sensors, DWARF source breakpoints, CPU register inspector, time-travel rewind, and Logic Analyzer `.vcd` export.
+- **Virtual Wi-Fi & LAN bridge:** Emulates open (`lioslab`) and WPA2-PSK (`lioslab-wpa`) networks with full 4-way EAPOL handshake, DHCP, ARP, ICMP, DNS, and real host TCP/UDP bridging. Includes a multi-port **LAN TCP Port Forwarder** (`0.0.0.0:<hostPort> → board:<boardPort>`) so browsers or phones on the same Wi-Fi network can open web servers and WebSockets running on the simulated board.
+- **Virtual Bluetooth / BLE:** H4 HCI controller with advertising inspection, a virtual phone GATT client (service/characteristic discovery, Read, Write, Notify), and live HCI log.
+
+### AI Assistant (ACP v1 & LiteLLM)
+
+- **ACP stdio agents:** Connects to local [Agent Client Protocol](https://agentclientprotocol.com) CLIs (**Antigravity**, **Claude Code**, **Codex**, or custom commands) automatically when opened, exposing live model, thinking level, and mode selectors.
+- **Embedded MCP tools:** Exposes PlatformIO build/test, serial monitor, and simulator state tools to connected ACP agents over a local loopback MCP server.
+- **Permission control:** Supports per-action prompts, read-only auto-approval, and a persisted **YOLO** mode toggle that auto-approves tool calls and requests bypass/auto mode from the agent.
+- **LiteLLM / OpenAI-compatible gateway:** Optional direct HTTP streaming provider with `/v1/models` lookup and workspace context chips (`+ File`, `+ Problems`, `+ pio.ini`, `+ Serial`, `+ Sim`).
+
+---
+
+## Building from Source
+
+Requires Go 1.24+ and [PlatformIO Core](https://platformio.org). Rust (`cargo`) is optional; when present, `devbox run build` also compiles `libliosim_native` for native-speed simulation.
+
+### Using Devbox
 
 ```bash
-# Run lioside directly
-devbox run dev
-
-# Open a specific PlatformIO project directory
-devbox run -- go run ./cmd/lioside /path/to/your-pio-project
-
-# Build stripped native binary (CGO_ENABLED=0)
-devbox run build
-./bin/lioside
-
-# Run tests & go vet
-devbox run test
+devbox run dev     # run from source
+devbox run build   # build Rust simulator cdylib (if cargo is installed) + bin/lioside
+devbox run test    # run go test and go vet
 ```
+
+### Without Devbox
+
+```bash
+# Optional: build native Rust simulator library
+cargo build --release --manifest-path modules/liosim/rust/Cargo.toml
+
+# Build and run lioside (pure Go, CGO_ENABLED=0)
+CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/lioside ./cmd/lioside
+./bin/lioside /path/to/your-pio-project
+```
+
+### Packaging Releases
+
+```bash
+# macOS (.app, .zip, .dmg, auto-update .tar.gz + bundled libliosim_native.dylib)
+./scripts/package-macos.sh arm64 v0.1.0 dist
+
+# Linux (.tar.gz with desktop entry, udev rules + bundled libliosim_native.so)
+./scripts/package-linux.sh amd64 v0.1.0 dist
+```
+
+---
+
+## Repository Layout
+
+```text
+cmd/lioside/          Entrypoint, window setup, GC tuning, and MCP bridge mode
+cmd/update-tool/      Ed25519 manifest signer for MyGo auto-updates
+assets/               Embedded SVG/PNG app icons and JetBrains Mono font family
+modules/liosim/       Native Rust Lioslab SoC cdylib + MyGo FFI (purego) bindings
+internal/
+  acp/                ACP v1 JSON-RPC stdio client, loopback MCP server, LiteLLM gateway
+  config/             Persistent app state (state.json) and keybindings
+  debug/              PlatformIO GDB/MI session manager
+  extensions/         Built-in extensions (platformio.ini linter, firmware stats)
+  ide/                Desktop UI (explorer, editor, dock, simulator workbench, AI panel)
+  lang/               C/C++/Arduino and platformio.ini lexers
+  lsp/                clangd client and platformio.ini language server
+  pio/                PlatformIO CLI wrapper, Registry v3 client, compileDB sanitizer, installer
+  serial/             Pure-Go termios serial monitor and USB VID/PID hardware detector
+  sim/                SoC ABI bridge (native Rust + wazero WASM), 2D bench, wire router, Wi-Fi/WPA2/BLE
+pkg/ext/              Public Go extension API (commands, hooks, diagnostics, event bus)
+scripts/              macOS and Linux release packaging scripts
+```
+
+---
 
 ## Default Keyboard Shortcuts
 
-All shortcuts can be customized in **Settings → Keybindings** (`⌘,`).
+Shortcuts can be remapped in **Settings → Keybindings** (`⌘,`).
 
-| Action | Default Shortcut |
+| Action | Shortcut |
 | --- | --- |
 | Command Palette | `⌘K` |
 | Save File | `⌘S` |
 | Build Firmware | `⌘B` |
 | Upload / Flash | `⌘U` |
-| Run PlatformIO Tests | `⌘T` |
-| Run / Toggle 2D Simulator | `⌘⇧R` |
-| Toggle AI Assistant (ACP / LiteLLM) | `⌘⇧A` |
-| Toggle Serial Monitor | `⌘J` |
+| Run Unit Tests | `⌘T` |
+| Run / Toggle Simulator | `⌘⇧R` |
+| Toggle AI Assistant | `⌘⇧A` |
+| Toggle Bottom Panel | `⌘J` |
 | Start / Stop Debugger | `⌘⇧D` |
 | Toggle Sidebar | `⌘\` |
 | Close Active Tab | `⌘W` |
 | Settings | `⌘,` |
 
-## Extending lioside (`pkg/ext`)
+---
 
-Implement `ext.Extension` and register it via `app.Registry.Register(...)`:
+## Extensions (`pkg/ext`)
 
-```go
-type MyExtension struct{}
+Implement `ext.Extension` and register it with `app.Registry.Register(...)`. See [`internal/extensions/ini_linter.go`](internal/extensions/ini_linter.go) and [`internal/extensions/firmware_stats.go`](internal/extensions/firmware_stats.go) for working examples.
 
-func (e *MyExtension) Manifest() ext.Manifest {
-	return ext.Manifest{
-		ID:          "my.custom-tool",
-		Name:        "Custom Embedded Tool",
-		Version:     "0.1.0",
-		Description: "Adds custom commands, panels, or build hooks.",
-	}
-}
+---
 
-func (e *MyExtension) Activate(api *ext.API) error {
-	api.RegisterCommand(ext.Command{
-		ID:    "my.custom.ping",
-		Title: "Ping Board",
-		Run: func(ctx context.Context) error {
-			api.Notify("Ping", "Active port: "+api.Host().ActivePort(), false)
-			return nil
-		},
-	})
-	api.Events().Subscribe(ext.EventBuildFinished, func(ev ext.Event) {
-		// React to build completions
-	})
-	return nil
-}
+## Credits & License
 
-func (e *MyExtension) Deactivate() error { return nil }
-```
-
-See built-in examples in [`internal/extensions/ini_linter.go`](internal/extensions/ini_linter.go) and [`internal/extensions/firmware_stats.go`](internal/extensions/firmware_stats.go).
-
-## License
-
-`lioside` is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [`LICENSE`](LICENSE) for full terms and [`NOTICE`](NOTICE) for third-party dependency & embedded asset attributions (including MyGo MIT, JetBrains Mono OFL-1.1, PlatformIO Apache-2.0, and sibling [Lioslab](https://github.com/liostech/lioslab) AGPL-3.0).
+- **Simulator engine:** Built on [Lioslab](https://github.com/liostech/lioslab) — try the web simulator at **[lioslab.dev](https://lioslab.dev)**.
+- **License:** `lioside` is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See [`LICENSE`](LICENSE) for full terms and [`NOTICE`](NOTICE) for third-party attributions (MyGo, JetBrains Mono, PlatformIO Core, wazero, and Lioslab).
