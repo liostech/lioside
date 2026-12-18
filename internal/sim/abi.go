@@ -154,6 +154,18 @@ type Engine struct {
 	nativeEvBuf  []liosim.NativeEvent
 }
 
+// NativeBackendAvailable reports whether NewAutoEngine will use the native Rust MyGo FFI engine
+// for the given board family (so callers can skip loading/downloading the .wasm module bytes).
+func NativeBackendAvailable(family string) bool {
+	if os.Getenv("LIOSIDE_SIM_BACKEND") == "wasm" {
+		return false
+	}
+	if _, ok := liosim.FamilyID(family); !ok {
+		return false
+	}
+	return liosim.Available()
+}
+
 // NewAutoEngine prefers the native Rust MyGo FFI engine (LLVM -O3, zero WASM overhead) when
 // libliosim_native is built/present (unless LIOSIDE_SIM_BACKEND=wasm), falling back seamlessly to wazero WASM.
 func NewAutoEngine(ctx context.Context, family string, wasmBytes []byte, variant uint32, hooks EngineHooks) (*Engine, error) {

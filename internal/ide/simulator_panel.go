@@ -168,6 +168,19 @@ func (a *App) resetSimTransientState() {
 	a.Sim.uartPartial = false
 }
 
+// releaseGPUResources drops the offscreen simulator RenderTexture2D and display bitmaps when the
+// simulator canvas is hidden so Metal/GPU memory is returned immediately.
+func (s *SimState) releaseGPUResources() {
+	if s == nil {
+		return
+	}
+	s.staticCanvas = nil
+	s.staticCanvasKey = ""
+	s.oledBmp = nil
+	s.oledRGBA = nil
+	s.tftBmp = nil
+}
+
 // SyncSimDiagramForWorkspace loads <project>/lioslab.json or auto-selects the matching Lioslab board from platformio.ini.
 func (a *App) SyncSimDiagramForWorkspace() {
 	if a.Sim == nil {
@@ -436,7 +449,8 @@ func (a *App) StartSimulation() {
 			}
 		}
 
-		wasmBytes, romBytes, bootBytes, err := a.Sim.Cache.EnsureBoardAssets(ctx, board, func(rel string, done, total int64) {
+		needWasm := !sim.NativeBackendAvailable(board.Family)
+		wasmBytes, romBytes, bootBytes, err := a.Sim.Cache.EnsureBoardRuntimeAssets(ctx, board, needWasm, func(rel string, done, total int64) {
 			a.updateUI(func() {
 				if total > 0 {
 					a.Sim.Status = fmt.Sprintf("Downloading %s (%d%%)…", rel, int(done*100/total))
@@ -1414,23 +1428,31 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		sx := func(wx float32) float32 { return r.X + ox + wx*z }
 		sy := func(wy float32) float32 { return r.Y + oy + wy*z }
 
-		// 1. Static GPU RenderTexture2D Layer (Retina-crisp):
+		// 1. Static GPU RenderTexture2D Layer (Retina-crisp, memory-bounded):
 		// Bakes grid + Board PCB SVG + routed wires + static base component SVGs + part/pin labels
 		// ONCE whenever layout/zoom/pan/selection/size changes -> 1 GPU texture blit per 60 FPS frame!
+		// Cap total texture area to ~1.6M px (~6.4 MB RGBA max) so 4K/5K fullscreen windows stay lean.
+		const maxStaticPixels = 1_600_000.0
 		scale := p.Scale()
 		if scale <= 0 {
 			scale = 1
 		}
+		if area := float64(r.W) * float64(r.H) * float64(scale) * float64(scale); area > maxStaticPixels && r.W > 1 && r.H > 1 {
+			scale = float32(math.Sqrt(maxStaticPixels / (float64(r.W) * float64(r.H))))
+			if scale < 1 {
+				scale = 1
+			}
+		}
 		pw := int(math.Round(float64(r.W * scale)))
 		ph := int(math.Round(float64(r.H * scale)))
-		if pw > 4096 {
-			scale = 4096.0 / max(r.W, 1)
-			pw = 4096
+		if pw > 2560 {
+			scale = 2560.0 / max(r.W, 1)
+			pw = 2560
 			ph = int(math.Round(float64(r.H * scale)))
 		}
-		if ph > 4096 {
-			scale = 4096.0 / max(r.H, 1)
-			ph = 4096
+		if ph > 2560 {
+			scale = 2560.0 / max(r.H, 1)
+			ph = 2560
 			pw = int(math.Round(float64(r.W * scale)))
 		}
 		staticKey := fmt.Sprintf("%s|sz:%dx%d@%.2f", staticKeyPrefix, pw, ph, scale)

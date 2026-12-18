@@ -181,7 +181,10 @@ func (a *App) renderMainColumn(c *ui.Context) {
 		return
 	}
 
-	// Default Dock mode
+	// Default Dock mode: release offscreen simulator GPU texture whenever the Simulator tab is hidden.
+	if a.Sim != nil && (!a.ShowBottom || a.BottomTab != BottomSimulator) && a.Sim.staticCanvas != nil {
+		a.Sim.releaseGPUResources()
+	}
 	renderEditorAndDock()
 }
 

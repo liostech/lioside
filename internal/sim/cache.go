@@ -113,9 +113,17 @@ func (c *AssetCache) Ensure(ctx context.Context, relPath string, onProgress Prog
 
 // EnsureBoardAssets downloads/loads the WASM engine plus optional ROM and bootloader for board.
 func (c *AssetCache) EnsureBoardAssets(ctx context.Context, b *BoardDef, onProgress ProgressFunc) (wasmBytes, romBytes, bootBytes []byte, err error) {
-	wasmBytes, err = c.Ensure(ctx, "engines/"+b.EngineFile, onProgress)
-	if err != nil {
-		return nil, nil, nil, err
+	return c.EnsureBoardRuntimeAssets(ctx, b, true, onProgress)
+}
+
+// EnsureBoardRuntimeAssets downloads/loads ROM and bootloader binaries for board, and only loads the
+// WASM engine file when needWasm is true (skipped when the native Rust engine is active, saving RAM & I/O).
+func (c *AssetCache) EnsureBoardRuntimeAssets(ctx context.Context, b *BoardDef, needWasm bool, onProgress ProgressFunc) (wasmBytes, romBytes, bootBytes []byte, err error) {
+	if needWasm {
+		wasmBytes, err = c.Ensure(ctx, "engines/"+b.EngineFile, onProgress)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	if b.ROMFile != "" {
 		romBytes, err = c.Ensure(ctx, "roms/"+b.ROMFile, onProgress)

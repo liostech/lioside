@@ -26,13 +26,13 @@ func main() {
 		fmt.Printf("lioside %s\n", appVersion)
 		return
 	}
-	// Tune Go GC for low-footprint desktop IDE usage (~40% heap growth headroom, 140 MB soft ceiling)
+	// Tune Go GC for low-footprint desktop IDE usage (~25% heap growth headroom, 80 MB soft ceiling)
 	// unless the user explicitly overrides via GOGC / GOMEMLIMIT.
 	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(40)
+		debug.SetGCPercent(25)
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(140 << 20)
+		debug.SetMemoryLimit(80 << 20)
 	}
 
 	if len(os.Args) == 3 && os.Args[1] == "--sanitize-cdb" {

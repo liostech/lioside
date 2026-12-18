@@ -40,6 +40,108 @@ pub const EV_UART: u32 = 2;
 
 const ESP_ROM_SIZE: usize = 0x70000;
 const ESP_PSRAM_SIZE: usize = 8 << 20;
+const MMAP_THRESHOLD: usize = 256 << 10; // >= 256 KB uses mmap/munmap for zero-on-demand & instant OS return
+
+#[cfg(unix)]
+mod os_mem {
+    use core::ffi::c_void;
+
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_FIXED: i32 = 0x10;
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    const MAP_ANON: i32 = 0x1000;
+    #[cfg(target_os = "linux")]
+    const MAP_ANON: i32 = 0x20;
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+
+    pub unsafe fn alloc_anon(len: usize) -> Option<*mut u8> {
+        let ptr = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if ptr.is_null() || ptr as usize == usize::MAX {
+            None
+        } else {
+            Some(ptr as *mut u8)
+        }
+    }
+
+    /// Atomically replaces an anonymous mapping with fresh copy-on-write zero pages at the exact same address,
+    /// returning dirty physical pages to the OS while keeping the pointer & &'static slice 100% valid.
+    pub unsafe fn reclaim_zeroed(ptr: *mut u8, len: usize) {
+        if !ptr.is_null() && len >= super::MMAP_THRESHOLD {
+            let _ = mmap(ptr as *mut c_void, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+        }
+    }
+
+    pub unsafe fn free_anon(ptr: *mut u8, len: usize) {
+        if !ptr.is_null() && len > 0 {
+            let _ = munmap(ptr as *mut c_void, len);
+        }
+    }
+}
+
+enum OwnedBuf {
+    Heap(Box<[u8]>),
+    #[cfg(unix)]
+    Mmap {
+        ptr: *mut u8,
+        len: usize,
+    },
+}
+
+impl OwnedBuf {
+    fn new_zeroed(len: usize) -> Self {
+        #[cfg(unix)]
+        if len >= MMAP_THRESHOLD {
+            if let Some(ptr) = unsafe { os_mem::alloc_anon(len) } {
+                return OwnedBuf::Mmap { ptr, len };
+            }
+        }
+        OwnedBuf::Heap(vec![0u8; len].into_boxed_slice())
+    }
+
+    fn new_filled(len: usize, fill: u8) -> Self {
+        if fill == 0 {
+            return Self::new_zeroed(len);
+        }
+        let mut buf = Self::new_zeroed(len);
+        unsafe {
+            core::ptr::write_bytes(buf.as_mut_ptr(), fill, len);
+        }
+        buf
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            OwnedBuf::Heap(b) => b.as_mut_ptr(),
+            #[cfg(unix)]
+            OwnedBuf::Mmap { ptr, .. } => *ptr,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            OwnedBuf::Heap(b) => b.len(),
+            #[cfg(unix)]
+            OwnedBuf::Mmap { len, .. } => *len,
+        }
+    }
+}
+
+impl Drop for OwnedBuf {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let OwnedBuf::Mmap { ptr, len } = *self {
+            unsafe {
+                os_mem::free_anon(ptr, len);
+            }
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -72,6 +174,8 @@ enum ActiveSoc {
         variant: u32,
         flash_ptr: *mut u8,
         flash_len: usize,
+        flash_cap: usize,
+        flash_idx: usize,
         ram_ptr: *mut u8,
         ram_cap: usize,
         rom_ptr: *mut u8,
@@ -83,11 +187,14 @@ enum ActiveSoc {
         variant: u32,
         flash_ptr: *mut u8,
         flash_len: usize,
+        flash_cap: usize,
+        flash_idx: usize,
         ram_ptr: *mut u8,
         ram_cap: usize,
         rom_ptr: *mut u8,
         rtc_ptr: *mut u8,
         psram_ptr: *mut u8,
+        psram_len: usize,
         regs_ptr: *mut u32,
     },
     EspNext {
@@ -95,6 +202,8 @@ enum ActiveSoc {
         variant: u32,
         flash_ptr: *mut u8,
         flash_len: usize,
+        flash_cap: usize,
+        flash_idx: usize,
         ram_ptr: *mut u8,
         ram_cap: usize,
         rom_ptr: *mut u8,
@@ -204,41 +313,75 @@ impl ActiveSoc {
         }
     }
 
-    fn set_flash_size(&mut self, bytes: u32) -> u32 {
-        let next = clamp_flash_size(bytes as usize);
+    fn set_flash_size(&mut self, owned_u8: &mut [OwnedBuf], bytes: u32) -> u32 {
+        let next = clamp_flash_size(bytes as usize).min(ESP_MAX_FLASH);
         match self {
-            ActiveSoc::EspC3 { soc, flash_ptr, flash_len, .. } => {
+            ActiveSoc::EspC3 { soc, flash_ptr, flash_len, flash_cap, flash_idx, .. } => {
                 if next != *flash_len {
                     unsafe {
-                        if next > *flash_len {
-                            core::slice::from_raw_parts_mut(flash_ptr.add(*flash_len), next - *flash_len).fill(0xFF);
+                        if next > *flash_cap {
+                            let mut new_buf = OwnedBuf::new_filled(next, 0xFF);
+                            let new_ptr = new_buf.as_mut_ptr();
+                            core::ptr::copy_nonoverlapping(*flash_ptr, new_ptr, *flash_len);
+                            // Point SoC to new flash BEFORE dropping old mapping!
+                            soc.set_flash(core::slice::from_raw_parts_mut(new_ptr, next));
+                            owned_u8[*flash_idx] = new_buf;
+                            *flash_ptr = new_ptr;
+                            *flash_cap = next;
+                            *flash_len = next;
+                        } else {
+                            if next > *flash_len {
+                                core::slice::from_raw_parts_mut(flash_ptr.add(*flash_len), next - *flash_len).fill(0xFF);
+                            }
+                            *flash_len = next;
+                            soc.set_flash(core::slice::from_raw_parts_mut(*flash_ptr, next));
                         }
-                        *flash_len = next;
-                        soc.set_flash(core::slice::from_raw_parts_mut(*flash_ptr, next));
                     }
                 }
                 *flash_len as u32
             }
-            ActiveSoc::EspXtensa { soc, flash_ptr, flash_len, .. } => {
+            ActiveSoc::EspXtensa { soc, flash_ptr, flash_len, flash_cap, flash_idx, .. } => {
                 if next != *flash_len {
                     unsafe {
-                        if next > *flash_len {
-                            core::slice::from_raw_parts_mut(flash_ptr.add(*flash_len), next - *flash_len).fill(0xFF);
+                        if next > *flash_cap {
+                            let mut new_buf = OwnedBuf::new_filled(next, 0xFF);
+                            let new_ptr = new_buf.as_mut_ptr();
+                            core::ptr::copy_nonoverlapping(*flash_ptr, new_ptr, *flash_len);
+                            soc.set_flash(core::slice::from_raw_parts_mut(new_ptr, next));
+                            owned_u8[*flash_idx] = new_buf;
+                            *flash_ptr = new_ptr;
+                            *flash_cap = next;
+                            *flash_len = next;
+                        } else {
+                            if next > *flash_len {
+                                core::slice::from_raw_parts_mut(flash_ptr.add(*flash_len), next - *flash_len).fill(0xFF);
+                            }
+                            *flash_len = next;
+                            soc.set_flash(core::slice::from_raw_parts_mut(*flash_ptr, next));
                         }
-                        *flash_len = next;
-                        soc.set_flash(core::slice::from_raw_parts_mut(*flash_ptr, next));
                     }
                 }
                 *flash_len as u32
             }
-            ActiveSoc::EspNext { soc, flash_ptr, flash_len, .. } => {
+            ActiveSoc::EspNext { soc, flash_ptr, flash_len, flash_cap, flash_idx, .. } => {
                 if next != *flash_len {
                     unsafe {
-                        if next > *flash_len {
-                            core::slice::from_raw_parts_mut(flash_ptr.add(*flash_len), next - *flash_len).fill(0xFF);
+                        if next > *flash_cap {
+                            let mut new_buf = OwnedBuf::new_filled(next, 0xFF);
+                            let new_ptr = new_buf.as_mut_ptr();
+                            core::ptr::copy_nonoverlapping(*flash_ptr, new_ptr, *flash_len);
+                            soc.set_flash(core::slice::from_raw_parts_mut(new_ptr, next));
+                            owned_u8[*flash_idx] = new_buf;
+                            *flash_ptr = new_ptr;
+                            *flash_cap = next;
+                            *flash_len = next;
+                        } else {
+                            if next > *flash_len {
+                                core::slice::from_raw_parts_mut(flash_ptr.add(*flash_len), next - *flash_len).fill(0xFF);
+                            }
+                            *flash_len = next;
+                            soc.set_flash(core::slice::from_raw_parts_mut(*flash_ptr, next));
                         }
-                        *flash_len = next;
-                        soc.set_flash(core::slice::from_raw_parts_mut(*flash_ptr, next));
                     }
                 }
                 *flash_len as u32
@@ -246,20 +389,22 @@ impl ActiveSoc {
             _ => self.regions().first().map_or(0, |r| r.len as u32),
         }
     }
-}
 
-impl Drop for ActiveSoc {
-    fn drop(&mut self) {
-        // Free leaked backing buffers AFTER the SoC struct itself is dropped.
-        // Because Drop runs before field drops, we drop the SoC first by replacing it or freeing raw Vec allocations cleanly.
-        // Note: ActiveSoc fields hold raw pointers to Box<[T]>; we free them right after dropping the SoC via std::ptr::drop_in_place?
-        // Safer pattern: wrap SoC in ManuallyDrop so we drop SoC strictly before freeing backing memory!
+    fn reclaim_zeroed_psram(&self) {
+        #[cfg(unix)]
+        if let ActiveSoc::EspXtensa { psram_ptr, psram_len, .. } = *self {
+            if !psram_ptr.is_null() && psram_len > 0 {
+                unsafe {
+                    os_mem::reclaim_zeroed(psram_ptr, psram_len);
+                }
+            }
+        }
     }
 }
 
 struct Session {
     soc: core::mem::ManuallyDrop<ActiveSoc>,
-    owned_u8: Vec<Box<[u8]>>,
+    owned_u8: Vec<OwnedBuf>,
     owned_u32: Vec<Box<[u32]>>,
 }
 
@@ -302,12 +447,22 @@ const NATIVE_HOST: Host = Host {
     audio: |_, _, _, _| 0,
 };
 
-fn alloc_u8(owned: &mut Vec<Box<[u8]>>, len: usize, fill: u8) -> (*mut u8, &'static mut [u8]) {
-    let mut b = vec![fill; len].into_boxed_slice();
+fn alloc_u8_zeroed(owned: &mut Vec<OwnedBuf>, len: usize) -> (usize, *mut u8, &'static mut [u8]) {
+    let mut b = OwnedBuf::new_zeroed(len);
     let ptr = b.as_mut_ptr();
+    let idx = owned.len();
     owned.push(b);
     let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-    (ptr, slice)
+    (idx, ptr, slice)
+}
+
+fn alloc_u8_filled(owned: &mut Vec<OwnedBuf>, len: usize, fill: u8) -> (usize, *mut u8, &'static mut [u8]) {
+    let mut b = OwnedBuf::new_filled(len, fill);
+    let ptr = b.as_mut_ptr();
+    let idx = owned.len();
+    owned.push(b);
+    let slice = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+    (idx, ptr, slice)
 }
 
 fn alloc_u32(owned: &mut Vec<Box<[u32]>>, len: usize) -> (*mut u32, &'static mut [u32]) {
@@ -339,9 +494,9 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
 
     let mut soc = match family {
         FAMILY_AVR => {
-            let (flash_ptr, flash) = alloc_u8(&mut owned_u8, AVR_MAX_FLASH, 0xFF);
-            let (sram_ptr, sram) = alloc_u8(&mut owned_u8, AVR_MAX_SRAM, 0);
-            let (eeprom_ptr, eeprom) = alloc_u8(&mut owned_u8, AVR_MAX_EEPROM, 0xFF);
+            let (_, flash_ptr, flash) = alloc_u8_filled(&mut owned_u8, AVR_MAX_FLASH, 0xFF);
+            let (_, sram_ptr, sram) = alloc_u8_zeroed(&mut owned_u8, AVR_MAX_SRAM);
+            let (_, eeprom_ptr, eeprom) = alloc_u8_filled(&mut owned_u8, AVR_MAX_EEPROM, 0xFF);
             ActiveSoc::Avr {
                 soc: Box::new(Avr::new(variant, flash, sram, eeprom)),
                 variant,
@@ -351,9 +506,10 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
             }
         }
         FAMILY_ESP => {
-            let (flash_ptr, _) = alloc_u8(&mut owned_u8, ESP_MAX_FLASH, 0xFF);
-            let (rom_ptr, rom) = alloc_u8(&mut owned_u8, ESP_ROM_SIZE, 0);
-            let (rtc_ptr, rtc) = alloc_u8(&mut owned_u8, 16384, 0);
+            // Allocate only the chip's default flash size (typically 4 MB instead of 16 MB ESP_MAX_FLASH);
+            // set_flash_size grows lazily if a larger image (8/16 MB) is loaded.
+            let (_, rom_ptr, rom) = alloc_u8_zeroed(&mut owned_u8, ESP_ROM_SIZE);
+            let (_, rtc_ptr, rtc) = alloc_u8_zeroed(&mut owned_u8, 16384);
             match variant {
                 3 | 4 | 5 => {
                     let chip = match variant {
@@ -362,14 +518,16 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
                         _ => NextChip::P4,
                     };
                     let flash_len = chip.default_flash_size();
+                    let (flash_idx, flash_ptr, flash) = alloc_u8_filled(&mut owned_u8, flash_len, 0xFF);
                     let ram_cap = chip.ram_size();
-                    let (ram_ptr, ram) = alloc_u8(&mut owned_u8, ram_cap, 0);
-                    let flash = unsafe { core::slice::from_raw_parts_mut(flash_ptr, flash_len) };
+                    let (_, ram_ptr, ram) = alloc_u8_zeroed(&mut owned_u8, ram_cap);
                     ActiveSoc::EspNext {
                         soc: Box::new(EspRvNext::new(chip, flash, rom, ram, rtc)),
                         variant,
                         flash_ptr,
                         flash_len,
+                        flash_cap: flash_len,
+                        flash_idx,
                         ram_ptr,
                         ram_cap,
                         rom_ptr,
@@ -383,10 +541,10 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
                         _ => EspChip::S3,
                     };
                     let flash_len = chip.default_flash_size().max(ESP_DEFAULT_FLASH);
+                    let (flash_idx, flash_ptr, flash) = alloc_u8_filled(&mut owned_u8, flash_len, 0xFF);
                     let ram_cap = chip.ram_size();
-                    let (ram_ptr, ram) = alloc_u8(&mut owned_u8, ram_cap, 0);
+                    let (_, ram_ptr, ram) = alloc_u8_zeroed(&mut owned_u8, ram_cap);
                     let (regs_ptr, regs) = alloc_u32(&mut owned_u32, ESP_REG_WORDS);
-                    let flash = unsafe { core::slice::from_raw_parts_mut(flash_ptr, flash_len) };
                     if chip == EspChip::C3 {
                         let mem = EspMem { flash, rom, ram, rtc, psram: &mut [] };
                         ActiveSoc::EspC3 {
@@ -394,6 +552,8 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
                             variant,
                             flash_ptr,
                             flash_len,
+                            flash_cap: flash_len,
+                            flash_idx,
                             ram_ptr,
                             ram_cap,
                             rom_ptr,
@@ -401,10 +561,11 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
                             regs_ptr,
                         }
                     } else {
-                        let (psram_ptr, psram): (*mut u8, &'static mut [u8]) = if chip == EspChip::S3 {
-                            alloc_u8(&mut owned_u8, ESP_PSRAM_SIZE, 0)
+                        let (psram_ptr, psram_len, psram): (*mut u8, usize, &'static mut [u8]) = if chip == EspChip::S3 {
+                            let (_, p, s) = alloc_u8_zeroed(&mut owned_u8, ESP_PSRAM_SIZE);
+                            (p, ESP_PSRAM_SIZE, s)
                         } else {
-                            (core::ptr::null_mut(), &mut [])
+                            (core::ptr::null_mut(), 0, &mut [])
                         };
                         let mem = EspMem { flash, rom, ram, rtc, psram };
                         ActiveSoc::EspXtensa {
@@ -412,11 +573,14 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
                             variant,
                             flash_ptr,
                             flash_len,
+                            flash_cap: flash_len,
+                            flash_idx,
                             ram_ptr,
                             ram_cap,
                             rom_ptr,
                             rtc_ptr,
                             psram_ptr,
+                            psram_len,
                             regs_ptr,
                         }
                     }
@@ -429,9 +593,9 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
             } else {
                 (RP_FLASH_SIZE, RP_SRAM_SIZE)
             };
-            let (flash_ptr, flash) = alloc_u8(&mut owned_u8, flen, 0xFF);
-            let (sram_ptr, sram) = alloc_u8(&mut owned_u8, slen, 0);
-            let (rom_ptr, rom) = alloc_u8(&mut owned_u8, RP_ROM_SIZE, 0);
+            let (_, flash_ptr, flash) = alloc_u8_filled(&mut owned_u8, flen, 0xFF);
+            let (_, sram_ptr, sram) = alloc_u8_zeroed(&mut owned_u8, slen);
+            let (_, rom_ptr, rom) = alloc_u8_zeroed(&mut owned_u8, RP_ROM_SIZE);
             ActiveSoc::Rp2040 {
                 soc: Box::new(Rp2040::new_variant(variant, flash, sram, rom)),
                 variant,
@@ -448,8 +612,8 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
             } else {
                 (STM_FLASH_SIZE, STM_SRAM_SIZE)
             };
-            let (flash_ptr, flash) = alloc_u8(&mut owned_u8, flen, 0xFF);
-            let (sram_ptr, sram) = alloc_u8(&mut owned_u8, slen, 0);
+            let (_, flash_ptr, flash) = alloc_u8_filled(&mut owned_u8, flen, 0xFF);
+            let (_, sram_ptr, sram) = alloc_u8_zeroed(&mut owned_u8, slen);
             ActiveSoc::Stm32 {
                 soc: Box::new(Stm32::new_variant(variant, flash, sram)),
                 variant,
@@ -460,8 +624,8 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
             }
         }
         FAMILY_NRF52 => {
-            let (flash_ptr, flash) = alloc_u8(&mut owned_u8, NRF_FLASH_SIZE, 0xFF);
-            let (sram_ptr, sram) = alloc_u8(&mut owned_u8, NRF_SRAM_SIZE, 0);
+            let (_, flash_ptr, flash) = alloc_u8_filled(&mut owned_u8, NRF_FLASH_SIZE, 0xFF);
+            let (_, sram_ptr, sram) = alloc_u8_zeroed(&mut owned_u8, NRF_SRAM_SIZE);
             ActiveSoc::Nrf52 {
                 soc: Box::new(Nrf52::new(flash, sram)),
                 flash_ptr,
@@ -472,6 +636,7 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
     };
 
     soc.as_machine().pads().host = NATIVE_HOST;
+    soc.reclaim_zeroed_psram();
     unsafe {
         *addr_of_mut!(ACTIVE_SESSION) = Some(Session {
             soc: core::mem::ManuallyDrop::new(soc),
@@ -486,7 +651,9 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
 pub extern "C" fn liosim_close() {
     unsafe {
         *addr_of_mut!(ACTIVE_SESSION) = None;
-        (*addr_of_mut!(EVENT_QUEUE)).clear();
+        let q = &mut *addr_of_mut!(EVENT_QUEUE);
+        q.clear();
+        q.shrink_to_fit();
     }
 }
 
@@ -494,6 +661,9 @@ pub extern "C" fn liosim_close() {
 pub extern "C" fn liosim_reset() {
     if let Some(s) = session_mut() {
         s.as_machine().reset();
+        // EspXtensa::reset() fills 8 MB PSRAM with 0; atomically reclaim those zeroed pages back to the OS
+        // so unused PSRAM consumes 0 KB physical RAM while staying 100% functional if firmware uses it.
+        s.reclaim_zeroed_psram();
     }
 }
 
@@ -592,7 +762,12 @@ pub unsafe extern "C" fn liosim_write_region(id: u32, offset: u32, src: *const u
 
 #[no_mangle]
 pub extern "C" fn liosim_set_flash_size(bytes: u32) -> u32 {
-    session_mut().map_or(0, |s| s.set_flash_size(bytes))
+    unsafe {
+        if let Some(sess) = (*addr_of_mut!(ACTIVE_SESSION)).as_mut() {
+            return sess.soc.set_flash_size(&mut sess.owned_u8, bytes);
+        }
+    }
+    0
 }
 
 #[no_mangle]
