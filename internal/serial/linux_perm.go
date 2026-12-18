@@ -2,7 +2,7 @@ package serial
 
 import (
 	"fmt"
-	"path/filepath"
+	"path"
 	"strings"
 )
 
@@ -79,7 +79,7 @@ func IsPortPermissionError(output string, err error) bool {
 
 // SanitizeLinuxDevicePath validates that portPath looks like a safe /dev/tty* path before passing to shell helpers.
 func SanitizeLinuxDevicePath(portPath string) string {
-	clean := filepath.Clean(strings.TrimSpace(portPath))
+	clean := path.Clean(strings.TrimSpace(portPath))
 	if !strings.HasPrefix(clean, "/dev/tty") {
 		return ""
 	}

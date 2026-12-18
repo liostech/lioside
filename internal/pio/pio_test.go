@@ -161,7 +161,7 @@ func TestParseProgress(t *testing.T) {
 
 func TestSanitizeCompileDB(t *testing.T) {
 	dir := t.TempDir()
-	raw := `[{"directory":"` + dir + `","command":"xtensa-esp32-elf-g++ -mlongcalls -mdisable-hardware-atomics -mfix-esp32-psram-cache-issue -mfix-esp32-psram-cache-strategy=memw -mno-target-align -fstrict-volatile-bitfields -fno-tree-switch-conversion -std=gnu++26 -std=gnu++2a -DESP32=1 -c src/main.cpp","file":"src/main.cpp"}]`
+	raw := `[{"directory":"` + filepath.ToSlash(dir) + `","command":"xtensa-esp32-elf-g++ -mlongcalls -mdisable-hardware-atomics -mfix-esp32-psram-cache-issue -mfix-esp32-psram-cache-strategy=memw -mno-target-align -fstrict-volatile-bitfields -fno-tree-switch-conversion -std=gnu++26 -std=gnu++2a -DESP32=1 -c src/main.cpp","file":"src/main.cpp"}]`
 	if err := os.WriteFile(filepath.Join(dir, "compile_commands.json"), []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
