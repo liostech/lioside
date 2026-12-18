@@ -4,6 +4,7 @@ pkgbase = lioside
 	pkgrel = 1
 	url = https://github.com/liostech/lioside
 	arch = x86_64
+	arch = aarch64
 	license = AGPL-3.0-only
 	makedepends = go
 	makedepends = rust
@@ -23,7 +24,7 @@ pkgbase = lioside
 	source = lioside.desktop
 	source = 99-lioside-udev.rules
 	sha256sums = 4ded42430e4744cfc88853e90a7c078ce23bc7b03ed65dca6697efde57946a43
-	sha256sums = SKIP
-	sha256sums = SKIP
+	sha256sums = 6b2028d2915d2dd917a59fdb6d637988a63dde7950fb85cb6c79cc02ec747846
+	sha256sums = 72234288b00834e06335b98384f496256765a7cc116251c17e72b600acfbc1c1
 
 pkgname = lioside
