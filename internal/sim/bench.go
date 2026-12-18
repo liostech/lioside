@@ -71,6 +71,8 @@ type Wire struct {
 type Diagram struct {
 	Version     int             `json:"version"`
 	Board       string          `json:"board"`
+	BoardX      float32         `json:"boardX,omitempty"`      // World X position of the board
+	BoardY      float32         `json:"boardY,omitempty"`      // World Y position of the board
 	BoardRotate int             `json:"boardRotate,omitempty"` // 0, 90, 180, 270 degrees clockwise
 	Parts       []*PartInstance `json:"parts"`
 	Wires       []Wire          `json:"wires"`
@@ -288,6 +290,11 @@ func (d *Diagram) findFreePartSlot(b *BoardDef, spec PartSpec) (float32, float32
 	}
 	const margin float32 = 24
 	overlaps := func(x, y float32) bool {
+		// Avoid overlapping the board itself (accounting for BoardX/BoardY & rotation)
+		bb := RotatedBounds(d.BoardX, d.BoardY, b.Width, b.Height, d.BoardRotate)
+		if x < bb.X+bb.W+margin && x+w+margin > bb.X && y < bb.Y+bb.H+margin && y+h+margin > bb.Y {
+			return true
+		}
 		for _, p := range d.Parts {
 			pw, ph := float32(60), float32(60)
 			if ps, ok := PartSpecByType(p.Type); ok {
@@ -305,17 +312,19 @@ func (d *Diagram) findFreePartSlot(b *BoardDef, spec PartSpec) (float32, float32
 		return false
 	}
 
-	baseX := SnapGrid(b.Width+60, 10)
+	bb := RotatedBounds(d.BoardX, d.BoardY, b.Width, b.Height, d.BoardRotate)
+	baseX := SnapGrid(bb.X+bb.W+60, 10)
+	baseY := SnapGrid(max(float32(30), bb.Y), 10)
 	for row := 0; row < 12; row++ {
 		for col := 0; col < 3; col++ {
 			cx := SnapGrid(baseX+float32(col)*170, 10)
-			cy := SnapGrid(30+float32(row)*120, 10)
+			cy := SnapGrid(baseY+float32(row)*120, 10)
 			if !overlaps(cx, cy) {
 				return cx, cy
 			}
 		}
 	}
-	return baseX, SnapGrid(30+float32(len(d.Parts))*120, 10)
+	return baseX, SnapGrid(baseY+float32(len(d.Parts))*120, 10)
 }
 
 // NormalizeTerminal canonicalizes a board or component terminal string (accepting '.' or ':' separators
