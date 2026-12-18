@@ -33,19 +33,27 @@ func (a *App) renderBottomDock(c *ui.Context) {
 						testLbl = fmt.Sprintf("Tests (%d/%d)", a.TestSummary.Passed, total)
 					}
 
-					dockTabs := []struct {
+					simInDock := a.Sim == nil || a.Sim.Layout == SimLayoutDock
+					if !simInDock && a.BottomTab == BottomSimulator {
+						a.BottomTab = BottomSerial
+					}
+
+					type dockTabItem struct {
 						icon  *ui.SVG
 						label string
 						id    int
 						dot   bool
-					}{
+					}
+					dockTabs := []dockTabItem{
 						{icTerminal, "Output", BottomOutput, a.Activity.Active && a.Activity.Kind != "test"},
 						{icPlug, "Serial Monitor", BottomSerial, a.SerialConnected},
 						{icBug, "Debug", BottomDebug, a.DebugRunning},
 						{icFlask, testLbl, BottomTests, (a.Activity.Active && a.Activity.Kind == "test") || a.TestSummary.Failed > 0},
-						{icCpu, "Simulator", BottomSimulator, a.Sim != nil && a.Sim.Running},
-						{icErrorCircle, probLbl, BottomProblems, errs > 0},
 					}
+					if simInDock {
+						dockTabs = append(dockTabs, dockTabItem{icCpu, "Simulator", BottomSimulator, a.Sim != nil && a.Sim.Running})
+					}
+					dockTabs = append(dockTabs, dockTabItem{icErrorCircle, probLbl, BottomProblems, errs > 0})
 					for _, dt := range dockTabs {
 						active := a.BottomTab == dt.id
 						el := ui.Row(c).
@@ -78,9 +86,6 @@ func (a *App) renderBottomDock(c *ui.Context) {
 						})
 						if el.Clicked() {
 							a.BottomTab = dt.id
-							if dt.id == BottomSimulator && a.Sim != nil && a.Sim.Layout != SimLayoutDock {
-								a.Sim.Layout = SimLayoutDock
-							}
 							a.SaveAppState()
 						}
 					}
