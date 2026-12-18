@@ -330,6 +330,9 @@ type Bench struct {
 
 	// UART callback
 	OnUARTByte func(uart uint32, b byte)
+
+	// Per-pad external pin drive cache (avoids redundant WASM SetPinExt FFI calls when unchanged)
+	lastExtDrive map[int]uint32
 }
 
 // NewBench builds a live 2D workbench controller for diagram.
@@ -389,6 +392,7 @@ func (b *Bench) AttachEngine(eng *Engine) {
 	b.Engine = eng
 	b.Samples = nil
 	b.Snapshots.Clear()
+	b.lastExtDrive = nil
 	if eng != nil {
 		b.PinSnap = eng.ReadPinsInto(b.PinSnap)
 	}
@@ -523,8 +527,41 @@ func (b *Bench) Rewind() bool {
 	return true
 }
 
+func isInteractiveInputPart(t string) bool {
+	switch t {
+	case "button", "slide-switch", "switch",
+		"potentiometer", "photoresistor", "thermistor", "tmp36", "soil", "mq2", "flame", "sound", "microphone", "rain", "hall", "joystick",
+		"pir", "touch", "obstacle", "tilt", "hc-sr04", "hcsr04":
+		return true
+	}
+	return false
+}
+
+func (b *Bench) setPinExtCached(ctx context.Context, eng *Engine, pad int, extMode uint8, mv uint16) {
+	key := (uint32(extMode) << 16) | uint32(mv)
+	if b.lastExtDrive == nil {
+		b.lastExtDrive = make(map[int]uint32, 8)
+	}
+	if prev, ok := b.lastExtDrive[pad]; ok && prev == key {
+		return
+	}
+	b.lastExtDrive[pad] = key
+	eng.SetPinExt(ctx, pad, extMode, mv)
+}
+
 func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 	b.mu.Lock()
+	hasInputs := false
+	for _, p := range b.Diagram.Parts {
+		if isInteractiveInputPart(p.Type) {
+			hasInputs = true
+			break
+		}
+	}
+	if !hasInputs {
+		b.mu.Unlock()
+		return
+	}
 	parts := append([]*PartInstance(nil), b.Diagram.Parts...)
 	vcc := b.Board.VCCmV
 	b.mu.Unlock()
@@ -549,12 +586,12 @@ func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 			for _, pad := range targetPads {
 				if p.Pressed {
 					if drivesHigh {
-						eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+						b.setPinExtCached(ctx, eng, pad, ExtHigh, vcc)
 					} else {
-						eng.SetPinExt(ctx, pad, ExtLow, 0)
+						b.setPinExtCached(ctx, eng, pad, ExtLow, 0)
 					}
 				} else {
-					eng.SetPinExt(ctx, pad, ExtNone, 0)
+					b.setPinExtCached(ctx, eng, pad, ExtNone, 0)
 				}
 			}
 		case "slide-switch", "switch":
@@ -564,42 +601,42 @@ func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 			for _, pad := range cPads {
 				if p.Pressed && has2 {
 					if r2 > 0 {
-						eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+						b.setPinExtCached(ctx, eng, pad, ExtHigh, vcc)
 					} else {
-						eng.SetPinExt(ctx, pad, ExtLow, 0)
+						b.setPinExtCached(ctx, eng, pad, ExtLow, 0)
 					}
 				} else if !p.Pressed && has1 {
 					if r1 > 0 {
-						eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+						b.setPinExtCached(ctx, eng, pad, ExtHigh, vcc)
 					} else {
-						eng.SetPinExt(ctx, pad, ExtLow, 0)
+						b.setPinExtCached(ctx, eng, pad, ExtLow, 0)
 					}
 				} else {
-					eng.SetPinExt(ctx, pad, ExtNone, 0)
+					b.setPinExtCached(ctx, eng, pad, ExtNone, 0)
 				}
 			}
 		case "potentiometer", "photoresistor", "thermistor", "tmp36", "soil", "mq2", "flame", "sound", "microphone", "rain", "hall", "joystick":
 			wiperPads, _, _ := b.netTargets(p.ID+".W", p.ID+".AO", p.ID+".OUT", p.ID+".VRX", p.ID+".SIG")
 			mv := uint16(float32(vcc) * (p.Value / 100.0))
 			for _, pad := range wiperPads {
-				eng.SetPinExt(ctx, pad, ExtAnalog, mv)
+				b.setPinExtCached(ctx, eng, pad, ExtAnalog, mv)
 			}
 			// Digital threshold output (DO) for sensor modules when Value >= 50
 			doPads, _, _ := b.netTargets(p.ID + ".DO")
 			for _, pad := range doPads {
 				if p.Value >= 50 {
-					eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+					b.setPinExtCached(ctx, eng, pad, ExtHigh, vcc)
 				} else {
-					eng.SetPinExt(ctx, pad, ExtLow, 0)
+					b.setPinExtCached(ctx, eng, pad, ExtLow, 0)
 				}
 			}
 		case "pir", "touch", "obstacle", "tilt":
 			outPads, _, _ := b.netTargets(p.ID+".OUT", p.ID+".IO", p.ID+".2")
 			for _, pad := range outPads {
 				if p.Pressed {
-					eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+					b.setPinExtCached(ctx, eng, pad, ExtHigh, vcc)
 				} else {
-					eng.SetPinExt(ctx, pad, ExtLow, 0)
+					b.setPinExtCached(ctx, eng, pad, ExtLow, 0)
 				}
 			}
 		case "hc-sr04", "hcsr04":
@@ -610,9 +647,9 @@ func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 			echoPads, _, _ := b.netTargets(p.ID + ".ECHO")
 			for _, pad := range echoPads {
 				if trigOk && trigLvl == LevelHigh {
-					eng.SetPinExt(ctx, pad, ExtHigh, vcc)
+					b.setPinExtCached(ctx, eng, pad, ExtHigh, vcc)
 				} else {
-					eng.SetPinExt(ctx, pad, ExtLow, 0)
+					b.setPinExtCached(ctx, eng, pad, ExtLow, 0)
 				}
 			}
 		}

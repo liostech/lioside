@@ -6,11 +6,38 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 )
+
+var (
+	wasmCacheOnce sync.Once
+	wasmCacheInst wazero.CompilationCache
+)
+
+// sharedWasmCompilationCache returns a persistent disk-backed wazevo JIT machine-code cache
+// so switching boards, reflashing, or restarting lioside skips recompiling esp.wasm/avr.wasm.
+func sharedWasmCompilationCache() wazero.CompilationCache {
+	wasmCacheOnce.Do(func() {
+		base, err := os.UserCacheDir()
+		if err != nil || base == "" {
+			base = os.TempDir()
+		}
+		dir := filepath.Join(base, "lioside", "wasm-jit")
+		if err := os.MkdirAll(dir, 0o755); err == nil {
+			if c, err := wazero.NewCompilationCacheWithDir(dir); err == nil {
+				wasmCacheInst = c
+				return
+			}
+		}
+		wasmCacheInst = wazero.NewCompilationCache()
+	})
+	return wasmCacheInst
+}
 
 // Constants mirroring liostech/lioslab crates/lio-core & packages/sdk/src/layout.ts (ABI_VERSION = 6).
 const (
@@ -115,6 +142,9 @@ type Engine struct {
 	fnReg        api.Function
 	fnPeek       api.Function
 	fnSetFlashSz api.Function
+
+	// Reusable zero-alloc FFI call stack guarded by e.mu (eliminates per-tick slice allocs in hot loop)
+	callStack [4]uint64
 }
 
 // NewEngine compiles and instantiates a Lioslab WASM engine module (avr, esp, rp2040, stm32, nrf52, bcm).
@@ -122,8 +152,11 @@ func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks Engi
 	if len(wasmBytes) == 0 {
 		return nil, errors.New("empty WASM engine bytes")
 	}
-	// Disable WASM DWARF debug info retention in wazero to save compiled metadata RAM
-	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig().WithDebugInfoEnabled(false))
+	// Use wazevo native JIT compiler with persistent disk cache and disabled DWARF debug retention
+	cfg := wazero.NewRuntimeConfig().
+		WithDebugInfoEnabled(false).
+		WithCompilationCache(sharedWasmCompilationCache())
+	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
 	e := &Engine{rt: rt, hooks: hooks}
 
 	// Register the 9 flat C ABI host imports in module "env" (matching crates/lio-abi/src/lib.rs).
@@ -308,14 +341,11 @@ func (e *Engine) Reset(ctx context.Context) error {
 func (e *Engine) Run(ctx context.Context, cycles float64) (uint32, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	res, err := e.fnRun.Call(ctx, api.EncodeF64(cycles))
-	if err != nil {
+	e.callStack[0] = api.EncodeF64(cycles)
+	if err := e.fnRun.CallWithStack(ctx, e.callStack[:1]); err != nil {
 		return 0, err
 	}
-	if len(res) == 0 {
-		return StopBudget, nil
-	}
-	return uint32(res[0]), nil
+	return uint32(e.callStack[0]), nil
 }
 
 // Step executes a single CPU instruction.
@@ -325,11 +355,11 @@ func (e *Engine) Step(ctx context.Context) (uint32, error) {
 	if e.fnStep == nil {
 		return 0, errors.New("lio_step unavailable")
 	}
-	res, err := e.fnStep.Call(ctx)
-	if err != nil || len(res) == 0 {
+	e.callStack[0] = 0
+	if err := e.fnStep.CallWithStack(ctx, e.callStack[:1]); err != nil {
 		return 0, err
 	}
-	return uint32(res[0]), nil
+	return uint32(e.callStack[0]), nil
 }
 
 // Cycles returns virtual CPU cycles elapsed since reset.
@@ -339,11 +369,11 @@ func (e *Engine) Cycles(ctx context.Context) uint64 {
 	if e.fnCycles == nil {
 		return 0
 	}
-	res, err := e.fnCycles.Call(ctx)
-	if err != nil || len(res) == 0 {
+	e.callStack[0] = 0
+	if err := e.fnCycles.CallWithStack(ctx, e.callStack[:1]); err != nil {
 		return 0
 	}
-	return uint64(math.Float64frombits(res[0]))
+	return uint64(math.Float64frombits(e.callStack[0]))
 }
 
 // TimeUs returns virtual elapsed microseconds.
@@ -353,11 +383,11 @@ func (e *Engine) TimeUs(ctx context.Context) float64 {
 	if e.fnTimeUs == nil {
 		return 0
 	}
-	res, err := e.fnTimeUs.Call(ctx)
-	if err != nil || len(res) == 0 {
+	e.callStack[0] = 0
+	if err := e.fnTimeUs.CallWithStack(ctx, e.callStack[:1]); err != nil {
 		return 0
 	}
-	return math.Float64frombits(res[0])
+	return math.Float64frombits(e.callStack[0])
 }
 
 // ReadPins decodes the live PinState table from WASM linear memory.
@@ -404,7 +434,10 @@ func (e *Engine) SetPinExt(ctx context.Context, pin int, extMode uint8, millivol
 	if e.fnPinExt == nil || pin < 0 {
 		return
 	}
-	_, _ = e.fnPinExt.Call(ctx, uint64(pin), uint64(extMode), uint64(millivolts))
+	e.callStack[0] = uint64(pin)
+	e.callStack[1] = uint64(extMode)
+	e.callStack[2] = uint64(millivolts)
+	_ = e.fnPinExt.CallWithStack(ctx, e.callStack[:3])
 }
 
 // SendUartRX queues an incoming serial byte into UART uartIdx.
@@ -414,7 +447,9 @@ func (e *Engine) SendUartRX(ctx context.Context, uartIdx uint32, b byte) {
 	if e.fnUartRX == nil {
 		return
 	}
-	_, _ = e.fnUartRX.Call(ctx, uint64(uartIdx), uint64(b))
+	e.callStack[0] = uint64(uartIdx)
+	e.callStack[1] = uint64(b)
+	_ = e.fnUartRX.CallWithStack(ctx, e.callStack[:2])
 }
 
 // AddBreakpoint adds a guest PC breakpoint address.
