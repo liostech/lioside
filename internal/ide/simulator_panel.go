@@ -521,13 +521,14 @@ func (a *App) launchSimLoop() {
 	a.Sim.Running = true
 
 	go func() {
-		// Decoupled 20 Hz WASM emulation tick + 60 FPS GPU paint-only Canvas animation:
-		// - Cuts timer wakeups & FFI overhead 3x (20/s instead of 60/s) while executing each 50ms slice in 1 wazevo JIT call.
-		// - Moving mechanical parts (motor/servo/stepper/pot/switch) STILL interpolate smoothly at 60 FPS on MyGo's GPU paintPart fast path!
+		// Real-time 60 Hz (16.67ms) WASM sync tick with wall-clock dt pacing (exact 1.0x board clock):
+		// - Keeps LEDs, buttons, potentiometers, UART, OLED & TFT responsive at true 60 FPS like the browser!
+		// - Moving mechanical parts (motor/servo/stepper/pot/switch) animate on MyGo's zero-glyph 60 FPS GPU paintPart fast path.
 		// - Non-canvas IDE UI (a.updateUI) only wakes for UART output, CPU registers (4 Hz), halts, or 1 Hz toolbar clock.
-		ticker := time.NewTicker(50 * time.Millisecond)
+		ticker := time.NewTicker(16667 * time.Microsecond)
 		defer ticker.Stop()
 		snapCounter := 0
+		lastTick := time.Now()
 		var lastVisHash uint64
 		var lastSampleCount int
 		var wasSpinning bool
@@ -535,30 +536,37 @@ func (a *App) launchSimLoop() {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case tickNow := <-ticker.C:
 				eng := a.Sim.Bench.Engine
 				if eng == nil {
 					return
+				}
+				dtSec := tickNow.Sub(lastTick).Seconds()
+				lastTick = tickNow
+				if dtSec < 0.001 {
+					dtSec = 0.001
+				} else if dtSec > 0.05 {
+					dtSec = 0.05
 				}
 				hz := float64(eng.ClockHz())
 				if hz <= 0 {
 					hz = 16_000_000
 				}
 				mult := 1.0
-				budget := 16 * time.Millisecond
+				budget := 8 * time.Millisecond
 				switch a.Sim.SpeedLabel {
 				case "0.5x":
 					mult = 0.5
-					budget = 10 * time.Millisecond
+					budget = 5 * time.Millisecond
 				case "2x":
 					mult = 2.0
-					budget = 28 * time.Millisecond
+					budget = 12 * time.Millisecond
 				case "Max":
 					mult = 4.0
-					budget = 38 * time.Millisecond
+					budget = 15 * time.Millisecond
 				}
-				// Execute each 50ms cycle slice in 1 single wazevo JIT call (12M cycles for ESP32-S3 at 1x!)
-				target := (hz / 20.0) * mult
+				// Execute each 60 Hz cycle slice in 1 wazevo JIT call (exact board ClockHz * elapsed wall dt)
+				target := hz * dtSec * mult
 				chunk := 12_000_000.0
 				if target < chunk {
 					chunk = target
@@ -609,14 +617,14 @@ func (a *App) launchSimLoop() {
 				}
 				snapCounter++
 				// Sparse CoW snapshot every ~3s (16 KB dirty pages only, capped at 8 MB total)
-				if snapCounter%60 == 0 {
+				if snapCounter%180 == 0 {
 					a.Sim.Bench.CaptureSnapshot()
 				}
 				tUs := eng.TimeUs(ctx)
 				a.Sim.setVirtualTimeUs(tUs)
 				uartChunk := a.takeSimUARTChunk()
 				var regs []sim.RegValue
-				if snapCounter%5 == 0 && a.Sim.InspectorTab == 1 {
+				if snapCounter%15 == 0 && a.Sim.InspectorTab == 1 {
 					regs = sim.ReadRegisters(ctx, eng, a.Sim.Bench.Board)
 				}
 				simVisible := a.Sim.Layout != SimLayoutDock || (a.ShowBottom && a.BottomTab == BottomSimulator)
@@ -633,9 +641,9 @@ func (a *App) launchSimLoop() {
 					lastSampleCount = sampleCount
 				}
 				// Only wake the full IDE UI tree when non-canvas state changes:
-				// UART output (immediate), CPU registers (4 Hz when CPU tab open), or toolbar clock (1 Hz).
+				// UART output (immediate, <=16.7ms latency), CPU registers (4 Hz when CPU tab open), or toolbar clock (1 Hz).
 				// When visual state changes (or a motor just started spinning), trigger a lightweight repaint!
-				if uartChunk != "" || len(regs) > 0 || (simVisible && snapCounter%20 == 0) {
+				if uartChunk != "" || len(regs) > 0 || (simVisible && snapCounter%60 == 0) {
 					a.updateUI(func() {
 						if uartChunk != "" {
 							a.appendSimUARTChunk(uartChunk)
