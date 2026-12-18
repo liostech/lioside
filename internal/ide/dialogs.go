@@ -632,6 +632,43 @@ func (a *App) renderSettingsModal(c *ui.Context) {
 					a.ApplyEditorPrefs()
 				}
 			})
+
+			// Section: App Updates (MyGo Native Updater)
+			ui.Text(c, "APP UPDATES").FontSize(10).FontWeight(700).TextColor(Colors.TextDim).Padding(12, 16, 4, 16)
+
+			verStr := mygo.App.Version()
+			if verStr == "" {
+				verStr = "dev"
+			}
+			updDesc := fmt.Sprintf("Current version: %s · Signed GitHub Releases", verStr)
+			if a.UpdateAvailableVersion != "" {
+				updDesc = fmt.Sprintf("Version %s is available (running %s)", a.UpdateAvailableVersion, verStr)
+			} else if !mygo.Updater.Enabled() {
+				updDesc = fmt.Sprintf("Current version: %s · Self-update active in signed release builds", verStr)
+			}
+			settingRow("Software Update", updDesc, func() {
+				btnLbl := "Check for Updates…"
+				if a.UpdateAvailableVersion != "" {
+					btnLbl = "Install v" + strings.TrimPrefix(a.UpdateAvailableVersion, "v")
+				}
+				if accentPill(c, btnLbl, Colors.AccentBg, Colors.Accent, false).Padding(0, 10).Clicked() {
+					a.CheckForUpdates()
+				}
+			})
+			if a.UpdaterActive {
+				settingRow("Automatic Update Checks", "Check for signed releases daily in the background", func() {
+					autoChk := a.UpdateAutoCheck
+					if ui.Switch(c, &autoChk).Label("Automatic Update Checks").Changed() {
+						a.SetUpdateAutoCheck(autoChk)
+					}
+				})
+				settingRow("Automatically Download & Install", "Apply signed updates in background for next launch", func() {
+					autoDl := a.UpdateAutoDownload
+					if ui.Switch(c, &autoDl).Label("Automatic Download Updates").Changed() {
+						a.SetUpdateAutoDownload(autoDl)
+					}
+				})
+			}
 		}
 
 		// Clean Zed footer bar

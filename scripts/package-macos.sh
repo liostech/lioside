@@ -8,12 +8,26 @@ ARCH="${1:-arm64}"
 VERSION="${2:-0.1.0}"
 DIST_DIR="${3:-dist}"
 CLEAN_VER="${VERSION#v}"
+TAG_VER="v${CLEAN_VER}"
+UPDATE_REPO="${UPDATE_REPO:-liostech/lioside}"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$ROOT_DIR/$DIST_DIR"
+
+UPDATE_PUBLIC_KEY="${LIOSIDE_UPDATE_PUBLIC_KEY:-}"
+if [ -z "$UPDATE_PUBLIC_KEY" ] && [ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" ]; then
+  UPDATE_PUBLIC_KEY="$(cd "$ROOT_DIR" && go run ./cmd/update-tool pubkey)"
+fi
+
+LDFLAGS="-s -w -X main.appVersion=${CLEAN_VER} -X github.com/egoist/mygo.packageName=lioside -X github.com/egoist/mygo.packageVersion=${CLEAN_VER} -X github.com/egoist/mygo.packageIdentifier=dev.liostech.lioside"
+if [ -n "$UPDATE_PUBLIC_KEY" ]; then
+  FEED_URL="https://github.com/${UPDATE_REPO}/releases/latest/download/update-darwin-${ARCH}.json"
+  LDFLAGS="${LDFLAGS} -X github.com/egoist/mygo.packageUpdateFeed=${FEED_URL} -X github.com/egoist/mygo.packageUpdateKey=${UPDATE_PUBLIC_KEY}"
+  echo "==> Auto-updater enabled (feed=${FEED_URL})"
+fi
 
 APP_DIR="$STAGE_DIR/lioside.app"
 CONTENTS="$APP_DIR/Contents"
@@ -22,7 +36,7 @@ mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 echo "==> Building lioside (darwin/$ARCH, version=$VERSION)..."
 CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build \
   -trimpath \
-  -ldflags="-s -w -X main.appVersion=${VERSION}" \
+  -ldflags="$LDFLAGS" \
   -o "$CONTENTS/MacOS/lioside" \
   "$ROOT_DIR/cmd/lioside"
 
@@ -90,6 +104,23 @@ ZIP_OUT="$ROOT_DIR/$DIST_DIR/${BASE_NAME}.zip"
 rm -f "$ZIP_OUT"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_OUT"
 echo "==> Created $ZIP_OUT"
+
+# Create MyGo auto-updater .tar.gz (single root entry: lioside.app/) and signed manifest if key is set
+UPDATE_TAR="$ROOT_DIR/$DIST_DIR/${BASE_NAME}.tar.gz"
+rm -f "$UPDATE_TAR"
+COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$UPDATE_TAR" "lioside.app"
+echo "==> Created $UPDATE_TAR"
+
+if [ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" ]; then
+  ARCHIVE_URL="https://github.com/${UPDATE_REPO}/releases/download/${TAG_VER}/${BASE_NAME}.tar.gz"
+  MANIFEST_OUT="$ROOT_DIR/$DIST_DIR/update-darwin-${ARCH}.json"
+  (cd "$ROOT_DIR" && go run ./cmd/update-tool sign \
+    -archive "$UPDATE_TAR" \
+    -version "$CLEAN_VER" \
+    -url "$ARCHIVE_URL" \
+    -changelog "$ROOT_DIR/CHANGELOG.md" \
+    -out "$MANIFEST_OUT")
+fi
 
 # Create drag-to-Applications .dmg
 if command -v hdiutil >/dev/null 2>&1; then

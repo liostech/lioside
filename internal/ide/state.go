@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
 	"github.com/egoist/mygo/ui/editor"
@@ -202,6 +203,12 @@ type App struct {
 	USBPermReason string
 	USBPermFixing bool
 	USBPermError  string
+
+	// Native MyGo Auto-Updater state (github.com/egoist/mygo/plugins/updater/native)
+	UpdaterActive          bool
+	UpdateAvailableVersion string
+	UpdateAutoCheck        bool
+	UpdateAutoDownload     bool
 
 	// PlatformIO Manager
 	SidebarMode      int
@@ -2395,6 +2402,56 @@ func (a *App) openUSBPermDialog(port, action, reason string) {
 	a.USBPermError = ""
 	a.USBPermFixing = false
 	a.USBPermOpen = true
+}
+
+// EnableUpdater marks the MyGo native updater plugin as registered for this process.
+func (a *App) EnableUpdater() {
+	a.UpdaterActive = true
+}
+
+// SyncUpdaterState reads the latest MyGo updater preferences & available version into App state.
+func (a *App) SyncUpdaterState() {
+	if !a.UpdaterActive {
+		return
+	}
+	avail := updater.AvailableVersion()
+	autoCheck := updater.AutomaticChecks()
+	autoDown := updater.AutomaticDownloads()
+	apply := func() {
+		a.UpdateAvailableVersion = avail
+		a.UpdateAutoCheck = autoCheck
+		a.UpdateAutoDownload = autoDown
+	}
+	if a.Win != nil {
+		a.updateUI(apply)
+	} else {
+		apply()
+	}
+}
+
+// CheckForUpdates opens MyGo's native Sparkle-style update window and checks for new releases.
+func (a *App) CheckForUpdates() {
+	if !a.UpdaterActive {
+		a.queueToast("Updater Unavailable", "Auto-updater plugin is only active in full desktop builds.", false)
+		return
+	}
+	updater.CheckForUpdates()
+}
+
+// SetUpdateAutoCheck updates MyGo's persisted automatic background update check preference.
+func (a *App) SetUpdateAutoCheck(on bool) {
+	a.UpdateAutoCheck = on
+	if a.UpdaterActive {
+		updater.SetAutomaticChecks(on)
+	}
+}
+
+// SetUpdateAutoDownload updates MyGo's persisted automatic download/install preference.
+func (a *App) SetUpdateAutoDownload(on bool) {
+	a.UpdateAutoDownload = on
+	if a.UpdaterActive {
+		updater.SetAutomaticDownloads(on)
+	}
 }
 
 // RunLinuxUSBPermFix installs udev rules via pkexec (native Polkit prompt), refreshes ports,

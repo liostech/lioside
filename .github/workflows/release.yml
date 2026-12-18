@@ -30,9 +30,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Package macOS .app, .zip & .dmg
+      - name: Package macOS .app, .zip, .dmg & signed auto-update manifest
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          UPDATE_REPO: ${{ github.repository }}
         run: |
           VER="${INPUT_VERSION:-${GITHUB_REF_NAME}}"
           chmod +x scripts/package-macos.sh
@@ -59,9 +61,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Package Linux .tar.gz
+      - name: Package Linux .tar.gz & signed auto-update manifest
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          UPDATE_REPO: ${{ github.repository }}
         run: |
           VER="${INPUT_VERSION:-${GITHUB_REF_NAME}}"
           chmod +x scripts/package-linux.sh

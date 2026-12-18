@@ -623,7 +623,13 @@ func (a *App) renderStatusBar(c *ui.Context) {
 
 			ui.Box(c).Grow(1)
 
-			// Right side: Zed-style compact cursor (22:25), language (C++), serial indicator, bottom dock toggle
+			// Right side: optional Update Available badge, Serial indicator, cursor, language, dock toggles
+			if a.UpdateAvailableVersion != "" {
+				if accentPill(c, "Update v"+strings.TrimPrefix(a.UpdateAvailableVersion, "v"), Colors.AccentBg, Colors.Accent, false).
+					Tooltip("New lioside release available — click to inspect & install").Clicked() {
+					a.CheckForUpdates()
+				}
+			}
 			if a.SerialConnected {
 				ui.Row(c).Gap(4).Padding(0, 5).AlignItems(ui.Center).Children(func() {
 					ui.Box(c).Width(6).Height(6).Radius(3).Background(Colors.Success)
@@ -660,6 +666,7 @@ func (a *App) paletteItems() []command.Item {
 
 	items := []command.Item{
 		{ID: "app.settings", Title: "Open Settings & Font Preferences…", Detail: "Font family, size, line height, tab size, startup", Keywords: "settings preferences font size theme config", Shortcut: a.CmdShortcut("app.settings")},
+		{ID: "app.check_updates", Title: "Check for Updates…", Detail: "Check GitHub Releases for newer signed lioside versions", Keywords: "update upgrade version release sparkle"},
 		{ID: "app.keybindings", Title: "Configure Keybindings / Shortcuts…", Detail: "Customize any keyboard shortcut", Keywords: "shortcuts keybindings hotkeys remap keys"},
 		{ID: "app.pio_install", Title: "PlatformIO: Install / Configure PlatformIO Core…", Detail: "1-click isolated installer or custom pio binary path", Keywords: "install setup platformio core runtime python pio"},
 		{ID: "view.agent", Title: "AI: Toggle AI Assistant Panel (ACP / LiteLLM)", Detail: "Antigravity, Claude Code, Codex, or LiteLLM Gateway", Keywords: "ai agent acp claude codex antigravity litellm assistant chat", Shortcut: a.CmdShortcut("view.agent")},
@@ -743,6 +750,8 @@ func (a *App) dispatchCommand(id string) {
 	case "app.settings":
 		a.SettingsTab = 0
 		a.SettingsOpen = true
+	case "app.check_updates":
+		a.CheckForUpdates()
 	case "app.keybindings":
 		a.SettingsTab = 1
 		a.SettingsOpen = true

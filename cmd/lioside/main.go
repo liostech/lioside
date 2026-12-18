@@ -7,6 +7,8 @@ import (
 	"runtime/debug"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
+	updaternative "github.com/egoist/mygo/plugins/updater/native"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/liostech/lioside/assets"
@@ -57,11 +59,16 @@ func main() {
 
 	mygo.App.SetName("lioside")
 	mygo.App.SetVersion(appVersion)
+	iconPNG := assets.IconPNG(512)
+	mygo.Use(updaternative.New(updater.Options{
+		Icon: iconPNG,
+	}))
 	if err := assets.RegisterEmbeddedFonts(); err != nil {
 		log.Printf("warning: embedded fonts: %v", err)
 	}
 
 	app := ide.NewApp()
+	app.EnableUpdater()
 
 	// Register built-in extensions via the public pkg/ext plugin API.
 	_ = app.Registry.Register(extensions.NewINILinter())
@@ -76,8 +83,28 @@ func main() {
 	}
 
 	mygo.App.WhenReady(func() {
+		updater.OnChange(func() {
+			app.SyncUpdaterState()
+		})
+		app.SyncUpdaterState()
+
 		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-			{Role: mygo.RoleAppMenu},
+			{
+				Label: "lioside",
+				Submenu: []*mygo.MenuItem{
+					{Role: mygo.RoleAbout},
+					updater.MenuItem(),
+					mygo.Separator(),
+					{Label: "Settings…", Accelerator: "CmdOrCtrl+,", Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						app.Win.Update(func() { app.SettingsOpen = true })
+					}},
+					mygo.Separator(),
+					{Role: mygo.RoleHide},
+					{Role: mygo.RoleHideOthers},
+					mygo.Separator(),
+					{Role: mygo.RoleQuit},
+				},
+			},
 			{
 				Label: "File",
 				Submenu: []*mygo.MenuItem{
@@ -125,12 +152,13 @@ func main() {
 					{Label: "Refresh Serial Ports", Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 						app.RefreshPorts()
 					}},
+					mygo.Separator(),
+					updater.MenuItem(),
 				},
 			},
 			{Role: mygo.RoleWindowMenu},
 		}))
 
-		iconPNG := assets.IconPNG(512)
 		_ = mygo.App.Dock.SetIcon(iconPNG)
 
 		app.Win = mygo.NewWindow(mygo.WindowOptions{
