@@ -86,6 +86,10 @@ type AgentState struct {
 	termMu sync.Mutex
 	terms  map[string]*managedTerm
 	termN  int
+
+	// Background auto-connect generation + completion signal
+	connectGen  uint64
+	connectDone chan struct{}
 }
 
 func newAgentState(prefs acp.PresetConfig, activeID string) *AgentState {
@@ -128,13 +132,15 @@ func (a *App) ToggleAgentPanel() {
 	a.Prefs.ShowAgentPanel = a.ShowAgentPanel
 	if a.ShowAgentPanel {
 		a.RefreshAgentProviders()
+		a.ConnectAgentAsync()
 	}
 	a.SaveAppState()
 }
 
-// SelectAgentProvider switches the active AI backend and resets the current session cleanly.
+// SelectAgentProvider switches the active AI backend, resets the current session,
+// and immediately connects in the background so ACP Model / Thinking options populate right away.
 func (a *App) SelectAgentProvider(id string) {
-	if id == a.Agent.ActiveID && a.Agent.Session != nil {
+	if id == a.Agent.ActiveID && (a.Agent.Session != nil || a.Agent.Connecting) {
 		return
 	}
 	a.DisconnectAgent()
@@ -143,10 +149,22 @@ func (a *App) SelectAgentProvider(id string) {
 	a.Agent.AutoAllowAlways = false
 	a.RefreshAgentProviders()
 	a.SaveAppState()
+	if a.ShowAgentPanel {
+		a.ConnectAgentAsync()
+	}
 }
 
 // DisconnectAgent closes any running ACP process or LiteLLM session.
 func (a *App) DisconnectAgent() {
+	a.Agent.connectGen++
+	if a.Agent.connectDone != nil {
+		select {
+		case <-a.Agent.connectDone:
+		default:
+			close(a.Agent.connectDone)
+		}
+		a.Agent.connectDone = nil
+	}
 	if a.Agent.Session != nil {
 		_ = a.Agent.Session.Close()
 		a.Agent.Session = nil
@@ -162,6 +180,160 @@ func (a *App) DisconnectAgent() {
 	a.Agent.ConfigOptions = nil
 	a.Agent.StatusText = "Disconnected"
 	a.releaseAllAgentTerminals()
+}
+
+// SetAgentYoloMode enables or disables YOLO auto-approval for ACP tool calls, edits, and shell commands.
+func (a *App) SetAgentYoloMode(enabled bool) {
+	a.Prefs.AgentYoloMode = enabled
+	a.SaveAppState()
+	if enabled {
+		// Unblock any permission card currently waiting on the user.
+		if a.Agent.PendingPerm != nil && a.Agent.PendingPerm.Respond != nil {
+			optID := pickAllowOption(a.Agent.PendingPerm.Options)
+			respond := a.Agent.PendingPerm.Respond
+			a.Agent.PendingPerm = nil
+			respond(optID, false)
+		}
+		if a.Agent.Session != nil {
+			a.applyYoloToSession(a.Agent.Session)
+		}
+	}
+}
+
+// ToggleAgentYoloMode flips YOLO mode on or off.
+func (a *App) ToggleAgentYoloMode() {
+	a.SetAgentYoloMode(!a.Prefs.AgentYoloMode)
+}
+
+func isYoloToken(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return strings.Contains(s, "yolo") ||
+		strings.Contains(s, "bypass") ||
+		strings.Contains(s, "full-auto") ||
+		strings.Contains(s, "full_auto") ||
+		strings.Contains(s, "dontask") ||
+		strings.Contains(s, "allow_all") ||
+		s == "auto"
+}
+
+// applyYoloToSession requests a YOLO / bypass-permissions mode on the ACP agent if advertised.
+func (a *App) applyYoloToSession(sess acp.Session) {
+	if sess == nil {
+		return
+	}
+	// 1. Check ACP v1 configOptions for a mode / approval / permission option
+	for _, opt := range sess.ConfigOptions() {
+		cat := strings.ToLower(opt.Category)
+		id := strings.ToLower(opt.ID)
+		name := strings.ToLower(opt.Name)
+		if cat == "mode" || strings.Contains(id, "mode") || strings.Contains(id, "approval") || strings.Contains(id, "permission") || strings.Contains(name, "mode") {
+			for _, ch := range opt.Choices {
+				if isYoloToken(ch.Value) || isYoloToken(ch.Name) {
+					if opt.CurrentValue != ch.Value {
+						a.SetAgentConfigOption(opt.ID, ch.Value)
+					}
+					return
+				}
+			}
+		}
+	}
+	// 2. Fallback to legacy ACP session modes list
+	for _, m := range sess.Modes() {
+		if isYoloToken(m.ID) || isYoloToken(m.Name) {
+			if sess.CurrentMode() != m.ID {
+				modeID := m.ID
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer cancel()
+					_ = sess.SetMode(ctx, modeID)
+				}()
+			}
+			return
+		}
+	}
+}
+
+// ConnectAgentAsync spawns and initializes the active ACP or LiteLLM session in the background
+// so Model, Thinking Level, and Mode selectors are ready immediately when the panel opens.
+func (a *App) ConnectAgentAsync() {
+	if a.Agent == nil || a.Agent.Session != nil || a.Agent.Connecting {
+		return
+	}
+	a.RefreshAgentProviders()
+	profile := acp.FindProvider(a.Agent.Providers, a.Agent.ActiveID)
+	if !profile.Available {
+		a.Agent.StatusText = profile.StatusNote
+		return
+	}
+	cwd := a.ProjectDir
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+
+	a.Agent.connectGen++
+	gen := a.Agent.connectGen
+	done := make(chan struct{})
+	a.Agent.connectDone = done
+	a.Agent.Connecting = true
+	a.Agent.Connected = false
+	a.Agent.StatusText = "Connecting to " + profile.Name + "…"
+
+	go func() {
+		defer func() {
+			select {
+			case <-done:
+			default:
+				close(done)
+			}
+		}()
+
+		var (
+			sess acp.Session
+			err  error
+		)
+		callbacks := a.makeACPCallbacks(nil)
+		if profile.Kind == acp.ProviderLiteLLM {
+			gw, gerr := acp.StartGatewaySession(profile, callbacks)
+			if gerr == nil && len(a.Agent.GatewayModels) > 0 {
+				gw.SetAvailableModels(a.Agent.GatewayModels)
+			}
+			sess, err = gw, gerr
+		} else {
+			profile.MCPServers = a.ensureAgentMCPServer()
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			sess, err = acp.StartStdioSession(ctx, profile, cwd, callbacks)
+			cancel()
+		}
+
+		if err != nil {
+			a.updateUI(func() {
+				if a.Agent.connectGen != gen {
+					return
+				}
+				a.Agent.Connecting = false
+				a.Agent.Connected = false
+				a.Agent.StatusText = "Connect failed"
+				a.appendOutput("[acp] auto-connect error: " + err.Error())
+			})
+			return
+		}
+
+		a.updateUI(func() {
+			if a.Agent.connectGen != gen {
+				// User switched provider or disconnected while connecting; discard cleanly.
+				go func() { _ = sess.Close() }()
+				return
+			}
+			a.Agent.Session = sess
+			a.Agent.ConfigOptions = sess.ConfigOptions()
+			a.Agent.Connecting = false
+			a.Agent.Connected = true
+			a.Agent.StatusText = "Ready · " + sess.AgentName()
+			if a.Prefs.AgentYoloMode {
+				a.applyYoloToSession(sess)
+			}
+		})
+	}()
 }
 
 // SetAgentConfigOption updates an ACP v1 session config option (Model, Thinking Level, Mode) live.
@@ -223,6 +395,9 @@ func (a *App) NewAgentThread() {
 	a.Agent.Messages = nil
 	a.Agent.AutoAllowAlways = false
 	a.Agent.StatusText = "New thread ready"
+	if a.ShowAgentPanel {
+		a.ConnectAgentAsync()
+	}
 }
 
 // CancelAgentTurn stops an in-flight streaming response.
@@ -286,7 +461,7 @@ func (a *App) FetchGatewayModelsAsync() {
 // SendAgentPrompt builds embedded context blocks, ensures a live ACP/LiteLLM session, and streams the reply.
 func (a *App) SendAgentPrompt() {
 	promptText := strings.TrimSpace(a.Agent.Input)
-	if promptText == "" || a.Agent.Streaming || a.Agent.Connecting {
+	if promptText == "" || a.Agent.Streaming {
 		return
 	}
 	a.Agent.Input = ""
@@ -314,6 +489,8 @@ func (a *App) SendAgentPrompt() {
 		cwd, _ = os.Getwd()
 	}
 
+	waitConnect := a.Agent.connectDone
+	wasConnecting := a.Agent.Connecting
 	a.Agent.Streaming = true
 	if a.Agent.Session == nil {
 		a.Agent.Connecting = true
@@ -323,6 +500,9 @@ func (a *App) SendAgentPrompt() {
 	}
 
 	go func() {
+		if wasConnecting && waitConnect != nil {
+			<-waitConnect
+		}
 		sess := a.Agent.Session
 		if sess == nil {
 			var err error
@@ -356,10 +536,17 @@ func (a *App) SendAgentPrompt() {
 				a.Agent.Connecting = false
 				a.Agent.Connected = true
 				a.Agent.StatusText = "Streaming · " + sess.AgentName()
+				if a.Prefs.AgentYoloMode {
+					a.applyYoloToSession(sess)
+				}
 			})
 		} else {
 			// Ensure callbacks point to the newest assistant message for this turn
 			a.rebindAgentReply(replyMsg)
+			a.updateUI(func() {
+				a.Agent.Connecting = false
+				a.Agent.StatusText = "Streaming · " + sess.AgentName()
+			})
 		}
 
 		ctx := context.Background()
@@ -434,11 +621,12 @@ func (a *App) makeACPCallbacks(_ *AgentMessage) acp.HostCallbacks {
 			}
 		},
 		RequestPermission: func(ctx context.Context, req acp.PermissionRequest) (string, bool) {
-			// Auto-approve read-only tools when enabled, or if user clicked "Allow Always" for this thread
-			if (req.Kind == "read" || req.Kind == "search") && a.Prefs.AgentAutoApproveRead {
+			// YOLO Mode or "Allow Always" auto-approves every tool, file edit, and terminal request.
+			if a.Prefs.AgentYoloMode || a.Agent.AutoAllowAlways {
 				return pickAllowOption(req.Options), false
 			}
-			if a.Agent.AutoAllowAlways {
+			// Auto-approve read-only tools when enabled.
+			if (req.Kind == "read" || req.Kind == "search") && a.Prefs.AgentAutoApproveRead {
 				return pickAllowOption(req.Options), false
 			}
 			type permAns struct {

@@ -42,11 +42,11 @@ func (a *App) renderAgentPanel(c *ui.Context) {
 func (a *App) renderAgentHeader(c *ui.Context) {
 	ui.Row(c).
 		FillWidth().
-		Height(32).
+		Height(30).
 		Padding(0, 8).
 		Gap(5).
 		AlignItems(ui.Center).
-		Background(Colors.Chrome).
+		Background(Colors.TabBar).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(Colors.Border).
 		Shrink(0).
@@ -76,6 +76,34 @@ func (a *App) renderAgentHeader(c *ui.Context) {
 
 			ui.Box(c).Grow(1)
 
+			// YOLO Mode toggle (auto-approves all ACP edits, MCP tools, and shell commands)
+			yoloTip := "YOLO Mode (OFF): click to auto-approve all AI file edits, tools & commands"
+			if a.Prefs.AgentYoloMode {
+				yoloTip = "YOLO Mode (ON): auto-approving all AI file edits, tools & commands"
+			}
+			yoloBtn := ui.ButtonBase(c).
+				Height(20).Padding(0, 6).Radius(4).
+				AlignItems(ui.Center).Justify(ui.Center).
+				Cursor(ui.CursorPointer).
+				Tooltip(yoloTip)
+			if a.Prefs.AgentYoloMode {
+				yoloBtn.Background(Colors.WarningBg).Border(1, Colors.Warning)
+			} else if yoloBtn.Hovered() {
+				yoloBtn.Background(Colors.SurfaceHov).Border(1, Colors.Border)
+			} else {
+				yoloBtn.Border(1, Colors.BorderSub)
+			}
+			yoloBtn.Children(func() {
+				fg := Colors.TextDim
+				if a.Prefs.AgentYoloMode {
+					fg = Colors.Warning
+				}
+				ui.Text(c, "YOLO").FontSize(9.5).FontWeight(700).TextColor(fg).NoWrap()
+			})
+			if yoloBtn.Clicked() {
+				a.ToggleAgentYoloMode()
+			}
+
 			if zedIconBtn(c, icPlus, "New AI Conversation Thread", false).Clicked() {
 				a.NewAgentThread()
 			}
@@ -103,10 +131,10 @@ func (a *App) renderAgentStatusStrip(c *ui.Context) {
 	ui.Row(c).
 		FillWidth().
 		Height(26).
-		Padding(0, 10).
+		Padding(0, 8).
 		Gap(6).
 		AlignItems(ui.Center).
-		Background(Colors.Surface).
+		Background(Colors.Dock).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(Colors.BorderSub).
 		Shrink(0).
@@ -120,10 +148,24 @@ func (a *App) renderAgentStatusStrip(c *ui.Context) {
 			if status == "" || status == "Disconnected" {
 				status = prof.StatusNote
 			}
-			ui.Text(c, status).FontSize(11).TextColor(Colors.TextMuted).NoWrap().Grow(1)
-
-			// Show live Model & Thinking Level selectors for both ACP v1 agents and LiteLLM Gateway!
-			a.renderAgentConfigStrip(c, prof)
+			// When live config dropdowns (Model / Thinking / Mode) are loaded, keep status ultra-compact so selectors fit cleanly!
+			if len(a.Agent.ConfigOptions) > 0 || prof.Kind == acp.ProviderLiteLLM {
+				ui.Text(c, map[bool]string{true: "Ready", false: status}[a.Agent.Connected && !a.Agent.Streaming && !a.Agent.Connecting]).
+					FontSize(10.5).TextColor(Colors.TextDim).NoWrap()
+				ui.ScrollHorizontal(c).Grow(1).FillHeight().Scrollbars(false).Children(func() {
+					ui.Row(c).FillHeight().Gap(5).AlignItems(ui.Center).Children(func() {
+						a.renderAgentConfigStrip(c, prof)
+					})
+				})
+			} else {
+				ui.Text(c, status).FontSize(11).TextColor(Colors.TextMuted).NoWrap().Grow(1)
+				if !a.Agent.Connecting && !a.Agent.Connected && prof.Available {
+					if zedGhostBtn(c, icPlug, "Connect", false).Tooltip("Connect to ACP Agent now to load Model & Mode options").Clicked() {
+						a.ConnectAgentAsync()
+					}
+				}
+				a.renderAgentConfigStrip(c, prof)
+			}
 		})
 }
 
@@ -669,12 +711,23 @@ func (a *App) renderAgentSettingsDialog(c *ui.Context) {
 						})
 
 						// Section 4: Permissions
-						ui.Row(c).FillWidth().Padding(8, 10).Radius(6).Background(Colors.Surface).Border(1, Colors.Border).AlignItems(ui.Center).Children(func() {
-							ui.Column(c).Grow(1).Children(func() {
-								ui.Text(c, "Auto-approve read-only workspace tools").FontSize(12).FontWeight(500).TextColor(Colors.Text)
-								ui.Text(c, "File writes and terminal commands still prompt for approval.").FontSize(11).TextColor(Colors.TextMuted)
+						ui.Column(c).FillWidth().Gap(6).Children(func() {
+							ui.Row(c).FillWidth().Padding(8, 10).Radius(6).Background(Colors.Surface).Border(1, Colors.Border).AlignItems(ui.Center).Children(func() {
+								ui.Column(c).Grow(1).Children(func() {
+									ui.Text(c, "Auto-approve read-only workspace tools").FontSize(12).FontWeight(500).TextColor(Colors.Text)
+									ui.Text(c, "File writes and terminal commands still prompt for approval.").FontSize(11).TextColor(Colors.TextMuted)
+								})
+								ui.Switch(c, &a.Prefs.AgentAutoApproveRead)
 							})
-							ui.Switch(c, &a.Prefs.AgentAutoApproveRead)
+							ui.Row(c).FillWidth().Padding(8, 10).Radius(6).Background(Colors.Surface).Border(1, Colors.Border).AlignItems(ui.Center).Children(func() {
+								ui.Column(c).Grow(1).Children(func() {
+									ui.Text(c, "YOLO Mode (Auto-approve all actions)").FontSize(12).FontWeight(500).TextColor(Colors.Warning)
+									ui.Text(c, "Automatically approves file edits, shell commands, and MCP tools, and requests YOLO mode from ACP agents.").FontSize(11).TextColor(Colors.TextMuted)
+								})
+								if ui.Switch(c, &a.Prefs.AgentYoloMode).Changed() {
+									a.SetAgentYoloMode(a.Prefs.AgentYoloMode)
+								}
+							})
 						})
 					})
 				})
@@ -691,6 +744,9 @@ func (a *App) renderAgentSettingsDialog(c *ui.Context) {
 						a.DisconnectAgent()
 						a.SaveAppState()
 						a.Agent.SettingsOpen = false
+						if a.ShowAgentPanel {
+							a.ConnectAgentAsync()
+						}
 						a.queueToast("AI Settings Saved", fmt.Sprintf("Active provider: %s", acp.FindProvider(a.Agent.Providers, a.Agent.ActiveID).Name), false)
 					}
 				})

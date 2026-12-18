@@ -42,6 +42,21 @@ CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build \
 
 chmod +x "$CONTENTS/MacOS/lioside"
 
+# Build & bundle native Rust Lioslab SoC engine (libliosim_native.dylib) if Rust toolchain is present
+if command -v cargo >/dev/null 2>&1; then
+  RUST_TARGET="aarch64-apple-darwin"
+  if [ "$ARCH" = "amd64" ]; then
+    RUST_TARGET="x86_64-apple-darwin"
+  fi
+  echo "==> Building native Rust simulator library (${RUST_TARGET})..."
+  if cargo build --release --target "$RUST_TARGET" --manifest-path "$ROOT_DIR/modules/liosim/rust/Cargo.toml"; then
+    cp "$ROOT_DIR/modules/liosim/rust/target/${RUST_TARGET}/release/libliosim_native.dylib" "$CONTENTS/Resources/libliosim_native.dylib"
+    echo "==> Bundled Contents/Resources/libliosim_native.dylib"
+  else
+    echo "WARN: cargo build for ${RUST_TARGET} failed; app will fall back to wazero WASM runtime."
+  fi
+fi
+
 # Generate multi-resolution macOS AppIcon.icns from assets/icon.png
 if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET="$STAGE_DIR/AppIcon.iconset"

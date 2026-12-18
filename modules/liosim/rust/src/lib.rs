@@ -5,7 +5,13 @@
 #![allow(clippy::missing_safety_doc, dead_code)]
 
 use core::ptr::addr_of_mut;
-use lio_core::{Host, Machine, PinState, ABI_VERSION};
+use std::collections::VecDeque;
+use lio_core::{
+    Host, Machine, PinState, ABI_VERSION,
+    BT_RECV, BT_RESET, BT_SEND,
+    I2C_READ, I2C_START, I2C_STOP, I2C_WRITE,
+    NET_LINK, NET_NAME, NET_RECV, NET_SEND,
+};
 use soc_avr::chip::{MAX_EEPROM as AVR_MAX_EEPROM, MAX_FLASH as AVR_MAX_FLASH, MAX_SRAM as AVR_MAX_SRAM};
 use soc_avr::Avr;
 use soc_esp::{
@@ -37,6 +43,8 @@ pub const FAMILY_NRF52: u32 = 4;
 
 pub const EV_PIN: u32 = 1;
 pub const EV_UART: u32 = 2;
+pub const EV_I2C: u32 = 3;
+pub const EV_SPI: u32 = 4;
 
 const ESP_ROM_SIZE: usize = 0x70000;
 const ESP_PSRAM_SIZE: usize = 8 << 20;
@@ -419,13 +427,40 @@ impl Drop for Session {
     }
 }
 
+struct NetPacket {
+    op: u32,
+    port: u32,
+    data: Vec<u8>,
+}
+
+struct BtPacket {
+    op: u32,
+    data: Vec<u8>,
+}
+
 static mut ACTIVE_SESSION: Option<Session> = None;
 static mut EVENT_QUEUE: Vec<NativeEvent> = Vec::new();
+static mut I2C_ACK_MASK: [u64; 2] = [0, 0];
+static mut I2C_SELECTED: bool = false;
+static mut NET_TX_QUEUE: VecDeque<NetPacket> = VecDeque::new();
+static mut NET_RX_QUEUE: VecDeque<NetPacket> = VecDeque::new();
+static mut NET_WIFI_SSID: [u8; 32] = *b"lioslab-wpa\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+static mut NET_WIFI_SSID_LEN: usize = 11;
+static mut BT_TX_QUEUE: VecDeque<BtPacket> = VecDeque::new();
+static mut BT_RX_QUEUE: VecDeque<Vec<u8>> = VecDeque::new();
+
+fn i2c_has_addr(addr7: u8) -> bool {
+    let a = (addr7 & 0x7F) as usize;
+    unsafe {
+        let m = &*addr_of_mut!(I2C_ACK_MASK);
+        (m[a >> 6] & (1u64 << (a & 63))) != 0
+    }
+}
 
 fn push_event(ev: NativeEvent) {
     unsafe {
         let q = &mut *addr_of_mut!(EVENT_QUEUE);
-        if q.len() < 16384 {
+        if q.len() < 32768 {
             q.push(ev);
         }
     }
@@ -436,14 +471,125 @@ const NATIVE_HOST: Host = Host {
         push_event(NativeEvent { cycle, kind: EV_PIN, port_or_pin: pin, value: state, _pad: 0 });
     },
     wake: |_| {},
-    i2c: |_, op, _, _| if op == lio_core::I2C_READ { 0xFF } else { 0 },
-    spi: |_, _, bits, _| if bits >= 32 { u32::MAX } else { (1 << bits) - 1 },
+    i2c: |bus, op, data, cycle| {
+        push_event(NativeEvent {
+            cycle,
+            kind: EV_I2C,
+            port_or_pin: (bus << 16) | (op & 0xFFFF),
+            value: data,
+            _pad: 0,
+        });
+        unsafe {
+            match op {
+                I2C_START => {
+                    let addr7 = ((data >> 1) & 0x7F) as u8;
+                    let hit = i2c_has_addr(addr7);
+                    *addr_of_mut!(I2C_SELECTED) = hit;
+                    if hit { 1 } else { 0 }
+                }
+                I2C_STOP => {
+                    *addr_of_mut!(I2C_SELECTED) = false;
+                    0
+                }
+                I2C_WRITE => {
+                    if *addr_of_mut!(I2C_SELECTED) { 1 } else { 0 }
+                }
+                I2C_READ => {
+                    if *addr_of_mut!(I2C_SELECTED) { 0x00 } else { 0xFF }
+                }
+                _ => 0,
+            }
+        }
+    },
+    spi: |bus, mosi, bits, cycle| {
+        push_event(NativeEvent {
+            cycle,
+            kind: EV_SPI,
+            port_or_pin: (bus << 16) | (bits & 0xFFFF),
+            value: mosi,
+            _pad: 0,
+        });
+        if bits >= 32 { u32::MAX } else { (1 << bits) - 1 }
+    },
     uart: |uart, byte, cycle| {
         push_event(NativeEvent { cycle, kind: EV_UART, port_or_pin: uart, value: byte, _pad: 0 });
     },
     block: |_, _, _, _| 0,
-    net: |_, _, _, _| 0,
-    bt: |_, _, _| 0,
+    net: |op, port, buf, len| unsafe {
+        match op {
+            NET_SEND | NET_LINK => {
+                if !buf.is_null() && len > 0 && len <= 2048 {
+                    let q = &mut *addr_of_mut!(NET_TX_QUEUE);
+                    if q.len() < 128 {
+                        let slice = core::slice::from_raw_parts(buf, len as usize);
+                        q.push_back(NetPacket { op, port, data: slice.to_vec() });
+                    }
+                }
+                0
+            }
+            NET_RECV => {
+                if buf.is_null() || len == 0 {
+                    return 0;
+                }
+                let q = &mut *addr_of_mut!(NET_RX_QUEUE);
+                if let Some(pos) = q.iter().position(|p| p.port == port) {
+                    if let Some(pkt) = q.remove(pos) {
+                        let n = pkt.data.len().min(len as usize);
+                        core::ptr::copy_nonoverlapping(pkt.data.as_ptr(), buf, n);
+                        return n as u32;
+                    }
+                }
+                0
+            }
+            NET_NAME => {
+                if buf.is_null() || len == 0 {
+                    return 0;
+                }
+                let n = (*addr_of_mut!(NET_WIFI_SSID_LEN)).min(len as usize).min(32);
+                if n > 0 {
+                    let ssid = &*addr_of_mut!(NET_WIFI_SSID);
+                    core::ptr::copy_nonoverlapping(ssid.as_ptr(), buf, n);
+                }
+                n as u32
+            }
+            _ => 0,
+        }
+    },
+    bt: |op, buf, len| unsafe {
+        match op {
+            BT_SEND => {
+                if !buf.is_null() && len > 0 && len <= 2048 {
+                    let q = &mut *addr_of_mut!(BT_TX_QUEUE);
+                    if q.len() < 128 {
+                        let slice = core::slice::from_raw_parts(buf, len as usize);
+                        q.push_back(BtPacket { op: BT_SEND, data: slice.to_vec() });
+                    }
+                }
+                0
+            }
+            BT_RESET => {
+                (*addr_of_mut!(BT_RX_QUEUE)).clear();
+                let q = &mut *addr_of_mut!(BT_TX_QUEUE);
+                if q.len() < 128 {
+                    q.push_back(BtPacket { op: BT_RESET, data: Vec::new() });
+                }
+                0
+            }
+            BT_RECV => {
+                if buf.is_null() || len == 0 {
+                    return 0;
+                }
+                let q = &mut *addr_of_mut!(BT_RX_QUEUE);
+                if let Some(pkt) = q.pop_front() {
+                    let n = pkt.len().min(len as usize);
+                    core::ptr::copy_nonoverlapping(pkt.as_ptr(), buf, n);
+                    return n as u32;
+                }
+                0
+            }
+            _ => 0,
+        }
+    },
     audio: |_, _, _, _| 0,
 };
 
@@ -651,14 +797,34 @@ pub extern "C" fn liosim_init(family: u32, variant: u32) -> i32 {
 pub extern "C" fn liosim_close() {
     unsafe {
         *addr_of_mut!(ACTIVE_SESSION) = None;
+        *addr_of_mut!(I2C_SELECTED) = false;
         let q = &mut *addr_of_mut!(EVENT_QUEUE);
         q.clear();
         q.shrink_to_fit();
+        let ntx = &mut *addr_of_mut!(NET_TX_QUEUE);
+        ntx.clear();
+        ntx.shrink_to_fit();
+        let nrx = &mut *addr_of_mut!(NET_RX_QUEUE);
+        nrx.clear();
+        nrx.shrink_to_fit();
+        let btx = &mut *addr_of_mut!(BT_TX_QUEUE);
+        btx.clear();
+        btx.shrink_to_fit();
+        let brx = &mut *addr_of_mut!(BT_RX_QUEUE);
+        brx.clear();
+        brx.shrink_to_fit();
     }
 }
 
 #[no_mangle]
 pub extern "C" fn liosim_reset() {
+    unsafe {
+        *addr_of_mut!(I2C_SELECTED) = false;
+        (*addr_of_mut!(NET_TX_QUEUE)).clear();
+        (*addr_of_mut!(NET_RX_QUEUE)).clear();
+        (*addr_of_mut!(BT_TX_QUEUE)).clear();
+        (*addr_of_mut!(BT_RX_QUEUE)).clear();
+    }
     if let Some(s) = session_mut() {
         s.as_machine().reset();
         // EspXtensa::reset() fills 8 MB PSRAM with 0; atomically reclaim those zeroed pages back to the OS
@@ -820,4 +986,95 @@ pub unsafe extern "C" fn liosim_drain_events(dst: *mut NativeEvent, max_events: 
     core::ptr::copy_nonoverlapping(q.as_ptr(), dst, n);
     q.drain(..n);
     n as u32
+}
+
+#[no_mangle]
+pub extern "C" fn liosim_i2c_set_addr(addr7: u32, enabled: u32) {
+    let a = (addr7 & 0x7F) as usize;
+    unsafe {
+        let m = &mut *addr_of_mut!(I2C_ACK_MASK);
+        if enabled != 0 {
+            m[a >> 6] |= 1u64 << (a & 63);
+        } else {
+            m[a >> 6] &= !(1u64 << (a & 63));
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_net_set_ssid(src: *const u8, len: u32) {
+    let ssid = &mut *addr_of_mut!(NET_WIFI_SSID);
+    ssid.fill(0);
+    if src.is_null() || len == 0 {
+        *addr_of_mut!(NET_WIFI_SSID_LEN) = 0;
+        return;
+    }
+    let n = (len as usize).min(32);
+    core::ptr::copy_nonoverlapping(src, ssid.as_mut_ptr(), n);
+    *addr_of_mut!(NET_WIFI_SSID_LEN) = n;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_net_send(port: u32, src: *const u8, len: u32) -> i32 {
+    if src.is_null() || len == 0 || len > 2048 {
+        return -1;
+    }
+    let q = &mut *addr_of_mut!(NET_RX_QUEUE);
+    if q.len() >= 128 {
+        q.pop_front();
+    }
+    let slice = core::slice::from_raw_parts(src, len as usize);
+    q.push_back(NetPacket { op: NET_RECV, port, data: slice.to_vec() });
+    len as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_net_recv(out_op: *mut u32, out_port: *mut u32, dst: *mut u8, max_len: u32) -> u32 {
+    let q = &mut *addr_of_mut!(NET_TX_QUEUE);
+    let Some(pkt) = q.pop_front() else {
+        return 0;
+    };
+    if !out_op.is_null() {
+        *out_op = pkt.op;
+    }
+    if !out_port.is_null() {
+        *out_port = pkt.port;
+    }
+    if dst.is_null() || max_len == 0 {
+        return 0;
+    }
+    let n = pkt.data.len().min(max_len as usize);
+    core::ptr::copy_nonoverlapping(pkt.data.as_ptr(), dst, n);
+    n as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_bt_send(src: *const u8, len: u32) -> i32 {
+    if src.is_null() || len == 0 || len > 2048 {
+        return -1;
+    }
+    let q = &mut *addr_of_mut!(BT_RX_QUEUE);
+    if q.len() >= 128 {
+        q.pop_front();
+    }
+    let slice = core::slice::from_raw_parts(src, len as usize);
+    q.push_back(slice.to_vec());
+    len as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn liosim_bt_recv(out_op: *mut u32, dst: *mut u8, max_len: u32) -> i32 {
+    let q = &mut *addr_of_mut!(BT_TX_QUEUE);
+    let Some(pkt) = q.pop_front() else {
+        return -1;
+    };
+    if !out_op.is_null() {
+        *out_op = pkt.op;
+    }
+    if pkt.data.is_empty() || dst.is_null() || max_len == 0 {
+        return 0;
+    }
+    let n = pkt.data.len().min(max_len as usize);
+    core::ptr::copy_nonoverlapping(pkt.data.as_ptr(), dst, n);
+    n as i32
 }

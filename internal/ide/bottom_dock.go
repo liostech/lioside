@@ -12,10 +12,10 @@ func (a *App) renderBottomDock(c *ui.Context) {
 	ui.Column(c).Fill().Background(Colors.Dock).
 		BorderWidth(1, 0, 0, 0).BorderColor(Colors.Border).
 		Children(func() {
-			// Flush Zed-style 28px bottom dock tab bar
+			// Flush Zed-style 30px bottom dock tab bar (matches top header rhythm)
 			ui.Row(c).
 				FillWidth().
-				Height(28).
+				Height(30).
 				AlignItems(ui.Stretch).
 				Background(Colors.TabBar).
 				BorderWidth(0, 0, 1, 0).
@@ -199,12 +199,12 @@ func (a *App) renderOutputTab(c *ui.Context) {
 
 func (a *App) renderSerialTab(c *ui.Context) {
 	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-		// Dedicated Serial Monitor toolbar (never crowds or clips the main dock tab bar)
+		// Dedicated Serial Monitor toolbar (aligned 26px sub-bar)
 		ui.Row(c).
-			FillWidth().Height(30).Padding(0, 10).Gap(5).
+			FillWidth().Height(26).Padding(0, 10).Gap(5).
 			AlignItems(ui.Center).
-			Background(Colors.Chrome).
-			BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+			Background(Colors.Dock).
+			BorderWidth(0, 0, 1, 0).BorderColor(Colors.BorderSub).
 			Shrink(0).
 			Children(func() {
 				if zedSelect(c, &a.SelectedPort, a.PortOptions, icPlug, "Select Serial Port or Simulator (Lioslab)").Changed() {
@@ -296,12 +296,12 @@ func (a *App) renderSerialTab(c *ui.Context) {
 
 func (a *App) renderDebugTab(c *ui.Context) {
 	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-		// Dedicated Debug toolbar (keeps the main bottom dock tab bar uncluttered)
+		// Dedicated Debug toolbar (aligned 26px sub-bar)
 		ui.Row(c).
-			FillWidth().Height(30).Padding(0, 10).Gap(4).
+			FillWidth().Height(26).Padding(0, 10).Gap(4).
 			AlignItems(ui.Center).
-			Background(Colors.Chrome).
-			BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+			Background(Colors.Dock).
+			BorderWidth(0, 0, 1, 0).BorderColor(Colors.BorderSub).
 			Shrink(0).
 			Children(func() {
 				if a.DebugRunning {

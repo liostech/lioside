@@ -30,6 +30,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Setup Rust toolchain for native simulator cdylib
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+
       - name: Package macOS .app, .zip, .dmg & signed auto-update manifest
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
@@ -48,7 +53,7 @@ jobs:
 
   build-linux:
     name: Package Linux (${{ matrix.arch }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -60,6 +65,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Setup Rust toolchain for native simulator cdylib
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Package Linux .tar.gz & signed auto-update manifest
         env:

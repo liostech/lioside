@@ -77,6 +77,18 @@ const (
 	I2COpRead  uint32 = 2
 	I2COpStop  uint32 = 3
 
+	NetOpSend uint32 = 0
+	NetOpRecv uint32 = 1
+	NetOpLink uint32 = 2
+	NetOpName uint32 = 3
+
+	NetPortSTA uint32 = 0
+	NetPortAP  uint32 = 1
+
+	BtOpSend  uint32 = 0
+	BtOpRecv  uint32 = 1
+	BtOpReset uint32 = 2
+
 	StopBudget     uint32 = 0
 	StopBreakpoint uint32 = 1
 	StopLockup     uint32 = 2
@@ -104,12 +116,21 @@ type LioEvent struct {
 	Data  uint32
 }
 
-// EngineHooks receives live peripheral callbacks from the WASM MCU core.
+// EngineHooks receives live peripheral callbacks from the WASM or native Rust MCU core.
 type EngineHooks struct {
 	OnPin  func(pin uint32, state uint32, cycle uint64)
 	OnUART func(uart uint32, b byte, cycle uint64)
 	OnI2C  func(bus, op, data uint32, cycle uint64) uint32
 	OnSPI  func(bus, mosi, bits uint32, cycle uint64) uint32
+	// OnNet handles Lioslab air.rs NetOp* calls:
+	// - NetOpSend / NetOpLink: data holds Ethernet frame or peer MAC+name; return nil
+	// - NetOpRecv: return next Ethernet frame for port (or nil)
+	// - NetOpName: return WPA2 SSID bytes
+	OnNet func(op, port uint32, data []byte) []byte
+	// OnBT handles Lioslab hci.rs BtOp* calls:
+	// - BtOpSend / BtOpReset: data holds H4 HCI packet from MCU; return nil
+	// - BtOpRecv: return next H4 HCI packet for MCU (or nil)
+	OnBT func(op uint32, data []byte) []byte
 }
 
 // Engine wraps one instantiated Lioslab Rust->WASM SoC engine using wazero (pure Go, CGO_ENABLED=0).
@@ -152,6 +173,7 @@ type Engine struct {
 	nativeMode   bool
 	nativePinBuf []byte
 	nativeEvBuf  []liosim.NativeEvent
+	nativePktBuf [2048]byte
 }
 
 // NativeBackendAvailable reports whether NewAutoEngine will use the native Rust MyGo FFI engine
@@ -227,11 +249,83 @@ func (e *Engine) drainNativeEventsLocked() {
 				if e.hooks.OnPin != nil {
 					e.hooks.OnPin(ev.PortOrPin, ev.Value, ev.Cycle)
 				}
+			case liosim.EventI2C:
+				if e.hooks.OnI2C != nil {
+					bus := ev.PortOrPin >> 16
+					op := ev.PortOrPin & 0xFFFF
+					e.hooks.OnI2C(bus, op, ev.Value, ev.Cycle)
+				}
+			case liosim.EventSPI:
+				if e.hooks.OnSPI != nil {
+					bus := ev.PortOrPin >> 16
+					bits := ev.PortOrPin & 0xFFFF
+					e.hooks.OnSPI(bus, ev.Value, bits, ev.Cycle)
+				}
 			}
 		}
 		if n < len(e.nativeEvBuf) {
 			break
 		}
+	}
+	e.pollNativeNetBTLocked()
+}
+
+func (e *Engine) pollNativeNetBTLocked() {
+	if e.hooks.OnNet != nil {
+		// 1. Drain outbound Wi-Fi/Ethernet frames & link events from MCU -> Go VirtualNet
+		for i := 0; i < 64; i++ {
+			op, port, n, ok := liosim.NetRecv(e.nativePktBuf[:])
+			if !ok {
+				break
+			}
+			e.hooks.OnNet(op, port, e.nativePktBuf[:n])
+		}
+		// 2. Push pending inbound frames from Go VirtualNet -> MCU (both STA & AP ports)
+		for _, port := range []uint32{NetPortSTA, NetPortAP} {
+			for i := 0; i < 32; i++ {
+				frame := e.hooks.OnNet(NetOpRecv, port, nil)
+				if len(frame) == 0 {
+					break
+				}
+				liosim.NetSend(port, frame)
+			}
+		}
+	}
+	if e.hooks.OnBT != nil {
+		// 1. Drain outbound HCI commands/ACL/resets from MCU -> Go VirtualBT
+		for i := 0; i < 64; i++ {
+			op, n, ok := liosim.BTRecv(e.nativePktBuf[:])
+			if !ok {
+				break
+			}
+			e.hooks.OnBT(op, e.nativePktBuf[:n])
+		}
+		// 2. Push pending HCI events/ACL from Go VirtualBT -> MCU
+		for i := 0; i < 32; i++ {
+			pkt := e.hooks.OnBT(BtOpRecv, nil)
+			if len(pkt) == 0 {
+				break
+			}
+			liosim.BTSend(pkt)
+		}
+	}
+}
+
+// SetI2CAddr registers/clears an I2C 7-bit address that ACKs in native Rust mode.
+func (e *Engine) SetI2CAddr(addr7 uint8, enabled bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.I2CSetAddr(addr7, enabled)
+	}
+}
+
+// SetWifiSSID updates the virtual WPA2 SSID reported by native Rust air.rs on NET_NAME.
+func (e *Engine) SetWifiSSID(ssid string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nativeMode {
+		liosim.NetSetSSID(ssid)
 	}
 }
 
@@ -273,8 +367,71 @@ func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks Engi
 		}
 	}).Export("host_uart").
 		NewFunctionBuilder().WithFunc(func(_ context.Context, _, _, _, _ uint32) uint32 { return 0 }).Export("host_block").
-		NewFunctionBuilder().WithFunc(func(_ context.Context, _, _, _, _ uint32) uint32 { return 0 }).Export("host_net").
-		NewFunctionBuilder().WithFunc(func(_ context.Context, _, _, _ uint32) uint32 { return 0 }).Export("host_bt").
+		NewFunctionBuilder().WithFunc(func(_ context.Context, m api.Module, op, port, ptr, length uint32) uint32 {
+		if e.hooks.OnNet == nil || m == nil || m.Memory() == nil {
+			return 0
+		}
+		switch op {
+		case NetOpSend, NetOpLink:
+			if length == 0 {
+				return 0
+			}
+			if raw, ok := m.Memory().Read(ptr, length); ok {
+				e.hooks.OnNet(op, port, raw)
+			}
+			return 0
+		case NetOpRecv, NetOpName:
+			if length == 0 {
+				return 0
+			}
+			resp := e.hooks.OnNet(op, port, nil)
+			if len(resp) == 0 {
+				return 0
+			}
+			if uint32(len(resp)) > length {
+				resp = resp[:length]
+			}
+			if m.Memory().Write(ptr, resp) {
+				return uint32(len(resp))
+			}
+			return 0
+		}
+		return 0
+	}).Export("host_net").
+		NewFunctionBuilder().WithFunc(func(_ context.Context, m api.Module, op, ptr, length uint32) uint32 {
+		if e.hooks.OnBT == nil || m == nil || m.Memory() == nil {
+			return 0
+		}
+		switch op {
+		case BtOpSend:
+			if length == 0 {
+				return 0
+			}
+			if raw, ok := m.Memory().Read(ptr, length); ok {
+				e.hooks.OnBT(op, raw)
+			}
+			return 0
+		case BtOpReset:
+			e.hooks.OnBT(BtOpReset, nil)
+			return 0
+		case BtOpRecv:
+			if length == 0 {
+				return 0
+			}
+			resp := e.hooks.OnBT(BtOpRecv, nil)
+			if len(resp) == 0 {
+				return 0
+			}
+			if uint32(len(resp)) > length {
+				resp = resp[:length]
+			}
+			if m.Memory().Write(ptr, resp) {
+				return uint32(len(resp))
+			}
+			return 0
+		}
+		return 0
+	}).Export("host_bt").
 		NewFunctionBuilder().WithFunc(func(_ context.Context, _, _, _, _ uint32) uint32 { return 0 }).Export("host_audio").
 		Instantiate(ctx)
 	if err != nil {

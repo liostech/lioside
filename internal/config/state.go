@@ -58,6 +58,7 @@ type AppState struct {
 	// AI Assistant (ACP v1 + LiteLLM / OpenAI-compatible Gateway)
 	ActiveAgentID        string `json:"active_agent_id,omitempty"`
 	AgentAutoApproveRead bool   `json:"agent_auto_approve_read"`
+	AgentYoloMode        bool   `json:"agent_yolo_mode"`
 	CustomACPCommand     string `json:"custom_acp_command,omitempty"`
 	CustomACPArgs        string `json:"custom_acp_args,omitempty"`
 	GatewayBaseURL       string `json:"gateway_base_url,omitempty"`

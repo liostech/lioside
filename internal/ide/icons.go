@@ -56,6 +56,8 @@ var (
 	icActivity     = svgIcon(`<path d="M1.8 8h2.6l1.8-4.5 2.6 9 1.8-4.5h3.6"/>`)
 	icZap          = svgIcon(`<path d="M8.8 1.8 3.2 9h4.6l-.8 5.2 5.8-7.2H8.2l.6-5.2Z"/>`)
 	icFit          = svgIcon(`<path d="M2.5 5.5V2.5h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3"/>`)
+	icWifi         = svgIcon(`<path d="M2.2 6.2a8.2 8.2 0 0 1 11.6 0M4.5 8.8a5 5 0 0 1 7 0M6.8 11.4a1.8 1.8 0 0 1 2.4 0"/><circle cx="8" cy="13.2" r="0.6" fill="currentColor"/>`)
+	icBluetooth    = svgIcon(`<path d="M5 4.8l6 6.2-3 2.8V2.2l3 2.8-6 6.2"/>`)
 )
 
 func fileIconFor(name string) (*ui.SVG, ui.Color) {

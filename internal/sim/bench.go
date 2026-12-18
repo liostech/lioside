@@ -397,6 +397,10 @@ type Bench struct {
 
 	// Per-pad external pin drive cache (avoids redundant WASM SetPinExt FFI calls when unchanged)
 	lastExtDrive map[int]uint32
+	// Virtual Wi-Fi / LAN & Bluetooth / BLE HCI controllers
+	Net *VirtualNet
+	BT  *VirtualBT
+
 	prevPinSnap  []PinState
 	forceEval    bool
 }
@@ -448,6 +452,12 @@ func (b *Bench) ResetLiveState() {
 	}
 	if b.TFT != nil {
 		b.TFT = NewSPITFT(240, 240)
+	}
+	if b.Net != nil {
+		b.Net.Reset()
+	}
+	if b.BT != nil {
+		b.BT.Reset()
 	}
 }
 
@@ -516,6 +526,8 @@ func NewBench(d *Diagram) *Bench {
 		Diagram:     d,
 		Board:       b,
 		WatchedPins: watched,
+		Net:         NewVirtualNet(),
+		BT:          NewVirtualBT(),
 	}
 }
 
@@ -556,6 +568,13 @@ func (b *Bench) AttachEngine(eng *Engine) {
 	b.lastExtDrive = nil
 	if eng != nil {
 		b.PinSnap = eng.ReadPinsInto(b.PinSnap)
+		// Sync I2C peripheral ACK addresses (e.g. SSD1306 0x3C/0x3D) and Wi-Fi SSID to native Rust engine
+		hasOLED := b.HasOLED()
+		eng.SetI2CAddr(0x3C, hasOLED)
+		eng.SetI2CAddr(0x3D, hasOLED)
+		if b.Net != nil {
+			eng.SetWifiSSID(b.Net.Settings().SSID)
+		}
 	}
 }
 
@@ -598,6 +617,10 @@ func (b *Bench) EngineHooks() EngineHooks {
 		OnPin: func(pin, state uint32, cycle uint64) {
 			b.mu.Lock()
 			defer b.mu.Unlock()
+			// Keep PinSnap level current during chronological event replay so SPI TFT DC pin reads stay cycle-accurate!
+			if int(pin) >= 0 && int(pin) < len(b.PinSnap) {
+				b.PinSnap[pin].Level = uint8(state & 0x03)
+			}
 			if bp, ok := b.Board.PinByPad(int(pin)); ok && slices.Contains(b.WatchedPins, bp.Name) {
 				hz := uint64(16_000_000)
 				if b.Engine != nil && b.Engine.ClockHz() > 0 {
@@ -614,13 +637,26 @@ func (b *Bench) EngineHooks() EngineHooks {
 				}
 			}
 		},
+		OnNet: func(op, port uint32, data []byte) []byte {
+			if b.Net == nil {
+				return nil
+			}
+			return b.Net.HandleNet(op, port, data)
+		},
+		OnBT: func(op uint32, data []byte) []byte {
+			if b.BT == nil {
+				return nil
+			}
+			return b.BT.HandleBT(op, data)
+		},
 	}
 }
 
 func (b *Bench) spiDCIsHighLocked() bool {
-	// Look up any placed st7789's DC wire; default true (data) if unwired
+	// Look up any placed SPI TFT's DC wire; default true (data) if unwired
 	for _, p := range b.Diagram.Parts {
-		if p.Type == "st7789" {
+		switch p.Type {
+		case "st7789", "st7789-320", "ili9341", "ili9341-touch", "st7735":
 			term := b.Diagram.ConnectedBoardPin(p.ID + ".DC")
 			if strings.HasPrefix(term, "board.") {
 				if bp, ok := b.Board.FindPin(strings.TrimPrefix(term, "board.")); ok && bp.Pad >= 0 && bp.Pad < len(b.PinSnap) {

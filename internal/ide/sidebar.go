@@ -98,8 +98,9 @@ func (a *App) renderSidebarTopTabs(c *ui.Context) {
 }
 
 func (a *App) renderExplorerPanel(c *ui.Context) {
-	// Compact project action bar
-	ui.Row(c).FillWidth().Height(28).Padding(0, 6, 0, 10).Gap(3).AlignItems(ui.Center).
+	// Compact project action bar (aligned 26px Row 2 across all IDE panels)
+	ui.Row(c).FillWidth().Height(26).Padding(0, 6, 0, 10).Gap(3).AlignItems(ui.Center).
+		Background(Colors.Dock).
 		BorderWidth(0, 0, 1, 0).BorderColor(Colors.BorderSub).Shrink(0).
 		Children(func() {
 			title := "No Workspace"

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,9 +57,24 @@ type SimState struct {
 	focusBoardPicker bool
 	CPUPopoverOpen   bool
 	ToolsPopoverOpen bool
+	NetPopoverOpen   bool
+	BTPopoverOpen    bool
 	ShowLogicStrip   bool // toggled from toolbar (default false so canvas gets maximum room)
 	ShowLevels       bool // voltage-colored wires toggle (matching Lioslab web showLevels)
 	InspectorTab     int  // kept for backwards state compatibility
+
+	// Virtual Wi-Fi & Bluetooth popover form state
+	WifiSSID       string
+	WifiPassword   string
+	WifiAPPassword string
+	WifiBridgeHost bool
+	NetHTTPMethod  string
+	NetHTTPPath    string
+	NetHTTPPort    string
+	NetHTTPBody    string
+	NetUDPPort     string
+	NetUDPPayload  string
+	BTWritePayload string
 
 	// Layout & 2D Viewport Zoom/Pan state
 	Layout     int     // SimLayoutDock, SimLayoutSide, SimLayoutFull
@@ -153,6 +169,16 @@ func newSimState() *SimState {
 		Layout:               SimLayoutDock,
 		SplitWidth:           540,
 		Zoom:                 1.0,
+		WifiSSID:             "lioslab-wpa",
+		WifiPassword:         "lioslab123",
+		WifiAPPassword:       "12345678",
+		WifiBridgeHost:       true,
+		NetHTTPMethod:        "GET",
+		NetHTTPPath:          "/",
+		NetHTTPPort:          "80",
+		NetUDPPort:           "1234",
+		NetUDPPayload:        "hello",
+		BTWritePayload:       "ping",
 	}
 }
 
@@ -1129,6 +1155,8 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 			a.Sim.ShowLogicStrip = !a.Sim.ShowLogicStrip
 		}
 		a.renderSimCPUPopover(c, b)
+		a.renderSimNetPopover(c, b)
+		a.renderSimBTPopover(c, b)
 		a.renderSimToolsPopover(c)
 
 		ui.Box(c).Grow(1)
@@ -1177,13 +1205,13 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 	}
 
 	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Background(Colors.Dock).Children(func() {
-		// 1. Minimal Lioslab-style Top Toolbar (all detailed panels open as popovers on demand!)
+		// 1. Minimal Lioslab-style Top Toolbar (aligned 30px Row 1 + 26px Row 2 across all IDE panels)
 		if isSide {
 			ui.Row(c).
 				FillWidth().Height(30).Padding(0, 8).Gap(5).
 				AlignItems(ui.Center).
-				Background(Colors.Chrome).
-				BorderWidth(0, 0, 1, 0).BorderColor(Colors.BorderSub).
+				Background(Colors.TabBar).
+				BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
 				Shrink(0).
 				Children(func() {
 					renderTransportControls()
@@ -1192,17 +1220,17 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 						Font("monospace").FontSize(10.5).TextColor(Colors.Accent).NoWrap()
 				})
 			ui.Row(c).
-				FillWidth().Height(28).Padding(0, 8).Gap(5).
+				FillWidth().Height(26).Padding(0, 8).Gap(5).
 				AlignItems(ui.Center).
-				Background(Colors.TabBar).
-				BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
+				Background(Colors.Dock).
+				BorderWidth(0, 0, 1, 0).BorderColor(Colors.BorderSub).
 				Shrink(0).
 				Children(renderToolsAndLayoutControls)
 		} else {
 			ui.Row(c).
-				FillWidth().Height(32).Padding(0, 10).Gap(6).
+				FillWidth().Height(30).Padding(0, 10).Gap(6).
 				AlignItems(ui.Center).
-				Background(Colors.Chrome).
+				Background(Colors.TabBar).
 				BorderWidth(0, 0, 1, 0).BorderColor(Colors.Border).
 				Shrink(0).
 				Children(func() {
@@ -1364,6 +1392,295 @@ func (a *App) renderSimToolsPopover(c *ui.Context) {
 				})
 				ui.Text(c, "Tip: Scroll/pinch to zoom · Drag wire segments 90° · Double-click wire to add bend · R to rotate").
 					FontSize(10).TextColor(Colors.TextDim)
+			})
+	})
+}
+
+// renderSimNetPopover renders Virtual Wi-Fi AP/STA settings, live IP/traffic status,
+// real Go host network bridging, and an interactive HTTP / UDP tester popover.
+func (a *App) renderSimNetPopover(c *ui.Context, b *sim.Bench) {
+	if b == nil || b.Net == nil {
+		return
+	}
+	st := b.Net.Status()
+	active := a.Sim.NetPopoverOpen || st.Station || st.AccessPoint
+	tip := "Virtual Wi-Fi & Network Bridge (DHCP, DNS, TCP/UDP, HTTP Tester)"
+	if st.Address != "" {
+		tip = fmt.Sprintf("Virtual Wi-Fi · Connected (%s)", st.Address)
+	}
+	trigger := zedIconBtn(c, icWifi, tip, active)
+	if trigger.Clicked() {
+		a.Sim.NetPopoverOpen = !a.Sim.NetPopoverOpen
+		if a.Sim.NetPopoverOpen {
+			cfg := b.Net.Settings()
+			a.Sim.WifiSSID = cfg.SSID
+			a.Sim.WifiPassword = cfg.Password
+			a.Sim.WifiAPPassword = cfg.APPassword
+			a.Sim.WifiBridgeHost = cfg.BridgeHostNet
+		}
+	}
+
+	ui.PopoverBase(c, trigger, &a.Sim.NetPopoverOpen, func(panel ui.Element) {
+		panel.
+			Width(340).
+			Padding(10).
+			Gap(8).
+			Radius(8).
+			Background(Colors.Chrome).
+			Border(1, Colors.Border).
+			Shadow(0, 12, 32, 0, ui.RGBA(0, 0, 0, 0.55)).
+			Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Icon(c, icWifi).FontSize(12.5).TextColor(Colors.Accent)
+					ui.Text(c, "Virtual Wi-Fi & Network").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					if st.Station || st.AccessPoint {
+						lbl := "Linked"
+						if st.Address != "" {
+							lbl = st.Address
+						}
+						statusChip(c, lbl, Colors.SuccessBg, Colors.Success)
+					} else {
+						statusChip(c, "Idle", Colors.Surface, Colors.TextDim)
+					}
+					if zedIconBtn(c, icClose, "Close", false).Clicked() {
+						a.Sim.NetPopoverOpen = false
+					}
+				})
+
+				// Live link telemetry
+				ui.Column(c).FillWidth().Padding(6, 8).Gap(3).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+					ui.Row(c).FillWidth().Gap(8).Children(func() {
+						ui.Text(c, fmt.Sprintf("Open AP: \"lioslab\"  ·  WPA2: %q", a.Sim.WifiSSID)).Font("monospace").FontSize(10).TextColor(Colors.TextMuted).Grow(1)
+					})
+					addrTxt := "No DHCP lease yet"
+					if st.Address != "" {
+						addrTxt = fmt.Sprintf("IP: %s  ·  GW: %s", st.Address, st.Gateway)
+					}
+					ui.Text(c, fmt.Sprintf("%s  ·  TX %d / RX %d", addrTxt, st.TxPackets, st.RxPackets)).
+						Font("monospace").FontSize(10).TextColor(Colors.Accent)
+				})
+
+				// Wi-Fi AP Settings & Host Bridge toggle
+				ui.Row(c).FillWidth().Gap(6).Children(func() {
+					ui.Column(c).Grow(1).Gap(2).Children(func() {
+						ui.Text(c, "WPA2 SSID").FontSize(10).TextColor(Colors.TextMuted)
+						ui.TextInput(c, &a.Sim.WifiSSID).Placeholder("lioslab-wpa").FillWidth()
+					})
+					ui.Column(c).Grow(1).Gap(2).Children(func() {
+						ui.Text(c, "WPA2 Password").FontSize(10).TextColor(Colors.TextMuted)
+						ui.TextInput(c, &a.Sim.WifiPassword).Placeholder("lioslab123").FillWidth()
+					})
+				})
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Column(c).Grow(1).Children(func() {
+						ui.Text(c, "Real Host Network Bridge").FontSize(11).FontWeight(500).TextColor(Colors.Text)
+						ui.Text(c, "Allow simulated firmware to make real DNS/TCP/UDP calls").FontSize(10).TextColor(Colors.TextDim)
+					})
+					if ui.Switch(c, &a.Sim.WifiBridgeHost).Changed() {
+						a.applySimWifiSettings(b)
+					}
+					if zedGhostBtn(c, icCheck, "Apply", false).Clicked() {
+						a.applySimWifiSettings(b)
+					}
+				})
+
+				// Interactive HTTP / UDP Board Tester
+				ui.Column(c).FillWidth().Padding(6, 8).Gap(5).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+					ui.Text(c, "BOARD HTTP TESTER").FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim)
+					ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+						zedSelect(c, &a.Sim.NetHTTPMethod, []string{"GET", "POST", "PUT"}, nil, "HTTP Method")
+						ui.TextInput(c, &a.Sim.NetHTTPPath).Placeholder("/").Grow(1)
+						ui.TextInput(c, &a.Sim.NetHTTPPort).Placeholder("80").Width(44)
+						if zedGhostBtn(c, icSend, "Send", false).Tooltip("Send HTTP request to simulated board").Clicked() {
+							pNum := uint16(80)
+							if n, err := strconv.Atoi(strings.TrimSpace(a.Sim.NetHTTPPort)); err == nil && n > 0 && n < 65536 {
+								pNum = uint16(n)
+							}
+							if err := b.Net.SendHTTP(a.Sim.NetHTTPMethod, a.Sim.NetHTTPPath, a.Sim.NetHTTPBody, pNum); err != nil {
+								a.queueToast("Virtual Wi-Fi", err.Error(), true)
+							}
+						}
+					})
+					if st.LastHTTPStatus != "" {
+						ui.Text(c, st.LastHTTPStatus).Font("monospace").FontSize(10).TextColor(Colors.Success)
+					}
+					if st.LastHTTPBody != "" {
+						preview := st.LastHTTPBody
+						if len(preview) > 220 {
+							preview = preview[:220] + "…"
+						}
+						ui.Text(c, preview).Font("monospace").FontSize(10).TextColor(Colors.TextMuted)
+					}
+				})
+
+				// UDP Injector
+				ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "UDP").FontSize(10.5).TextColor(Colors.TextMuted)
+					ui.TextInput(c, &a.Sim.NetUDPPort).Placeholder("1234").Width(52)
+					ui.TextInput(c, &a.Sim.NetUDPPayload).Placeholder("payload…").Grow(1)
+					if zedGhostBtn(c, nil, "Inject", false).Tooltip("Inject UDP datagram into board").Clicked() {
+						pNum := uint16(1234)
+						if n, err := strconv.Atoi(strings.TrimSpace(a.Sim.NetUDPPort)); err == nil && n > 0 && n < 65536 {
+							pNum = uint16(n)
+						}
+						if err := b.Net.SendUDP(pNum, []byte(a.Sim.NetUDPPayload)); err != nil {
+							a.queueToast("Virtual Wi-Fi", err.Error(), true)
+						}
+					}
+				})
+
+				// Compact Network Event Log
+				if len(st.Log) > 0 {
+					ui.Scroll(c).FillWidth().MaxHeight(96).Padding(4, 6).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
+						ui.Column(c).FillWidth().Gap(2).Children(func() {
+							start := max(0, len(st.Log)-20)
+							for i := start; i < len(st.Log); i++ {
+								ui.Text(c, st.Log[i]).Key(i).Font("monospace").FontSize(9.5).TextColor(Colors.TextMuted)
+							}
+						})
+					})
+				}
+			})
+	})
+}
+
+func (a *App) applySimWifiSettings(b *sim.Bench) {
+	if b == nil || b.Net == nil {
+		return
+	}
+	cfg := sim.WifiSettings{
+		SSID:          strings.TrimSpace(a.Sim.WifiSSID),
+		Password:      a.Sim.WifiPassword,
+		APPassword:    a.Sim.WifiAPPassword,
+		BridgeHostNet: a.Sim.WifiBridgeHost,
+	}
+	b.Net.UpdateSettings(cfg)
+	if b.Engine != nil {
+		b.Engine.SetWifiSSID(cfg.SSID)
+	}
+}
+
+// renderSimBTPopover renders Virtual Bluetooth / BLE HCI status, Virtual Phone Connect/Disconnect,
+// discovered GATT services & characteristics (Read/Write/Notify), and HCI log.
+func (a *App) renderSimBTPopover(c *ui.Context, b *sim.Bench) {
+	if b == nil || b.BT == nil {
+		return
+	}
+	st := b.BT.Status()
+	active := a.Sim.BTPopoverOpen || st.Advertising || st.PhoneState == "connected"
+	tip := "Virtual Bluetooth / BLE (Virtual Phone, GATT Read/Write/Notify)"
+	if st.PhoneState == "connected" {
+		tip = "Virtual BLE · Phone Connected"
+	} else if st.Advertising {
+		tip = "Virtual BLE · Advertising " + st.AdvName
+	}
+	trigger := zedIconBtn(c, icBluetooth, tip, active)
+	if trigger.Clicked() {
+		a.Sim.BTPopoverOpen = !a.Sim.BTPopoverOpen
+	}
+
+	ui.PopoverBase(c, trigger, &a.Sim.BTPopoverOpen, func(panel ui.Element) {
+		panel.
+			Width(340).
+			Padding(10).
+			Gap(8).
+			Radius(8).
+			Background(Colors.Chrome).
+			Border(1, Colors.Border).
+			Shadow(0, 12, 32, 0, ui.RGBA(0, 0, 0, 0.55)).
+			Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Icon(c, icBluetooth).FontSize(12.5).TextColor(Colors.Accent)
+					ui.Text(c, "Virtual Bluetooth / BLE").FontSize(12).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					if st.PhoneState == "connected" {
+						statusChip(c, "Connected", Colors.SuccessBg, Colors.Success)
+					} else if st.Advertising {
+						statusChip(c, "Advertising", Colors.AccentBg, Colors.Accent)
+					} else if st.On {
+						statusChip(c, "HCI Ready", Colors.Surface, Colors.TextMuted)
+					} else {
+						statusChip(c, "Off", Colors.Surface, Colors.TextDim)
+					}
+					if zedIconBtn(c, icClose, "Close", false).Clicked() {
+						a.Sim.BTPopoverOpen = false
+					}
+				})
+
+				// Radio & Virtual Phone controls
+				ui.Column(c).FillWidth().Padding(6, 8).Gap(4).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+					advLabel := "Not advertising yet"
+					if st.Advertising {
+						advLabel = fmt.Sprintf("Adv: %q (%s)", st.AdvName, st.Address)
+					} else if st.On {
+						advLabel = fmt.Sprintf("BLE MAC: %s (idle)", st.Address)
+					}
+					ui.Text(c, advLabel).Font("monospace").FontSize(10).TextColor(Colors.TextMuted)
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						if st.PhoneState == "connected" {
+							if zedGhostBtn(c, icStop, "Disconnect Virtual Phone", true).Clicked() {
+								b.BT.DisconnectPhone()
+							}
+						} else {
+							if accentPill(c, "Connect Virtual Phone", Colors.AccentBg, Colors.Accent, !st.On).Clicked() {
+								b.BT.ConnectPhone()
+							}
+						}
+					})
+				})
+
+				// GATT Write payload input + discovered Services & Characteristics
+				if st.PhoneState == "connected" {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "Write Value").FontSize(10.5).TextColor(Colors.TextMuted)
+						ui.TextInput(c, &a.Sim.BTWritePayload).Placeholder("UTF-8 payload…").Grow(1)
+					})
+					if len(st.Services) == 0 {
+						ui.Text(c, "Discovering GATT services & characteristics…").FontSize(10.5).TextColor(Colors.TextDim)
+					} else {
+						ui.Scroll(c).FillWidth().MaxHeight(150).Children(func() {
+							ui.Column(c).FillWidth().Gap(6).Children(func() {
+								for _, svc := range st.Services {
+									s := svc
+									ui.Column(c).Key(s.UUID).FillWidth().Padding(5, 7).Gap(3).Radius(4).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+										ui.Text(c, "Service "+s.UUID).Font("monospace").FontSize(10).FontWeight(600).TextColor(Colors.Accent)
+										for _, ch := range s.Chars {
+											cItem := ch
+											ui.Row(c).Key(int(cItem.ValueHandle)).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+												ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+													ui.Text(c, fmt.Sprintf("%s (0x%04x)", cItem.UUID, cItem.ValueHandle)).Font("monospace").FontSize(9.5).TextColor(Colors.Text).NoWrap()
+													if cItem.LastValue != "" {
+														ui.Text(c, cItem.LastValue).Font("monospace").FontSize(9.5).TextColor(Colors.Success).NoWrap()
+													}
+												})
+												if cItem.Props&0x02 != 0 { // Read
+													if zedGhostBtn(c, nil, "Read", false).Clicked() {
+														b.BT.ReadCharacteristic(cItem.ValueHandle)
+													}
+												}
+												if cItem.Props&(0x04|0x08) != 0 { // Write / WriteNR
+													if zedGhostBtn(c, nil, "Write", false).Clicked() {
+														b.BT.WriteCharacteristic(cItem.ValueHandle, []byte(a.Sim.BTWritePayload))
+													}
+												}
+											})
+										}
+									})
+								}
+							})
+						})
+					}
+				}
+
+				if len(st.Log) > 0 {
+					ui.Scroll(c).FillWidth().MaxHeight(90).Padding(4, 6).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
+						ui.Column(c).FillWidth().Gap(2).Children(func() {
+							start := max(0, len(st.Log)-20)
+							for i := start; i < len(st.Log); i++ {
+								ui.Text(c, st.Log[i]).Key(i).Font("monospace").FontSize(9.5).TextColor(Colors.TextMuted)
+							}
+						})
+					})
+				}
 			})
 	})
 }

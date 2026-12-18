@@ -428,6 +428,11 @@ func (a *App) bootstrapAsync() {
 		})
 	}
 	a.RefreshPorts()
+	if a.ShowAgentPanel && a.Agent != nil {
+		a.updateUI(func() {
+			a.ConnectAgentAsync()
+		})
+	}
 }
 
 // Shutdown cleanly persists state and stops serial monitor, debugger, clangd LSP, and extensions.

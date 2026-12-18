@@ -41,6 +41,33 @@ CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build \
   "$ROOT_DIR/cmd/lioside"
 
 chmod +x "$PKG_DIR/lioside"
+
+# Build & bundle native Rust Lioslab SoC engine (libliosim_native.so) if Rust toolchain is present
+if command -v cargo >/dev/null 2>&1; then
+  RUST_TARGET="x86_64-unknown-linux-gnu"
+  if [ "$ARCH" = "arm64" ]; then
+    RUST_TARGET="aarch64-unknown-linux-gnu"
+  fi
+  HOST_ARCH="$(uname -m)"
+  if [ "$ARCH" = "amd64" ] && [ "$HOST_ARCH" = "x86_64" ]; then
+    echo "==> Building native Rust simulator library (native x86_64)..."
+    if cargo build --release --manifest-path "$ROOT_DIR/modules/liosim/rust/Cargo.toml"; then
+      cp "$ROOT_DIR/modules/liosim/rust/target/release/libliosim_native.so" "$PKG_DIR/libliosim_native.so"
+      echo "==> Bundled libliosim_native.so"
+    fi
+  elif [ "$ARCH" = "arm64" ] && [ "$HOST_ARCH" = "aarch64" ]; then
+    echo "==> Building native Rust simulator library (native aarch64)..."
+    if cargo build --release --manifest-path "$ROOT_DIR/modules/liosim/rust/Cargo.toml"; then
+      cp "$ROOT_DIR/modules/liosim/rust/target/release/libliosim_native.so" "$PKG_DIR/libliosim_native.so"
+      echo "==> Bundled libliosim_native.so"
+    fi
+  elif cargo build --release --target "$RUST_TARGET" --manifest-path "$ROOT_DIR/modules/liosim/rust/Cargo.toml"; then
+    cp "$ROOT_DIR/modules/liosim/rust/target/${RUST_TARGET}/release/libliosim_native.so" "$PKG_DIR/libliosim_native.so"
+    echo "==> Bundled libliosim_native.so (${RUST_TARGET})"
+  else
+    echo "WARN: native Rust build skipped for ${RUST_TARGET}; app will fall back to wazero WASM runtime."
+  fi
+fi
 cp "$ROOT_DIR/assets/icon.png" "$PKG_DIR/lioside.png"
 cp "$ROOT_DIR/assets/icon.svg" "$PKG_DIR/lioside.svg"
 cp "$ROOT_DIR/LICENSE" "$PKG_DIR/LICENSE"
@@ -87,6 +114,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 install -Dm755 "$HERE/lioside" "$PREFIX/bin/lioside"
+if [ -f "$HERE/libliosim_native.so" ]; then
+  install -Dm755 "$HERE/libliosim_native.so" "$PREFIX/lib/libliosim_native.so"
+fi
 install -Dm644 "$HERE/lioside.png" "$PREFIX/share/icons/hicolor/512x512/apps/lioside.png"
 install -Dm644 "$HERE/lioside.svg" "$PREFIX/share/icons/hicolor/scalable/apps/lioside.svg"
 install -Dm644 "$HERE/lioside.desktop" "$PREFIX/share/applications/lioside.desktop"

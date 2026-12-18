@@ -23,6 +23,20 @@ const (
 
 	EventPin  uint32 = 1
 	EventUART uint32 = 2
+	EventI2C  uint32 = 3
+	EventSPI  uint32 = 4
+
+	NetOpSend uint32 = 0
+	NetOpRecv uint32 = 1
+	NetOpLink uint32 = 2
+	NetOpName uint32 = 3
+
+	NetPortSTA uint32 = 0
+	NetPortAP  uint32 = 1
+
+	BtOpSend  uint32 = 0
+	BtOpRecv  uint32 = 1
+	BtOpReset uint32 = 2
 )
 
 // NativeEvent mirrors #[repr(C)] NativeEvent in modules/liosim/rust/src/lib.rs (24 bytes).
@@ -56,23 +70,36 @@ var lib = initLibrary()
 
 func initLibrary() *ffi.Library {
 	l := ffi.New("liosim_native", manifest)
+	libFileName := "libliosim_native.so"
+	if runtime.GOOS == "darwin" {
+		libFileName = "libliosim_native.dylib"
+	} else if runtime.GOOS == "windows" {
+		libFileName = "liosim_native.dll"
+	}
+
+	var candidates []string
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, libFileName),
+			filepath.Join(exeDir, "..", "Resources", libFileName),
+			filepath.Join(exeDir, "..", "Frameworks", libFileName),
+			filepath.Join(exeDir, "..", "lib", libFileName),
+		)
+	}
 	if _, file, _, ok := runtime.Caller(0); ok {
 		dir := filepath.Dir(file)
 		l.From(dir)
-		// Convenience for local dev/test: if MYGO_NATIVE_LIOSIM_NATIVE is unset and cargo release output exists, wire it!
-		if os.Getenv(ffi.EnvVar("liosim_native")) == "" {
-			ext := ".so"
-			if runtime.GOOS == "darwin" {
-				ext = ".dylib"
-			} else if runtime.GOOS == "windows" {
-				ext = ".dll"
-			}
-			cand := filepath.Join(dir, "rust", "target", "release", "libliosim_native"+ext)
-			if runtime.GOOS == "windows" {
-				cand = filepath.Join(dir, "rust", "target", "release", "liosim_native.dll")
-			}
+		candidates = append(candidates,
+			filepath.Join(dir, "rust", "target", "release", libFileName),
+			filepath.Join(dir, libFileName),
+		)
+	}
+	if os.Getenv(ffi.EnvVar("liosim_native")) == "" {
+		for _, cand := range candidates {
 			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
 				_ = os.Setenv(ffi.EnvVar("liosim_native"), cand)
+				break
 			}
 		}
 	}
@@ -104,6 +131,12 @@ var fns struct {
 	Reg          func(id uint32) uint32                                    `ffi:"liosim_reg"`
 	Peek         func(addr uint32) uint32                                  `ffi:"liosim_peek"`
 	DrainEvents  func(dst uintptr, maxEvents uint32) uint32                `ffi:"liosim_drain_events"`
+	I2CSetAddr   func(addr7, enabled uint32)                               `ffi:"liosim_i2c_set_addr"`
+	NetSetSSID   func(src uintptr, length uint32)                          `ffi:"liosim_net_set_ssid"`
+	NetSend      func(port uint32, src uintptr, length uint32) int32       `ffi:"liosim_net_send"`
+	NetRecv      func(outOp, outPort, dst uintptr, maxLen uint32) uint32   `ffi:"liosim_net_recv"`
+	BTSend       func(src uintptr, length uint32) int32                    `ffi:"liosim_bt_send"`
+	BTRecv       func(outOp, dst uintptr, maxLen uint32) int32             `ffi:"liosim_bt_recv"`
 }
 
 // Available reports whether the native Rust liosim_native shared library is present and bound.
@@ -179,7 +212,7 @@ func WriteRegion(id, offset uint32, data []byte) error {
 	return nil
 }
 
-// DrainEvents copies buffered native UART and Pin events into dst and returns the count drained.
+// DrainEvents copies buffered native UART, Pin, I2C, and SPI events into dst and returns the count drained.
 func DrainEvents(dst []NativeEvent) int {
 	if len(dst) == 0 {
 		return 0
@@ -187,4 +220,88 @@ func DrainEvents(dst []NativeEvent) int {
 	n := fns.DrainEvents(uintptr(unsafe.Pointer(&dst[0])), uint32(len(dst)))
 	runtime.KeepAlive(dst)
 	return int(n)
+}
+
+// I2CSetAddr registers or clears a 7-bit I2C peripheral address that responds with ACK in native mode.
+func I2CSetAddr(addr7 uint8, enabled bool) {
+	if fns.I2CSetAddr == nil {
+		return
+	}
+	v := uint32(0)
+	if enabled {
+		v = 1
+	}
+	fns.I2CSetAddr(uint32(addr7&0x7F), v)
+}
+
+// NetSetSSID sets the virtual WPA2 SSID reported to the MCU on NET_NAME.
+func NetSetSSID(ssid string) {
+	if fns.NetSetSSID == nil {
+		return
+	}
+	b := []byte(ssid)
+	if len(b) == 0 {
+		fns.NetSetSSID(0, 0)
+		return
+	}
+	if len(b) > 32 {
+		b = b[:32]
+	}
+	fns.NetSetSSID(uintptr(unsafe.Pointer(&b[0])), uint32(len(b)))
+	runtime.KeepAlive(b)
+}
+
+// NetSend queues an Ethernet frame from the Go host network bridge into the MCU's virtual radio.
+func NetSend(port uint32, frame []byte) bool {
+	if fns.NetSend == nil || len(frame) == 0 {
+		return false
+	}
+	rc := fns.NetSend(port, uintptr(unsafe.Pointer(&frame[0])), uint32(len(frame)))
+	runtime.KeepAlive(frame)
+	return rc > 0
+}
+
+// NetRecv pops one pending NET_SEND or NET_LINK packet emitted by the MCU into dst.
+func NetRecv(dst []byte) (op uint32, port uint32, n int, ok bool) {
+	if fns.NetRecv == nil || len(dst) == 0 {
+		return 0, 0, 0, false
+	}
+	got := fns.NetRecv(
+		uintptr(unsafe.Pointer(&op)),
+		uintptr(unsafe.Pointer(&port)),
+		uintptr(unsafe.Pointer(&dst[0])),
+		uint32(len(dst)),
+	)
+	runtime.KeepAlive(dst)
+	if got == 0 {
+		return 0, 0, 0, false
+	}
+	return op, port, int(got), true
+}
+
+// BTSend queues an H4 HCI Event or ACL packet from the Go virtual Bluetooth controller into the MCU.
+func BTSend(pkt []byte) bool {
+	if fns.BTSend == nil || len(pkt) == 0 {
+		return false
+	}
+	rc := fns.BTSend(uintptr(unsafe.Pointer(&pkt[0])), uint32(len(pkt)))
+	runtime.KeepAlive(pkt)
+	return rc > 0
+}
+
+// BTRecv pops one pending BT_SEND or BT_RESET HCI packet emitted by the MCU into dst.
+func BTRecv(dst []byte) (op uint32, n int, ok bool) {
+	if fns.BTRecv == nil || len(dst) == 0 {
+		return 0, 0, false
+	}
+	got := fns.BTRecv(
+		uintptr(unsafe.Pointer(&op)),
+		uintptr(unsafe.Pointer(&dst[0])),
+		uint32(len(dst)),
+	)
+	runtime.KeepAlive(dst)
+	if got < 0 {
+		return 0, 0, false
+	}
+	return op, int(got), true
 }

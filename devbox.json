@@ -12,7 +12,11 @@
       "dev": [
         "CGO_ENABLED=0 go run ./cmd/lioside"
       ],
+      "build-sim-native": [
+        "cargo build --release --manifest-path modules/liosim/rust/Cargo.toml"
+      ],
       "build": [
+        "if command -v cargo >/dev/null 2>&1; then cargo build --release --manifest-path modules/liosim/rust/Cargo.toml; fi",
         "CGO_ENABLED=0 go build -ldflags=\"-s -w\" -o bin/lioside ./cmd/lioside"
       ],
       "test": [
