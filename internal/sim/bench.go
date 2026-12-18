@@ -411,6 +411,46 @@ func (b *Bench) MarkDirty() {
 	b.mu.Unlock()
 }
 
+// ResetLiveState clears all live electrical/visual outputs (pins, LEDs, motor speed, buzzer, waveforms)
+// when the simulation is stopped or reset back to power-on.
+func (b *Bench) ResetLiveState() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	clear(b.PinSnap)
+	b.prevPinSnap = nil
+	b.lastExtDrive = nil
+	b.Samples = nil
+	b.forceEval = true
+	if b.Diagram != nil {
+		for _, p := range b.Diagram.Parts {
+			p.Speed = 0
+			p.Brightness = 0
+			p.R, p.G, p.B = 0, 0, 0
+			p.SegMask = 0
+			p.ActiveHz = 0
+			p.ProbeLevel = LevelZ
+			p.ProbeMV = 0
+			p.Warning = ""
+			p.DrivenPins = nil
+			if p.Type == "relay" {
+				p.Pressed = false
+			}
+			if p.Type == "servo" || p.Type == "stepper" || p.Type == "a4988" || p.Type == "motor" {
+				p.Value = 0
+			}
+		}
+	}
+	if b.OLED != nil {
+		b.OLED = NewSSD1306(0x3C)
+	}
+	if b.TFT != nil {
+		b.TFT = NewSPITFT(240, 240)
+	}
+}
+
 // TerminalMillivoltsLocked resolves the live voltage (mV) at a board or part terminal (caller holds b.mu).
 func (b *Bench) TerminalMillivoltsLocked(term string) (int, bool) {
 	if b == nil || b.Board == nil {

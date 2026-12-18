@@ -838,19 +838,24 @@ func (a *App) PauseSimulation() {
 		a.Sim.cancelLoop = nil
 	}
 	a.Sim.Running = false
+	a.Sim.lastAnimTime = time.Time{}
 	a.Sim.Status = "Paused"
 }
 
-// StopSimulation halts the loop and releases the active WASM runtime and snapshots.
+// StopSimulation halts the loop and releases the active WASM/native runtime, snapshots, and live outputs.
 func (a *App) StopSimulation() {
 	if a.Sim == nil {
 		return
 	}
 	a.PauseSimulation()
-	if a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
-		_ = a.Sim.Bench.Engine.Close(context.Background())
-		a.Sim.Bench.AttachEngine(nil)
-		go debug.FreeOSMemory()
+	a.Sim.animState = nil
+	if a.Sim.Bench != nil {
+		if a.Sim.Bench.Engine != nil {
+			_ = a.Sim.Bench.Engine.Close(context.Background())
+			a.Sim.Bench.AttachEngine(nil)
+			go debug.FreeOSMemory()
+		}
+		a.Sim.Bench.ResetLiveState()
 	}
 }
 
@@ -934,20 +939,23 @@ func (a *App) RewindSimulation() {
 	}
 }
 
-// ResetSimulation resets the simulated MCU back to power-on.
+// ResetSimulation resets the simulated MCU back to power-on and clears live component outputs.
 func (a *App) ResetSimulation() {
-	if a.Sim.Bench != nil && a.Sim.Bench.Engine != nil {
-		_ = a.Sim.Bench.Engine.Reset(context.Background())
-		a.Sim.setVirtualTimeUs(0)
-		a.Sim.Bench.WithReadLock(func() {
-			a.Sim.Bench.Samples = nil
-		})
-		a.Sim.mu.Lock()
-		a.Sim.uartBuf.Reset()
-		a.Sim.mu.Unlock()
-		a.Sim.uartPartial = false
-		a.Sim.Status = "Reset"
+	if a.Sim == nil || a.Sim.Bench == nil {
+		return
 	}
+	if a.Sim.Bench.Engine != nil {
+		_ = a.Sim.Bench.Engine.Reset(context.Background())
+	}
+	a.Sim.setVirtualTimeUs(0)
+	a.Sim.Bench.ResetLiveState()
+	a.Sim.animState = nil
+	a.Sim.lastAnimTime = time.Time{}
+	a.Sim.mu.Lock()
+	a.Sim.uartBuf.Reset()
+	a.Sim.mu.Unlock()
+	a.Sim.uartPartial = false
+	a.Sim.Status = "Reset"
 }
 
 func (a *App) handleSimUARTByte(uart uint32, b byte) {
@@ -1084,11 +1092,13 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 
 		ui.Box(c).Grow(1)
 
-		// Virtual time & subtle status telemetry
-		ui.Text(c, fmt.Sprintf("%.1f ms", a.Sim.virtualTimeUs()/1000.0)).
-			Font("monospace").FontSize(11).TextColor(Colors.Accent).NoWrap()
-		if !isSide && a.Sim.Status != "" {
-			ui.Text(c, a.Sim.Status).FontSize(10.5).TextColor(Colors.TextMuted).NoWrap()
+		// Virtual time & subtle status telemetry (Split mode already displays virtual time in row 1)
+		if !isSide {
+			ui.Text(c, fmt.Sprintf("%.1f ms", a.Sim.virtualTimeUs()/1000.0)).
+				Font("monospace").FontSize(11).TextColor(Colors.Accent).NoWrap()
+			if a.Sim.Status != "" {
+				ui.Text(c, a.Sim.Status).FontSize(10.5).TextColor(Colors.TextMuted).NoWrap()
+			}
 		}
 
 		// Compact Zoom pill (− / 100% / +)
@@ -2380,7 +2390,7 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 							switch inst.Type {
 							case "motor":
 								ang := a.Sim.animState[inst.ID]
-								if inst.Speed != 0 {
+								if a.Sim.Running && inst.Speed != 0 {
 									ang += inst.Speed * 420.0 * dt
 									for ang >= 360 {
 										ang -= 360

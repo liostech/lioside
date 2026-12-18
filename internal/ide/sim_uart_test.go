@@ -115,6 +115,19 @@ func TestSimCanvas60FPSPaintOnlyAndStaticCache(t *testing.T) {
 	if a.Sim.staticCanvas != motorCanvas || a.Sim.staticCanvasKey != motorKey {
 		t.Fatalf("expected staticCanvas to be reused across 60 FPS frames without rebaking")
 	}
+
+	// Pausing/stopping simulation must immediately freeze spinning motor and stop requesting 60 FPS frames!
+	a.PauseSimulation()
+	tt.Frame()
+	if tt.FramePending() {
+		t.Fatalf("expected motor animation to freeze immediately when paused/stopped")
+	}
+
+	// Resetting simulation must clear live component outputs (motor speed & LED brightness -> 0)
+	a.ResetSimulation()
+	if motor.Speed != 0 {
+		t.Fatalf("expected ResetSimulation to clear motor.Speed to 0, got %.2f", motor.Speed)
+	}
 }
 
 func TestSimFloatingPopoverAndScrollZoom(t *testing.T) {
