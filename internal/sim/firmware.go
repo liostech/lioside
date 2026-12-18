@@ -76,6 +76,8 @@ func DetectFirmwareBoardID(fwPath string) string {
 		return "esp32c6"
 	case 0x0010:
 		return "esp32h2"
+	case 0x0012:
+		return "esp32p4"
 	default:
 		return ""
 	}

@@ -270,3 +270,42 @@ func TestVirtualNetLANPortForwarderEndToEnd(t *testing.T) {
 		t.Fatalf("expected forward rule removed")
 	}
 }
+
+func TestVirtualNetEspNowTXRXAndEchoPeer(t *testing.T) {
+	vn := NewVirtualNet()
+	defer vn.Close()
+	vn.SetEspNowEcho(true)
+
+	// Send an ESP-NOW broadcast frame from board without AP association
+	boardMAC := [6]byte{0x24, 0x0a, 0xc4, 0x00, 0x01, 0x10}
+	bcast := [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	action := BuildEspNowActionBody([]byte("sensor=42"))
+	txEnv := make([]byte, 14+len(action))
+	copy(txEnv[0:6], bcast[:])
+	copy(txEnv[6:12], boardMAC[:])
+	txEnv[12], txEnv[13] = 0x88, 0xFA
+	copy(txEnv[14:], action)
+
+	vn.HandleNet(NetOpSend, NetPortEspNow, txEnv)
+	st := vn.Status()
+	if st.EspNowTx != 1 || st.EspNowRx != 1 {
+		t.Fatalf("expected EspNowTx=1 EspNowRx=1 after echo, got tx=%d rx=%d", st.EspNowTx, st.EspNowRx)
+	}
+
+	// Verify echo frame is queued on NetPortEspNow with matching payload
+	rx := vn.HandleNet(NetOpRecv, NetPortEspNow, nil)
+	if len(rx) <= 14 || rx[12] != 0x88 || rx[13] != 0xFA {
+		t.Fatalf("expected ESP-NOW echo envelope on NetPortEspNow, got len=%d", len(rx))
+	}
+	if got := string(ParseEspNowPayload(rx[14:])); got != "sensor=42" {
+		t.Fatalf("expected echoed payload %q, got %q", "sensor=42", got)
+	}
+
+	// Manual injection from virtual peer works even with Echo off and AP down
+	vn.SetEspNowEcho(false)
+	vn.SendEspNow(VirtualEspNowPeerMAC, boardMAC, []byte("cmd:led=1"))
+	inj := vn.HandleNet(NetOpRecv, NetPortEspNow, nil)
+	if got := string(ParseEspNowPayload(inj[14:])); got != "cmd:led=1" {
+		t.Fatalf("expected injected payload %q, got %q", "cmd:led=1", got)
+	}
+}

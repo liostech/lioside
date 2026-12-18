@@ -149,6 +149,183 @@ func (b *BoardDef) SummaryLabel() string {
 	return fmt.Sprintf("%s (%s · %.1fV)", b.Name, b.Family, float64(b.VCCmV)/1000.0)
 }
 
+// SameMCU reports whether two Lioslab boards share the exact same emulated MCU silicon/ISA
+// (so a firmware binary compiled for one runs identically on the other, e.g. esp32s3 <-> m5stack-cardputer).
+func (b *BoardDef) SameMCU(other *BoardDef) bool {
+	if b == nil || other == nil {
+		return false
+	}
+	if b.Family != other.Family || b.Variant != other.Variant {
+		return false
+	}
+	if b.Chip != "" && other.Chip != "" && !strings.EqualFold(b.Chip, other.Chip) {
+		return false
+	}
+	return true
+}
+
+// CompatibleBoards returns all boards in BoardCatalog() that share the exact same MCU as ref.
+func CompatibleBoards(ref *BoardDef) []*BoardDef {
+	if ref == nil {
+		return BoardCatalog()
+	}
+	var out []*BoardDef
+	for _, bd := range BoardCatalog() {
+		if bd.SameMCU(ref) {
+			out = append(out, bd)
+		}
+	}
+	return out
+}
+
+// BoardCompatibility describes how a PlatformIO `board = ...` target maps onto Lioslab's simulator.
+type BoardCompatibility struct {
+	PlatformIOBoard string
+	DefaultBoardID  string
+	Supported       bool
+	ChipLabel       string
+	Reason          string
+	Boards          []*BoardDef
+}
+
+// ResolvePlatformIOBoard maps a platformio.ini `board = ...` identifier to its exact compatible
+// Lioslab simulator board set, explicitly flagging unsupported MCUs (e.g. ESP8266, ESP32-S2, Teensy).
+func ResolvePlatformIOBoard(pioBoard string) BoardCompatibility {
+	raw := strings.TrimSpace(pioBoard)
+	b := strings.ToLower(raw)
+	if b == "" {
+		all := BoardCatalog()
+		return BoardCompatibility{
+			DefaultBoardID: "uno",
+			Supported:      true,
+			ChipLabel:      "All MCUs",
+			Boards:         all,
+		}
+	}
+
+	okResult := func(defaultID string) BoardCompatibility {
+		def := BoardByID(defaultID)
+		chip := strings.ToUpper(def.Chip)
+		if chip == "" {
+			chip = strings.ToUpper(def.Family)
+		}
+		return BoardCompatibility{
+			PlatformIOBoard: raw,
+			DefaultBoardID:  def.ID,
+			Supported:       true,
+			ChipLabel:       chip,
+			Boards:          CompatibleBoards(def),
+		}
+	}
+	unsupported := func(chipLabel, reason string) BoardCompatibility {
+		return BoardCompatibility{
+			PlatformIOBoard: raw,
+			Supported:       false,
+			ChipLabel:       chipLabel,
+			Reason:          reason,
+		}
+	}
+
+	// Exact custom or built-in Lioslab board ID match takes precedence
+	for _, bd := range BoardCatalog() {
+		if strings.EqualFold(bd.ID, b) {
+			return okResult(bd.ID)
+		}
+	}
+
+	// Explicitly unsupported MCUs that must NEVER silently fall back to an incompatible board
+	switch {
+	case strings.Contains(b, "esp8266") || strings.Contains(b, "nodemcu") || strings.Contains(b, "d1_mini") && !strings.Contains(b, "32") ||
+		strings.Contains(b, "esp01") || strings.Contains(b, "esp12") || strings.Contains(b, "huzzah") && !strings.Contains(b, "32"):
+		return unsupported("ESP8266", "ESP8266 is not supported by Lioslab simulator yet")
+	case strings.Contains(b, "esp32-s2") || strings.Contains(b, "esp32s2") || strings.Contains(b, "lolin_s2") ||
+		strings.Contains(b, "saola") || strings.Contains(b, "feather_esp32_s2") || strings.Contains(b, "esp32_s2"):
+		return unsupported("ESP32-S2", "ESP32-S2 is not supported by Lioslab yet (supported ESP32 chips: ESP32, C3, S3, C6, H2, P4)")
+	case strings.Contains(b, "esp32-c2") || strings.Contains(b, "esp32c2") || strings.Contains(b, "esp8684"):
+		return unsupported("ESP32-C2", "ESP32-C2 is not supported by Lioslab yet (supported ESP32 chips: ESP32, C3, S3, C6, H2, P4)")
+	case strings.Contains(b, "teensy"):
+		return unsupported("Teensy", "Teensy boards are not supported by Lioslab simulator yet")
+	case strings.Contains(b, "nrf52840") || strings.Contains(b, "nrf52832"):
+		return unsupported("nRF52840", "Only nRF52833 (BBC micro:bit V2) is currently supported in Lioslab simulator")
+	case strings.Contains(b, "nucleo_f401") || strings.Contains(b, "stm32f401") ||
+		strings.Contains(b, "stm32h7") || strings.Contains(b, "stm32g4") || strings.Contains(b, "stm32l4") ||
+		strings.Contains(b, "stm32f0") || strings.Contains(b, "stm32f7") || strings.Contains(b, "stm32u5"):
+		return unsupported("STM32", "Only STM32F103 (Blue Pill) and STM32F411 (Black Pill) are supported in Lioslab simulator")
+	case strings.Contains(b, "samd21") || strings.Contains(b, "samd51") || strings.Contains(b, "leonardo") ||
+		strings.Contains(b, "atmega32u4") || strings.Contains(b, "atmega4809") || strings.Contains(b, "nano_every") ||
+		strings.Contains(b, "due"):
+		return unsupported("MCU", fmt.Sprintf("PlatformIO board %q is not supported by Lioslab simulator yet", raw))
+	}
+
+	// Supported Lioslab MCU & board mappings
+	switch {
+	case strings.Contains(b, "badger"):
+		return okResult("badger2350")
+	case strings.Contains(b, "unicorn"):
+		return okResult("galactic-unicorn")
+	case strings.Contains(b, "cardputer"):
+		return okResult("m5stack-cardputer")
+	case strings.Contains(b, "atoms3") || strings.Contains(b, "stamps3") || strings.Contains(b, "cores3") ||
+		strings.Contains(b, "lolin_s3") || strings.Contains(b, "t-display-s3") || strings.Contains(b, "s3box"):
+		return okResult("esp32s3")
+	case strings.Contains(b, "m5stack"):
+		return okResult("m5stack-core")
+	case strings.Contains(b, "xiao") && strings.Contains(b, "sense"):
+		return okResult("xiao-esp32s3-sense")
+	case strings.Contains(b, "xiao") && strings.Contains(b, "s3"):
+		return okResult("xiao-esp32s3")
+	case strings.Contains(b, "xiao") && strings.Contains(b, "c6"):
+		return okResult("xiao-esp32c6")
+	case strings.Contains(b, "xiao") && strings.Contains(b, "c3"):
+		return okResult("xiao-esp32c3")
+	case strings.Contains(b, "xiao") && strings.Contains(b, "rp2040"):
+		return okResult("xiao-rp2040")
+	case strings.Contains(b, "esp32cam") || strings.Contains(b, "esp32-cam") || strings.Contains(b, "ai-thinker"):
+		return okResult("esp32cam")
+	case strings.Contains(b, "cyd") || strings.Contains(b, "2432s028"):
+		return okResult("esp32cyd")
+	case strings.Contains(b, "nano_esp32") || strings.Contains(b, "nano-esp32"):
+		return okResult("nano-esp32")
+	case strings.Contains(b, "esp32-p4") || strings.Contains(b, "esp32p4"):
+		return okResult("esp32p4")
+	case strings.Contains(b, "esp32-h2") || strings.Contains(b, "esp32h2"):
+		return okResult("esp32h2")
+	case strings.Contains(b, "esp32-c6") || strings.Contains(b, "esp32c6") || strings.Contains(b, "esp32_c6"):
+		return okResult("esp32c6")
+	case strings.Contains(b, "esp32-s3") || strings.Contains(b, "esp32s3") || strings.Contains(b, "esp32_s3"):
+		return okResult("esp32s3")
+	case strings.Contains(b, "supermini"):
+		return okResult("esp32c3supermini")
+	case strings.Contains(b, "esp32-c3") || strings.Contains(b, "esp32c3") || strings.Contains(b, "esp32_c3") || strings.Contains(b, "lolin_c3"):
+		return okResult("esp32c3")
+	case strings.Contains(b, "esp32") || strings.Contains(b, "lolin32") || strings.Contains(b, "node32s") ||
+		strings.Contains(b, "tinypico") || strings.Contains(b, "firebeetle32") || strings.Contains(b, "ttgo"):
+		return okResult("esp32")
+	case strings.Contains(b, "pico2") || strings.Contains(b, "rp2350"):
+		return okResult("pico2")
+	case strings.Contains(b, "picow") || strings.Contains(b, "pico_w"):
+		return okResult("picow")
+	case strings.Contains(b, "pico") || strings.Contains(b, "rp2040"):
+		return okResult("pico")
+	case strings.Contains(b, "blackpill") || strings.Contains(b, "f411"):
+		return okResult("blackpill")
+	case strings.Contains(b, "bluepill") || strings.Contains(b, "f103"):
+		return okResult("bluepill")
+	case strings.Contains(b, "microbit") || strings.Contains(b, "nrf52833"):
+		return okResult("microbit")
+	case strings.Contains(b, "attiny85") || strings.Contains(b, "digispark"):
+		return okResult("attiny85")
+	case strings.Contains(b, "mega") || strings.Contains(b, "atmega2560"):
+		return okResult("mega")
+	case strings.Contains(b, "nano"):
+		return okResult("nano")
+	case b == "uno" || strings.Contains(b, "atmega328") || strings.Contains(b, "diecimila") || strings.Contains(b, "duemilanove"):
+		return okResult("uno")
+	default:
+		return unsupported("Unknown MCU", fmt.Sprintf("PlatformIO board %q has no matching Lioslab simulator target yet", raw))
+	}
+}
+
 type embeddedCatalog struct {
 	Boards []*BoardDef `json:"boards"`
 	Parts  []PartSpec  `json:"parts"`
@@ -226,71 +403,9 @@ func BoardByID(id string) *BoardDef {
 
 // MapPlatformIOBoard maps a platformio.ini `board = ...` identifier to the exact Lioslab (or custom) board ID.
 func MapPlatformIOBoard(pioBoard string) string {
-	b := strings.ToLower(strings.TrimSpace(pioBoard))
-	// Exact custom or built-in board ID match takes precedence
-	for _, bd := range BoardCatalog() {
-		if strings.EqualFold(bd.ID, b) {
-			return bd.ID
-		}
+	compat := ResolvePlatformIOBoard(pioBoard)
+	if compat.DefaultBoardID != "" {
+		return compat.DefaultBoardID
 	}
-	switch {
-	case strings.Contains(b, "badger"):
-		return "badger2350"
-	case strings.Contains(b, "unicorn"):
-		return "galactic-unicorn"
-	case strings.Contains(b, "cardputer"):
-		return "m5stack-cardputer"
-	case strings.Contains(b, "m5stack"):
-		return "m5stack-core"
-	case strings.Contains(b, "xiao") && strings.Contains(b, "sense"):
-		return "xiao-esp32s3-sense"
-	case strings.Contains(b, "xiao") && strings.Contains(b, "s3"):
-		return "xiao-esp32s3"
-	case strings.Contains(b, "xiao") && strings.Contains(b, "c6"):
-		return "xiao-esp32c6"
-	case strings.Contains(b, "xiao") && strings.Contains(b, "c3"):
-		return "xiao-esp32c3"
-	case strings.Contains(b, "xiao") && strings.Contains(b, "rp2040"):
-		return "xiao-rp2040"
-	case strings.Contains(b, "esp32cam"):
-		return "esp32cam"
-	case strings.Contains(b, "cyd"):
-		return "esp32cyd"
-	case strings.Contains(b, "nano_esp32") || strings.Contains(b, "nano-esp32"):
-		return "nano-esp32"
-	case strings.Contains(b, "esp32-p4") || strings.Contains(b, "esp32p4"):
-		return "esp32p4"
-	case strings.Contains(b, "esp32-h2") || strings.Contains(b, "esp32h2"):
-		return "esp32h2"
-	case strings.Contains(b, "esp32-c6") || strings.Contains(b, "esp32c6"):
-		return "esp32c6"
-	case strings.Contains(b, "esp32-s3") || strings.Contains(b, "esp32s3"):
-		return "esp32s3"
-	case strings.Contains(b, "supermini"):
-		return "esp32c3supermini"
-	case strings.Contains(b, "esp32-c3") || strings.Contains(b, "esp32c3"):
-		return "esp32c3"
-	case strings.Contains(b, "esp32"):
-		return "esp32"
-	case strings.Contains(b, "pico2") || strings.Contains(b, "rp2350"):
-		return "pico2"
-	case strings.Contains(b, "picow"):
-		return "picow"
-	case strings.Contains(b, "pico") || strings.Contains(b, "rp2040"):
-		return "pico"
-	case strings.Contains(b, "blackpill"):
-		return "blackpill"
-	case strings.Contains(b, "bluepill") || strings.Contains(b, "stm32"):
-		return "bluepill"
-	case strings.Contains(b, "microbit") || strings.Contains(b, "nrf52"):
-		return "microbit"
-	case strings.Contains(b, "attiny85"):
-		return "attiny85"
-	case strings.Contains(b, "mega"):
-		return "mega"
-	case strings.Contains(b, "nano"):
-		return "nano"
-	default:
-		return "uno"
-	}
+	return "uno"
 }

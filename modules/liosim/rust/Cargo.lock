@@ -187,7 +187,7 @@ dependencies = [
 [[package]]
 name = "cpu-armv6m"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "lio-core",
 ]
@@ -195,7 +195,7 @@ dependencies = [
 [[package]]
 name = "cpu-armv7m"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "lio-core",
 ]
@@ -203,12 +203,12 @@ dependencies = [
 [[package]]
 name = "cpu-avr"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 
 [[package]]
 name = "cpu-rv32"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "lio-core",
 ]
@@ -216,7 +216,7 @@ dependencies = [
 [[package]]
 name = "cpu-xtensa"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "lio-core",
 ]
@@ -395,7 +395,7 @@ dependencies = [
 [[package]]
 name = "lio-core"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 
 [[package]]
 name = "liosim_native"
@@ -677,7 +677,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "soc-avr"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "cpu-avr",
  "lio-core",
@@ -686,7 +686,7 @@ dependencies = [
 [[package]]
 name = "soc-esp"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "cpu-rv32",
  "cpu-xtensa",
@@ -696,7 +696,7 @@ dependencies = [
 [[package]]
 name = "soc-nrf52"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "cpu-armv7m",
  "lio-core",
@@ -705,7 +705,7 @@ dependencies = [
 [[package]]
 name = "soc-rp2040"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "cpu-armv6m",
  "cpu-armv7m",
@@ -715,7 +715,7 @@ dependencies = [
 [[package]]
 name = "soc-stm32f1"
 version = "0.1.0"
-source = "git+https://github.com/liostech/lioslab?rev=e436f8ff0e869089a5c80c125ab9c7d72f66fce2#e436f8ff0e869089a5c80c125ab9c7d72f66fce2"
+source = "git+https://github.com/liostech/lioslab?rev=2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af#2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af"
 dependencies = [
  "cpu-armv7m",
  "lio-core",

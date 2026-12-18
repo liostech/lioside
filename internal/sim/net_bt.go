@@ -50,6 +50,9 @@ type NetStatus struct {
 	HostLANIP      string
 	TxPackets      uint64
 	RxPackets      uint64
+	EspNowTx       uint64
+	EspNowRx       uint64
+	EspNowEcho     bool
 	LastHTTPStatus string
 	LastHTTPBody   string
 	Forwards       []PortForwardStatus
@@ -140,23 +143,26 @@ var (
 // VirtualNet emulates the Ethernet/IPv4/DHCP/ARP/ICMP/DNS/UDP/TCP network behind Lioslab's air.rs radio,
 // with WPA2 4-way handshake and multi-port LAN TCP port forwarding (Host -> Simulated Board).
 type VirtualNet struct {
-	mu       sync.Mutex
-	settings WifiSettings
-	staUp    bool
-	apUp     bool
-	guestMAC [6]byte
-	guestIP  [4]byte
-	hasIP    bool
-	txCount  uint64
-	rxCount  uint64
-	rxQueue  []netFrame
-	log      []string
-	nextISN  uint32
-	flows    map[tcpFlowKey]*tcpFlow
-	dnsMap   map[[4]byte]string
-	nextDNS  byte
-	lastHTTP string
-	lastBody string
+	mu         sync.Mutex
+	settings   WifiSettings
+	staUp      bool
+	apUp       bool
+	guestMAC   [6]byte
+	guestIP    [4]byte
+	hasIP      bool
+	txCount    uint64
+	rxCount    uint64
+	espNowTx   uint64
+	espNowRx   uint64
+	espNowEcho bool
+	rxQueue    []netFrame
+	log        []string
+	nextISN    uint32
+	flows      map[tcpFlowKey]*tcpFlow
+	dnsMap     map[[4]byte]string
+	nextDNS    byte
+	lastHTTP   string
+	lastBody   string
 
 	// WPA2 4-way handshake state (STA authenticator & AP supplicant)
 	wpaAuth *WPAAuthenticator
@@ -222,6 +228,8 @@ func (n *VirtualNet) Reset() {
 	n.wpaSupp = nil
 	n.txCount = 0
 	n.rxCount = 0
+	n.espNowTx = 0
+	n.espNowRx = 0
 	n.lastHTTP = ""
 	n.lastBody = ""
 	n.log = nil
@@ -475,6 +483,9 @@ func (n *VirtualNet) Status() NetStatus {
 		HostLANIP:      HostLANIP(),
 		TxPackets:      n.txCount,
 		RxPackets:      n.rxCount,
+		EspNowTx:       n.espNowTx,
+		EspNowRx:       n.espNowRx,
+		EspNowEcho:     n.espNowEcho,
 		LastHTTPStatus: n.lastHTTP,
 		LastHTTPBody:   n.lastBody,
 		Forwards:       fwds,
@@ -574,10 +585,113 @@ func (n *VirtualNet) HandleNet(op, port uint32, data []byte) []byte {
 			n.handleIPv4Locked(port, payload)
 		case 0x888E: // EAPOL (WPA2 4-way handshake)
 			n.handleEAPOLLocked(port, payload)
+		case 0x88FA: // ESP-NOW connectionless 802.11 Vendor-Specific Action frame
+			if port == NetPortEspNow {
+				n.handleEspNowTXLocked(data)
+			}
 		}
 		return nil
 	}
 	return nil
+}
+
+// VirtualEspNowPeerMAC is the virtual peer MAC used when injecting or echoing ESP-NOW frames from the IDE.
+var VirtualEspNowPeerMAC = [6]byte{0x02, 0x4c, 0x49, 0x4f, 0x00, 0xe0}
+
+// BuildEspNowActionBody wraps a user payload (<=250 bytes) into an IEEE 802.11 Espressif ESP-NOW v1 Action body.
+func BuildEspNowActionBody(payload []byte) []byte {
+	if len(payload) > 250 {
+		payload = payload[:250]
+	}
+	out := make([]byte, 15+len(payload))
+	out[0] = 0x7F // Category: Vendor-Specific Action
+	out[1], out[2], out[3] = 0x18, 0xFE, 0x34
+	out[4], out[5], out[6], out[7] = 0x12, 0x34, 0x56, 0x78
+	out[8] = 0xDD // Vendor-Specific Content IE
+	out[9] = byte(5 + len(payload))
+	out[10], out[11], out[12] = 0x18, 0xFE, 0x34
+	out[13] = 0x04 // Type: ESP-NOW
+	out[14] = 0x01 // Version: 1
+	copy(out[15:], payload)
+	return out
+}
+
+// ParseEspNowPayload extracts the user payload bytes from an IEEE 802.11 ESP-NOW Action frame body.
+func ParseEspNowPayload(actionBody []byte) []byte {
+	if len(actionBody) >= 15 && actionBody[0] == 0x7F && actionBody[8] == 0xDD {
+		ieLen := int(actionBody[9])
+		if ieLen >= 5 && 10+ieLen <= len(actionBody) {
+			return actionBody[15 : 10+ieLen]
+		}
+	}
+	return actionBody
+}
+
+// SetEspNowEcho enables or disables automatic virtual peer echo on outbound ESP-NOW frames.
+func (n *VirtualNet) SetEspNowEcho(enabled bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.espNowEcho = enabled
+	n.logfLocked("ESP-NOW virtual echo peer %s", map[bool]string{true: "enabled", false: "disabled"}[enabled])
+}
+
+// SendEspNow injects a connectionless ESP-NOW packet directly into the simulated board's Wi-Fi MAC RX queue.
+func (n *VirtualNet) SendEspNow(fromMAC, toMAC [6]byte, payload []byte) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	action := BuildEspNowActionBody(payload)
+	if toMAC == ([6]byte{}) {
+		if n.guestMAC != ([6]byte{}) {
+			toMAC = n.guestMAC
+		} else {
+			toMAC = [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+		}
+	}
+	env := make([]byte, 14+len(action))
+	copy(env[0:6], toMAC[:])
+	copy(env[6:12], fromMAC[:])
+	env[12], env[13] = 0x88, 0xFA
+	copy(env[14:], action)
+	n.enqueueLocked(NetPortEspNow, env)
+	n.espNowRx++
+	n.logfLocked("ESP-NOW RX <- %02x:%02x:%02x:%02x:%02x:%02x (%dB): %s",
+		fromMAC[0], fromMAC[1], fromMAC[2], fromMAC[3], fromMAC[4], fromMAC[5], len(payload), previewPrintable(payload, 32))
+}
+
+func (n *VirtualNet) handleEspNowTXLocked(frame []byte) {
+	var dst, src [6]byte
+	copy(dst[:], frame[0:6])
+	copy(src[:], frame[6:12])
+	action := frame[14:]
+	payload := ParseEspNowPayload(action)
+	n.espNowTx++
+	n.logfLocked("ESP-NOW TX -> %02x:%02x:%02x:%02x:%02x:%02x (%dB): %s",
+		dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], len(payload), previewPrintable(payload, 32))
+	if n.espNowEcho {
+		replyAction := BuildEspNowActionBody(payload)
+		env := make([]byte, 14+len(replyAction))
+		copy(env[0:6], src[:])
+		copy(env[6:12], VirtualEspNowPeerMAC[:])
+		env[12], env[13] = 0x88, 0xFA
+		copy(env[14:], replyAction)
+		n.enqueueLocked(NetPortEspNow, env)
+		n.espNowRx++
+	}
+}
+
+func previewPrintable(b []byte, limit int) string {
+	if len(b) > limit {
+		b = b[:limit]
+	}
+	var sb strings.Builder
+	for _, c := range b {
+		if c >= 32 && c < 127 {
+			sb.WriteByte(c)
+		} else {
+			sb.WriteByte('.')
+		}
+	}
+	return sb.String()
 }
 
 func (n *VirtualNet) sendEAPOLLocked(port uint32, dstMAC, srcMAC [6]byte, eapol []byte) {

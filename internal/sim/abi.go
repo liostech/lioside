@@ -82,8 +82,9 @@ const (
 	NetOpLink uint32 = 2
 	NetOpName uint32 = 3
 
-	NetPortSTA uint32 = 0
-	NetPortAP  uint32 = 1
+	NetPortSTA    uint32 = 0
+	NetPortAP     uint32 = 1
+	NetPortEspNow uint32 = 3
 
 	BtOpSend  uint32 = 0
 	BtOpRecv  uint32 = 1
@@ -295,8 +296,8 @@ func (e *Engine) pollNativeNetBTLocked() {
 			}
 			e.hooks.OnNet(op, port, e.nativePktBuf[:n])
 		}
-		// 2. Push pending inbound frames from Go VirtualNet -> MCU (both STA & AP ports)
-		for _, port := range []uint32{NetPortSTA, NetPortAP} {
+		// 2. Push pending inbound frames from Go VirtualNet -> MCU (STA, AP & ESP-NOW ports)
+		for _, port := range []uint32{NetPortSTA, NetPortAP, NetPortEspNow} {
 			for i := 0; i < 32; i++ {
 				frame := e.hooks.OnNet(NetOpRecv, port, nil)
 				if len(frame) == 0 {
@@ -514,7 +515,7 @@ func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks Engi
 				e.hooks.OnNet(op, port, raw)
 			}
 			return 0
-		case NetOpRecv, NetOpName:
+		case NetOpName:
 			if length == 0 {
 				return 0
 			}
@@ -527,6 +528,24 @@ func NewEngine(ctx context.Context, wasmBytes []byte, variant uint32, hooks Engi
 			}
 			if m.Memory().Write(ptr, resp) {
 				return uint32(len(resp))
+			}
+			return 0
+		case NetOpRecv:
+			if length == 0 {
+				return 0
+			}
+			for _, recvPort := range []uint32{NetPortSTA, NetPortAP, NetPortEspNow} {
+				resp := e.hooks.OnNet(NetOpRecv, recvPort, nil)
+				if len(resp) == 0 {
+					continue
+				}
+				if uint32(len(resp)) > length {
+					resp = resp[:length]
+				}
+				if m.Memory().Write(ptr, resp) {
+					return uint32(len(resp)) | (recvPort << 16)
+				}
+				return 0
 			}
 			return 0
 		}

@@ -587,12 +587,10 @@ const NATIVE_HOST: Host = Host {
                     return 0;
                 }
                 let q = &mut *addr_of_mut!(NET_RX_QUEUE);
-                if let Some(pos) = q.iter().position(|p| p.port == port) {
-                    if let Some(pkt) = q.remove(pos) {
-                        let n = pkt.data.len().min(len as usize);
-                        core::ptr::copy_nonoverlapping(pkt.data.as_ptr(), buf, n);
-                        return n as u32;
-                    }
+                if let Some(pkt) = q.pop_front() {
+                    let n = pkt.data.len().min(len as usize);
+                    core::ptr::copy_nonoverlapping(pkt.data.as_ptr(), buf, n);
+                    return (n as u32) | (pkt.port << 16);
                 }
                 0
             }

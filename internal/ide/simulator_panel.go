@@ -68,25 +68,27 @@ type SimState struct {
 	InspectorTab     int  // kept for backwards state compatibility
 
 	// Virtual Wi-Fi, Bluetooth, Audio, Camera & SD Card popover form state
-	WifiSSID        string
-	WifiPassword    string
-	WifiAPPassword  string
-	WifiBridgeHost  bool
-	NetHTTPMethod   string
-	NetHTTPPath     string
-	NetHTTPPort     string
-	NetHTTPBody     string
-	NetUDPPort      string
-	NetUDPPayload   string
-	NetFwdHostPort  string
-	NetFwdBoardPort string
-	NetFwdLANExpose bool
-	BTWritePayload  string
-	AudioMicFreq    string
-	AudioVol        float64
-	CamPatternShift int
-	camPreviewBmp   *ui.Bitmap
-	camPreviewSrc   *image.RGBA
+	WifiSSID         string
+	WifiPassword     string
+	WifiAPPassword   string
+	WifiBridgeHost   bool
+	NetHTTPMethod    string
+	NetHTTPPath      string
+	NetHTTPPort      string
+	NetHTTPBody      string
+	NetUDPPort       string
+	NetUDPPayload    string
+	NetEspNowPayload string
+	NetEspNowEcho    bool
+	NetFwdHostPort   string
+	NetFwdBoardPort  string
+	NetFwdLANExpose  bool
+	BTWritePayload   string
+	AudioMicFreq     string
+	AudioVol         float64
+	CamPatternShift  int
+	camPreviewBmp    *ui.Bitmap
+	camPreviewSrc    *image.RGBA
 
 	// Layout & 2D Viewport Zoom/Pan state
 	Layout     int     // SimLayoutDock, SimLayoutSide, SimLayoutFull
@@ -300,6 +302,24 @@ func (s *SimState) releaseGPUResources() {
 	s.tftBmp = nil
 }
 
+// activeProjectPIOBoard returns the `board = ...` value of the active PlatformIO environment, if any.
+func (a *App) activeProjectPIOBoard() string {
+	if a.Config == nil {
+		return ""
+	}
+	for _, e := range a.Config.Envs {
+		if e.Name == a.ActiveEnv && strings.TrimSpace(e.Board) != "" {
+			return strings.TrimSpace(e.Board)
+		}
+	}
+	return ""
+}
+
+// simBoardCompat returns the Lioslab simulator board compatibility set for the active PlatformIO env.
+func (a *App) simBoardCompat() sim.BoardCompatibility {
+	return sim.ResolvePlatformIOBoard(a.activeProjectPIOBoard())
+}
+
 // SyncSimDiagramForWorkspace loads <project>/lioslab.json or auto-selects the matching Lioslab board from platformio.ini.
 func (a *App) SyncSimDiagramForWorkspace() {
 	if a.Sim == nil {
@@ -308,16 +328,20 @@ func (a *App) SyncSimDiagramForWorkspace() {
 	a.StopSimulation()
 	a.resetSimTransientState()
 	sim.LoadCustomBoards(a.ProjectDir)
-	fallback := "uno"
-	if a.Config != nil {
-		for _, e := range a.Config.Envs {
-			if e.Name == a.ActiveEnv && e.Board != "" {
-				fallback = sim.MapPlatformIOBoard(e.Board)
-				break
-			}
-		}
+	compat := a.simBoardCompat()
+	fallback := compat.DefaultBoardID
+	if fallback == "" {
+		fallback = "uno"
 	}
 	d := sim.LoadDiagram(a.ProjectDir, fallback)
+	// Enforce MCU compatibility when active PlatformIO env specifies a supported board
+	if compat.PlatformIOBoard != "" && compat.Supported && compat.DefaultBoardID != "" {
+		curBoard := sim.BoardByID(d.Board)
+		targetBoard := sim.BoardByID(compat.DefaultBoardID)
+		if !curBoard.SameMCU(targetBoard) {
+			d.Board = targetBoard.ID
+		}
+	}
 	a.Sim.Bench = sim.NewBench(d)
 	a.Sim.Bench.OnUARTByte = a.handleSimUARTByte
 	if len(d.Parts) > 0 {
@@ -325,7 +349,11 @@ func (a *App) SyncSimDiagramForWorkspace() {
 	} else {
 		a.Sim.SelectedPart = ""
 	}
-	a.Sim.Status = "Ready · " + a.Sim.Bench.Board.SummaryLabel()
+	if compat.PlatformIOBoard != "" && !compat.Supported {
+		a.Sim.Status = "No Sim Support · " + compat.ChipLabel
+	} else {
+		a.Sim.Status = "Ready · " + a.Sim.Bench.Board.SummaryLabel()
+	}
 }
 
 // OpenSimulator makes the 2D Simulator Workbench visible in its current layout (Dock, Split, or Full).
@@ -494,10 +522,22 @@ func (a *App) ToggleSimulate() {
 }
 
 // SwitchSimBoard changes the simulated board on the 2D workbench and saves lioslab.json.
+// When the active PlatformIO environment specifies a supported MCU, switching is restricted to
+// boards that share that exact MCU silicon so firmware binaries remain 100% compatible.
 func (a *App) SwitchSimBoard(boardID string) {
+	b := sim.BoardByID(boardID)
+	compat := a.simBoardCompat()
+	if compat.PlatformIOBoard != "" && compat.Supported && compat.DefaultBoardID != "" {
+		ref := sim.BoardByID(compat.DefaultBoardID)
+		if !b.SameMCU(ref) {
+			a.queueToast("Incompatible Board",
+				fmt.Sprintf("%s (%s) does not match active env board %q (%s).", b.Name, strings.ToUpper(b.Chip), compat.PlatformIOBoard, compat.ChipLabel),
+				true)
+			return
+		}
+	}
 	a.StopSimulation()
 	a.resetSimTransientState()
-	b := sim.BoardByID(boardID)
 	d := a.Sim.Bench.Diagram
 	if d == nil {
 		d = sim.DefaultDiagram(b.ID)
@@ -591,6 +631,12 @@ func (a *App) StartSimulation() {
 		a.StopSimulation()
 	}
 
+	if compat := a.simBoardCompat(); compat.PlatformIOBoard != "" && !compat.Supported {
+		a.Sim.Status = "Unsupported board · " + compat.ChipLabel
+		a.queueToast("Simulator Unsupported", compat.Reason, true)
+		return
+	}
+
 	board := a.Sim.Bench.Board
 	if board == nil {
 		board = sim.BoardByID("uno")
@@ -619,11 +665,12 @@ func (a *App) StartSimulation() {
 			}
 		}
 
-		// Auto-match ESP32 board chip ID from firmware.bin header so mismatched lioslab.json never prints "invalid header"!
+		// Auto-match ESP32 board chip ID from firmware.bin header ONLY when the selected board has a different MCU
+		// (preserving same-MCU variant boards such as esp32cyd, esp32cam, m5stack-cardputer, xiao-esp32s3-sense!).
 		if fwErr == nil && fwPath != "" {
-			if detectedID := sim.DetectFirmwareBoardID(fwPath); detectedID != "" && detectedID != board.ID {
+			if detectedID := sim.DetectFirmwareBoardID(fwPath); detectedID != "" {
 				matched := sim.BoardByID(detectedID)
-				if matched != nil && matched.ID == detectedID {
+				if matched != nil && matched.ID == detectedID && !board.SameMCU(matched) {
 					prevName := board.Name
 					board = matched
 					a.updateUI(func() {
@@ -1628,6 +1675,31 @@ func (a *App) renderSimNetPopover(c *ui.Context, b *sim.Bench) {
 							}
 						})
 
+						// ESP-NOW Peer Simulator (802.11 Action Frame TX/RX without AP association)
+						ui.Column(c).FillWidth().Padding(6, 8).Gap(5).Radius(5).Background(Colors.Surface).Border(1, Colors.BorderSub).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, "ESP-NOW PEER").FontSize(9.5).FontWeight(600).TextColor(Colors.TextDim).Grow(1)
+								ui.Text(c, fmt.Sprintf("TX %d · RX %d", st.EspNowTx, st.EspNowRx)).Font("monospace").FontSize(9.5).TextColor(Colors.TextMuted).NoWrap()
+							})
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, "Echo TX back as peer 02:4c:49:4f:00:e0").FontSize(10).TextColor(Colors.TextMuted).Grow(1)
+								a.Sim.NetEspNowEcho = st.EspNowEcho
+								if ui.Switch(c, &a.Sim.NetEspNowEcho).Changed() {
+									b.Net.SetEspNowEcho(a.Sim.NetEspNowEcho)
+								}
+							})
+							ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+								ui.TextInput(c, &a.Sim.NetEspNowPayload).Placeholder("ESP-NOW payload…").Grow(1)
+								if zedGhostBtn(c, icSend, "Inject", false).Tooltip("Inject ESP-NOW packet into board (works without Wi-Fi AP)").Clicked() {
+									payload := []byte(a.Sim.NetEspNowPayload)
+									if len(payload) == 0 {
+										payload = []byte("ping")
+									}
+									b.Net.SendEspNow(sim.VirtualEspNowPeerMAC, [6]byte{}, payload)
+								}
+							})
+						})
+
 						// Compact Network Event Log
 						if len(st.Log) > 0 {
 							ui.Scroll(c).FillWidth().MaxHeight(96).Padding(4, 6).Radius(4).Background(Colors.EditorBg).Border(1, Colors.BorderSub).Children(func() {
@@ -2152,19 +2224,33 @@ func (a *App) pickSimSDFolder(b *sim.Bench) {
 	}()
 }
 
-// renderSimBoardPicker renders a fixed-height searchable dropdown for all 30 official Lioslab boards.
+// renderSimBoardPicker renders a fixed-height searchable dropdown filtered strictly to
+// simulator boards compatible with the active PlatformIO environment's MCU (or all boards when no project is open).
 func (a *App) renderSimBoardPicker(c *ui.Context, b *sim.Bench) {
+	compat := a.simBoardCompat()
+	tip := "Switch Simulated Board"
+	if compat.PlatformIOBoard != "" {
+		if compat.Supported {
+			tip = fmt.Sprintf("Compatible %s boards for %s (%d available)", compat.ChipLabel, compat.PlatformIOBoard, len(compat.Boards))
+		} else {
+			tip = compat.Reason
+		}
+	}
 	trigger := ui.ButtonBase(c).
 		Height(24).Padding(0, 6).Gap(5).Radius(4).
 		AlignItems(ui.Center).Cursor(ui.CursorPointer).
 		Label("Change Simulated Board").
-		Tooltip("Search & Switch Simulated Board (30 Lioslab boards)")
+		Tooltip(tip)
 	if trigger.Hovered() || a.Sim.BoardPickerOpen {
 		trigger.Background(Colors.SurfaceHov)
 	}
 	trigger.Children(func() {
 		ui.Icon(c, icCpu).FontSize(12).TextColor(Colors.TextMuted)
-		ui.Text(c, b.Board.Name).FontSize(11.5).TextColor(Colors.Text).NoWrap()
+		lbl := b.Board.Name
+		if compat.PlatformIOBoard != "" && !compat.Supported {
+			lbl = compat.PlatformIOBoard + " (No Sim)"
+		}
+		ui.Text(c, lbl).FontSize(11.5).TextColor(Colors.Text).NoWrap()
 		ui.Icon(c, icChevronDown).FontSize(10).TextColor(Colors.TextDim)
 	})
 	if trigger.Clicked() {
@@ -2178,8 +2264,8 @@ func (a *App) renderSimBoardPicker(c *ui.Context, b *sim.Bench) {
 
 	ui.PopoverBase(c, trigger, &a.Sim.BoardPickerOpen, func(panel ui.Element) {
 		panel.
-			Width(296).
-			Height(316).
+			Width(310).
+			Height(328).
 			Padding(8).
 			Gap(6).
 			Radius(8).
@@ -2188,19 +2274,49 @@ func (a *App) renderSimBoardPicker(c *ui.Context, b *sim.Bench) {
 			Shadow(0, 10, 28, 0, ui.RGBA(0, 0, 0, 0.52)).
 			Clip().
 			Children(func() {
-				boards := sim.BoardCatalog()
+				// Compatibility banner when an active PlatformIO board restricts MCU target
+				if compat.PlatformIOBoard != "" {
+					if compat.Supported {
+						ui.Row(c).FillWidth().Padding(4, 7).Radius(4).Background(Colors.Dock).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Box(c).Grow(1).MinWidth(0).Clip().Children(func() {
+								ui.Text(c, fmt.Sprintf("Compatible with %s", compat.PlatformIOBoard)).
+									FontSize(10.5).TextColor(Colors.TextMuted).NoWrap().Ellipsis("…")
+							})
+							ui.Box(c).Padding(1, 5).Radius(3).Background(Colors.Selected).Shrink(0).Children(func() {
+								ui.Text(c, compat.ChipLabel).Font("monospace").FontSize(9.5).TextColor(Colors.Accent).NoWrap()
+							})
+						})
+					} else {
+						ui.Column(c).FillWidth().Padding(8, 9).Radius(5).Background(Colors.DangerBg).Border(1, Colors.Danger).Gap(4).Shrink(0).Children(func() {
+							ui.Text(c, "Board Not Supported in Simulator").FontSize(11).FontWeight(600).TextColor(Colors.Danger)
+							ui.Text(c, compat.Reason).FontSize(10.5).TextColor(Colors.TextMuted)
+							ui.Text(c, "Switch active env in platformio.ini to a supported MCU (ESP32, C3, S3, C6, H2, P4, Uno/Nano/Mega/ATtiny85, Pico/Pico2, STM32F103/F411, micro:bit).").
+								FontSize(10).TextColor(Colors.TextDim)
+						})
+						return
+					}
+				}
+
+				boards := compat.Boards
+				if len(boards) == 0 {
+					boards = sim.BoardCatalog()
+				}
 				q := strings.ToLower(strings.TrimSpace(a.Sim.BoardSearch))
 				filtered := make([]*sim.BoardDef, 0, len(boards))
 				for _, bd := range boards {
-					if q == "" || strings.Contains(strings.ToLower(bd.Name+" "+bd.ID+" "+bd.Family), q) {
+					if q == "" || strings.Contains(strings.ToLower(bd.Name+" "+bd.ID+" "+bd.Family+" "+bd.Chip), q) {
 						filtered = append(filtered, bd)
 					}
 				}
 
 				// Search bar row
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ph := "Search boards (esp32, uno, pico, stm32…)"
+					if compat.PlatformIOBoard != "" {
+						ph = fmt.Sprintf("Filter %s compatible boards…", compat.ChipLabel)
+					}
 					inp := ui.TextInput(c, &a.Sim.BoardSearch).
-						Placeholder("Search boards (esp32, uno, pico, stm32…)").
+						Placeholder(ph).
 						Grow(1).MinWidth(0)
 					if a.Sim.focusBoardPicker {
 						inp.AutoFocus()
@@ -2235,6 +2351,7 @@ func (a *App) renderSimBoardPicker(c *ui.Context, b *sim.Bench) {
 								Gap(6).
 								Radius(5).
 								AlignItems(ui.Center).
+								Justify(ui.Start).
 								Cursor(ui.CursorPointer)
 							fg := Colors.Text
 							if active {
@@ -2244,9 +2361,15 @@ func (a *App) renderSimBoardPicker(c *ui.Context, b *sim.Bench) {
 								row.Background(Colors.SurfaceHov)
 							}
 							row.Children(func() {
-								ui.Text(c, board.Name).FontSize(11.5).FontWeight(map[bool]int{true: 600, false: 400}[active]).TextColor(fg).Grow(1).NoWrap()
+								ui.Box(c).Grow(1).MinWidth(0).Clip().Children(func() {
+									ui.Text(c, board.Name).FontSize(11.5).FontWeight(map[bool]int{true: 600, false: 400}[active]).TextColor(fg).NoWrap().Ellipsis("…")
+								})
+								chipLbl := strings.ToUpper(board.Chip)
+								if chipLbl == "" {
+									chipLbl = strings.ToUpper(board.Family)
+								}
 								ui.Box(c).Padding(1, 5).Radius(3).Background(Colors.Dock).Shrink(0).Children(func() {
-									ui.Text(c, strings.ToUpper(board.Family)).Font("monospace").FontSize(9).TextColor(Colors.TextDim).NoWrap()
+									ui.Text(c, chipLbl).Font("monospace").FontSize(9).TextColor(Colors.TextDim).NoWrap()
 								})
 							})
 							if row.Clicked() {

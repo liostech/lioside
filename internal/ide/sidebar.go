@@ -11,6 +11,7 @@ import (
 
 	"github.com/liostech/lioside/internal/pio"
 	"github.com/liostech/lioside/internal/serial"
+	"github.com/liostech/lioside/internal/sim"
 	"github.com/liostech/lioside/pkg/ext"
 )
 
@@ -459,6 +460,9 @@ func (a *App) renderBoardsManager(c *ui.Context) {
 			row.Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 					ui.Text(c, board.Name).FontSize(12).FontWeight(500).TextColor(Colors.Text).Grow(1)
+					if sim.ResolvePlatformIOBoard(board.ID).Supported {
+						statusChip(c, "Sim", Colors.SuccessBg, Colors.Success)
+					}
 					actionLbl := "+ Add"
 					actionTip := "Add [env:" + board.ID + "] to platformio.ini"
 					if a.ProjectDir == "" {

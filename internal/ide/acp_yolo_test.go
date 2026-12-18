@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/liostech/lioside/internal/acp"
+	"github.com/liostech/lioside/internal/pio"
 	"github.com/liostech/lioside/internal/sim"
 )
 
@@ -283,5 +284,40 @@ func TestAgentAutoInjectsSimContextAndCompactsToolTitles(t *testing.T) {
 	got := compactToolTitle("File ../../../.gemini/antigravity-cli/mcp/lioside/sim_apply_circuit.json", "read")
 	if got != "MCP: sim_apply_circuit" {
 		t.Fatalf("compactToolTitle got %q, want %q", got, "MCP: sim_apply_circuit")
+	}
+}
+
+func TestSimBoardSwitchRestrictedToActivePlatformIOMCU(t *testing.T) {
+	a := &App{
+		ProjectDir: t.TempDir(),
+		ActiveEnv:  "esp32-s3-devkitc-1",
+		Config: &pio.ProjectConfig{
+			Envs: []pio.EnvConfig{
+				{Name: "esp32-s3-devkitc-1", Board: "esp32-s3-devkitc-1"},
+			},
+		},
+		Sim: newSimState(),
+	}
+	a.SyncSimDiagramForWorkspace()
+	if a.Sim.Bench.Board.ID != "esp32s3" {
+		t.Fatalf("expected initial board esp32s3, got %s", a.Sim.Bench.Board.ID)
+	}
+
+	// Switching to another ESP32-S3 board (m5stack-cardputer) must succeed
+	a.SwitchSimBoard("m5stack-cardputer")
+	if a.Sim.Bench.Board.ID != "m5stack-cardputer" {
+		t.Fatalf("expected switch to compatible m5stack-cardputer, got %s", a.Sim.Bench.Board.ID)
+	}
+
+	// Switching to an incompatible MCU (uno or classic esp32) must be rejected
+	a.SwitchSimBoard("uno")
+	if a.Sim.Bench.Board.ID != "m5stack-cardputer" {
+		t.Fatalf("expected incompatible uno switch to be rejected, got %s", a.Sim.Bench.Board.ID)
+	}
+	if _, err := a.executeEmbeddedTool(context.Background(), "sim_control", map[string]any{
+		"action": "switch_board",
+		"board":  "esp32",
+	}); err == nil {
+		t.Fatalf("expected MCP switch_board to incompatible classic esp32 to return error")
 	}
 }

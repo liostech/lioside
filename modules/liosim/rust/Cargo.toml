@@ -10,12 +10,12 @@ crate-type = ["cdylib"]
 
 [dependencies]
 cpal = "0.15"
-lio-core = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
-soc-avr = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
-soc-esp = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
-soc-rp2040 = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
-soc-stm32f1 = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
-soc-nrf52 = { git = "https://github.com/liostech/lioslab", rev = "e436f8ff0e869089a5c80c125ab9c7d72f66fce2" }
+lio-core = { git = "https://github.com/liostech/lioslab", rev = "2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af" }
+soc-avr = { git = "https://github.com/liostech/lioslab", rev = "2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af" }
+soc-esp = { git = "https://github.com/liostech/lioslab", rev = "2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af" }
+soc-rp2040 = { git = "https://github.com/liostech/lioslab", rev = "2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af" }
+soc-stm32f1 = { git = "https://github.com/liostech/lioslab", rev = "2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af" }
+soc-nrf52 = { git = "https://github.com/liostech/lioslab", rev = "2bcbb2144aa63f4e612b0ba5af2cf4c99f7006af" }
 
 [profile.release]
 opt-level = 3

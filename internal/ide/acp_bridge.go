@@ -913,8 +913,23 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 		case "switch_board":
 			boardID := strArg("board")
 			var boardName string
+			var switchErr error
 			a.updateUISync(ctx, func() {
 				a.OpenSimulator()
+				compat := a.simBoardCompat()
+				if compat.PlatformIOBoard != "" && compat.Supported && compat.DefaultBoardID != "" {
+					target := sim.BoardByID(boardID)
+					ref := sim.BoardByID(compat.DefaultBoardID)
+					if !target.SameMCU(ref) {
+						var allowed []string
+						for _, cb := range compat.Boards {
+							allowed = append(allowed, cb.ID)
+						}
+						switchErr = fmt.Errorf("board %q (%s) is incompatible with active platformio.ini board %q (%s); compatible simulator boards: %s",
+							target.ID, strings.ToUpper(target.Chip), compat.PlatformIOBoard, compat.ChipLabel, strings.Join(allowed, ", "))
+						return
+					}
+				}
 				a.SwitchSimBoard(boardID)
 				if a.Sim.Bench.Board != nil {
 					boardName = a.Sim.Bench.Board.Name
@@ -922,6 +937,9 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 				a.syncOpenSimDiagramTab()
 				a.invalidateSimCanvas()
 			})
+			if switchErr != nil {
+				return "", switchErr
+			}
 			if boardName == "" {
 				boardName = sim.BoardByID(boardID).Name
 			}
@@ -1091,6 +1109,20 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 			}
 			if boardID != "" && !strings.EqualFold(a.Sim.Bench.Board.ID, boardID) {
 				sim.LoadCustomBoards(a.ProjectDir)
+				compat := a.simBoardCompat()
+				if compat.PlatformIOBoard != "" && compat.Supported && compat.DefaultBoardID != "" {
+					target := sim.BoardByID(boardID)
+					ref := sim.BoardByID(compat.DefaultBoardID)
+					if !target.SameMCU(ref) {
+						var allowed []string
+						for _, cb := range compat.Boards {
+							allowed = append(allowed, cb.ID)
+						}
+						applyErr = fmt.Errorf("board %q (%s) is incompatible with active platformio.ini board %q (%s); compatible simulator boards: %s",
+							target.ID, strings.ToUpper(target.Chip), compat.PlatformIOBoard, compat.ChipLabel, strings.Join(allowed, ", "))
+						return
+					}
+				}
 				a.SwitchSimBoard(boardID)
 			}
 			b := a.Sim.Bench
