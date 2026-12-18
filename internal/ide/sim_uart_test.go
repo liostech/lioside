@@ -85,19 +85,34 @@ func TestSimCanvas60FPSPaintOnlyAndStaticCache(t *testing.T) {
 		t.Fatalf("expected no animation frame requested while simulator is idle")
 	}
 
-	// When running, canvas + logic strip enter 60 FPS paint-only fast path (ZERO view rebuilds!) and reuse staticCanvas
+	// When running without any moving mechanical parts, no continuous 60 FPS GPU loop is wasted!
 	a.Sim.Running = true
 	a.Sim.setVirtualTimeUs(42_500)
 	tt.Frame()
-	if !tt.FramePending() {
-		t.Fatalf("expected 60 FPS paint-only frame pending while simulator is running")
+	if tt.FramePending() {
+		t.Fatalf("expected 0 continuous GPU animation frames when only static LEDs/pins are present")
 	}
+
+	// When a spinning motor is present, canvas enters zero-glyph 60 FPS paint-only fast path (ZERO view rebuilds!)
+	motor, ok := a.Sim.Bench.Diagram.AddPart("motor")
+	if !ok {
+		t.Fatalf("failed to add motor part")
+	}
+	motor.Speed = 1.0
+	tt.Frame()
+	if !tt.FramePending() {
+		t.Fatalf("expected 60 FPS paint-only frame pending while motor is spinning")
+	}
+	motorCanvas := a.Sim.staticCanvas
+	motorKey := a.Sim.staticCanvasKey
 	buildsBefore := viewBuilds
 	tt.Advance(100 * time.Millisecond)
 	if viewBuilds != buildsBefore {
-		t.Fatalf("expected 0 view rebuilds during 100ms of 60 FPS simulation paint-only frames, got %d", viewBuilds-buildsBefore)
+		t.Fatalf("expected 0 view rebuilds during 100ms of 60 FPS motor animation, got %d", viewBuilds-buildsBefore)
 	}
-	if a.Sim.staticCanvas != firstCanvas || a.Sim.staticCanvasKey != firstKey {
+	if a.Sim.staticCanvas != motorCanvas || a.Sim.staticCanvasKey != motorKey {
 		t.Fatalf("expected staticCanvas to be reused across 60 FPS frames without rebaking")
 	}
+	_ = firstCanvas
+	_ = firstKey
 }

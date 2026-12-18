@@ -527,6 +527,8 @@ func (a *App) launchSimLoop() {
 		ticker := time.NewTicker(16667 * time.Microsecond)
 		defer ticker.Stop()
 		snapCounter := 0
+		var lastVisHash uint64
+		var lastSampleCount int
 		for {
 			select {
 			case <-ctx.Done():
@@ -616,9 +618,20 @@ func (a *App) launchSimLoop() {
 					regs = sim.ReadRegisters(ctx, eng, a.Sim.Bench.Board)
 				}
 				simVisible := a.Sim.Layout != SimLayoutDock || (a.ShowBottom && a.BottomTab == BottomSimulator)
+				visHash, spinning := a.Sim.Bench.VisualHash()
+				var sampleCount int
+				a.Sim.Bench.WithReadLock(func() {
+					sampleCount = len(a.Sim.Bench.Samples)
+				})
+				visChanged := visHash != lastVisHash || sampleCount != lastSampleCount
+				if visChanged {
+					lastVisHash = visHash
+					lastSampleCount = sampleCount
+				}
 				// Only wake the full IDE UI tree when non-canvas state changes:
 				// UART output (immediate, <=16.7ms latency), CPU registers (4 Hz when CPU tab open),
-				// or toolbar status clock (1 Hz when simulator visible). The 2D canvas itself repaints at 60 FPS!
+				// or toolbar status clock (1 Hz when simulator visible).
+				// When no motor is spinning, trigger a lightweight canvas repaint ONLY on visual/pin changes!
 				if uartChunk != "" || len(regs) > 0 || (simVisible && snapCounter%60 == 0) {
 					a.updateUI(func() {
 						if uartChunk != "" {
@@ -628,6 +641,8 @@ func (a *App) launchSimLoop() {
 							a.Sim.Registers = regs
 						}
 					})
+				} else if simVisible && visChanged && !spinning && a.Win != nil {
+					a.Win.Invalidate()
 				}
 			}
 		}
@@ -1501,6 +1516,8 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 						cp.Text(px-6*cs, py-14*cs, pp.Name, max(7, 8*z)*scale, ui.RGBA(230, 236, 244, 0.85))
 					}
 				}
+				// 1e. Static idle footer hint baked once (0 CoreText shaping during 60 FPS animation!)
+				cp.Text(10*scale, hPx-16*scale, "Drag parts · Drag background to pan · −/+ to zoom · Click 2 pins to wire · Click wire to recolor/delete", 9.5*scale, Colors.TextDim)
 			})
 			a.Sim.staticCanvasKey = staticKey
 		}
@@ -1814,23 +1831,20 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 			}
 		})
 
-		// 3. True 60 FPS GPU Paint-Only Fast Path (MyGo paintPart):
-		// Repaints ONLY this canvas & logic strip without rebuilding app.View(c) or touching Editor/Sidebar!
-		if a.Sim.Running || needsAnim {
+		// 3. Adaptive 60 FPS GPU Paint-Only Fast Path (MyGo paintPart):
+		// Only request continuous 60 FPS frames when a component is actively moving (motor/servo/stepper/pot/switch)!
+		// When only LEDs/pins/OLEDs are present, launchSimLoop calls Win.Invalidate() ONLY when VisualHash changes -> ~0% idle GPU!
+		if needsAnim {
 			p.AnimationFrameRate(60)
 		}
 
-		// 4. Subtle live 60 FPS virtual time HUD pill while running
-		if a.Sim.Running && r.W > 180 {
-			hudW := float32(128)
-			hudRect := ui.Rect{X: r.X + r.W - hudW - 10, Y: r.Y + 8, W: hudW, H: 20}
-			p.Fill(hudRect, ui.RGBA(18, 21, 27, 0.78), 5)
-			p.Stroke(hudRect, ui.RGBA(255, 255, 255, 0.08), 5, 1)
-			p.Fill(ui.Rect{X: hudRect.X + 7, Y: hudRect.Y + 7, W: 6, H: 6}, Colors.Success, 3)
-			p.Text(hudRect.X+18, hudRect.Y+4.5, fmt.Sprintf("%.1f ms · 60Hz", a.Sim.virtualTimeUs()/1000.0), 9.5, Colors.Text)
+		// 4. Subtle live indicator dot (pure GPU fill, zero CoreText glyphs so repaintParts never overflows!)
+		if a.Sim.Running && r.W > 60 {
+			p.Fill(ui.Rect{X: r.X + r.W - 18, Y: r.Y + 10, W: 8, H: 8}, ui.RGBA(152, 195, 121, 0.25), 4)
+			p.Fill(ui.Rect{X: r.X + r.W - 16, Y: r.Y + 12, W: 4, H: 4}, Colors.Success, 2)
 		}
 
-		// 5. Live routed rubber-band wire preview while wiring pin-to-pin!
+		// 5. Live routed rubber-band wire preview & contextual hover status (idle hint is baked into staticCanvas!)
 		if a.Sim.WiringFrom != "" {
 			if sp, sSide, ok := worldTerm(a.Sim.WiringFrom); ok && a.Sim.MouseInside {
 				previewPts := sim.RouteWire(sp, sSide, sim.Pt{X: a.Sim.MouseX, Y: a.Sim.MouseY}, "left", nil, nil)
@@ -1843,14 +1857,15 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				}
 				p.Fill(ui.Rect{X: sx(sp.X) - 5*z, Y: sy(sp.Y) - 5*z, W: 10 * z, H: 10 * z}, pCol, 5*z)
 			}
+			p.Fill(ui.Rect{X: r.X + 6, Y: r.Y + r.H - 20, W: min(r.W-12, 460), H: 18}, ui.RGBA(28, 31, 38, 0.92), 3)
 			p.Text(r.X+10, r.Y+r.H-16, "Wiring from "+a.Sim.WiringFrom+" — click destination pin (Esc to cancel)", 10, Colors.Accent)
 		} else if a.Sim.HoverTerminal != "" {
+			p.Fill(ui.Rect{X: r.X + 6, Y: r.Y + r.H - 20, W: min(r.W-12, 340), H: 18}, ui.RGBA(28, 31, 38, 0.92), 3)
 			p.Text(r.X+10, r.Y+r.H-16, "Pin: "+a.Sim.HoverTerminal+" — click to route wire", 10, Colors.Warning)
 		} else if a.Sim.HoverWire >= 0 && a.Sim.HoverWire < len(d.Wires) {
 			hw := d.Wires[a.Sim.HoverWire]
+			p.Fill(ui.Rect{X: r.X + 6, Y: r.Y + r.H - 20, W: min(r.W-12, 420), H: 18}, ui.RGBA(28, 31, 38, 0.92), 3)
 			p.Text(r.X+10, r.Y+r.H-16, "Wire: "+hw.From+" ↔ "+hw.To+" — click to recolor or delete", 10, Colors.Accent)
-		} else {
-			p.Text(r.X+10, r.Y+r.H-16, "Drag parts · Drag background to pan · −/+ to zoom · Click 2 pins to wire · Click wire to recolor/delete", 9.5, Colors.TextDim)
 		}
 	})
 
@@ -1948,9 +1963,6 @@ func (a *App) renderSimLogicStrip(c *ui.Context, b *sim.Bench) {
 					p.Line(prevX, prevY, xStart+w, prevY, 1.3, col)
 				}
 			})
-			if a.Sim.Running {
-				p.AnimationFrameRate(60)
-			}
 		})
 }
 
