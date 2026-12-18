@@ -1029,9 +1029,162 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 				a.Sim.Bench.MarkDirty()
 			})
 			return fmt.Sprintf("Set %s value to %.1f.", pid, val), nil
+		case "press_board_button":
+			btnID := strArg("partId")
+			if btnID == "" {
+				btnID = "board-boot"
+			}
+			pressed := true
+			if v, ok := args["pressed"].(bool); ok {
+				pressed = v
+			}
+			a.updateUISync(ctx, func() {
+				a.Sim.Bench.SetBoardButton(btnID, pressed)
+			})
+			return fmt.Sprintf("Set onboard button %s pressed=%v.", btnID, pressed), nil
+		case "touch_screen":
+			pressed := true
+			if v, ok := args["pressed"].(bool); ok {
+				pressed = v
+			}
+			tx := float32(numArg("x", 0.5))
+			ty := float32(numArg("y", 0.5))
+			a.updateUISync(ctx, func() {
+				a.Sim.Bench.SetTouch(pressed, tx, ty)
+			})
+			return fmt.Sprintf("Set touchscreen touching=%v at (%.2f, %.2f).", pressed, tx, ty), nil
 		default:
 			return "", fmt.Errorf("unsupported sim_control action %q", action)
 		}
+
+	case "sim_apply_circuit":
+		if a.Sim == nil || a.Sim.Bench == nil {
+			return "", errors.New("simulator unavailable")
+		}
+		boardID := strArg("board")
+		replace, _ := args["replace"].(bool)
+		rawParts, _ := args["parts"].([]any)
+		rawWires, _ := args["wires"].([]any)
+
+		var applyErr error
+		var addedParts []string
+		var addedWires []string
+		var boardName string
+
+		a.updateUISync(ctx, func() {
+			a.OpenSimulator()
+			if a.Sim.Running {
+				a.PauseSimulation()
+			}
+			if boardID != "" && !strings.EqualFold(a.Sim.Bench.Board.ID, boardID) {
+				sim.LoadCustomBoards(a.ProjectDir)
+				a.SwitchSimBoard(boardID)
+			}
+			b := a.Sim.Bench
+			boardName = b.Board.Name
+
+			b.WithReadLock(func() {
+				d := b.Diagram
+				if replace {
+					d.Parts = nil
+					d.Wires = nil
+				}
+
+				for _, item := range rawParts {
+					pm, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					pt, _ := pm["type"].(string)
+					if pt == "" {
+						pt, _ = pm["partType"].(string)
+					}
+					reqID, _ := pm["id"].(string)
+					spec, ok := sim.PartSpecByType(pt)
+					if !ok {
+						applyErr = fmt.Errorf("unknown component type %q; valid types: %s", pt, strings.Join(sim.AllPartTypes(), ", "))
+						return
+					}
+
+					// Update existing part by ID or create a new non-overlapping part
+					var inst *sim.PartInstance
+					if reqID != "" {
+						for _, existing := range d.Parts {
+							if strings.EqualFold(existing.ID, reqID) {
+								inst = existing
+								break
+							}
+						}
+					}
+					if inst == nil {
+						created, ok := d.AddPart(spec.Type)
+						if !ok {
+							applyErr = fmt.Errorf("failed to add component %q", pt)
+							return
+						}
+						if reqID != "" {
+							created.ID = reqID
+						}
+						inst = created
+					}
+					if xv, ok := pm["x"].(float64); ok {
+						inst.X = float32(xv)
+					}
+					if yv, ok := pm["y"].(float64); ok {
+						inst.Y = float32(yv)
+					}
+					if rv, ok := pm["rotate"].(float64); ok {
+						inst.Rotate = int(rv)
+					}
+					if props, ok := pm["props"].(map[string]any); ok {
+						if inst.Props == nil {
+							inst.Props = map[string]string{}
+						}
+						for k, v := range props {
+							inst.Props[k] = fmt.Sprint(v)
+						}
+					}
+					var pinList []string
+					for _, sp := range spec.Pins {
+						pinList = append(pinList, inst.ID+"."+sp.Name)
+					}
+					addedParts = append(addedParts, fmt.Sprintf("%s(%s: %s)", inst.ID, inst.Type, strings.Join(pinList, ",")))
+				}
+
+				for _, item := range rawWires {
+					wm, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					fromRaw, _ := wm["from"].(string)
+					toRaw, _ := wm["to"].(string)
+					col, _ := wm["color"].(string)
+					normFrom, err := d.NormalizeTerminal(b.Board, fromRaw)
+					if err != nil {
+						applyErr = err
+						return
+					}
+					normTo, err := d.NormalizeTerminal(b.Board, toRaw)
+					if err != nil {
+						applyErr = err
+						return
+					}
+					d.AddWire(normFrom, normTo, col)
+					addedWires = append(addedWires, normFrom+" <-> "+normTo)
+				}
+
+				_ = sim.SaveDiagram(a.ProjectDir, d)
+			})
+			if applyErr == nil {
+				b.MarkDirty()
+			}
+		})
+
+		if applyErr != nil {
+			return "", applyErr
+		}
+		return fmt.Sprintf("Applied circuit on %s. Parts: [%s]. Wires: [%s]. Saved lioslab.json.",
+			boardName, strings.Join(addedParts, "; "), strings.Join(addedWires, "; ")), nil
 	}
 	return "", fmt.Errorf("unknown embedded tool: %s", name)
 }

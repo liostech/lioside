@@ -95,22 +95,65 @@ func EmbeddedToolCatalog() []EmbeddedToolDef {
 		},
 		{
 			Name:        "sim_control",
-			Description: "Control the Lioslab 2D simulator: start, pause, step, rewind, reset, switch_board, add_part, remove_part, set_wire, add_wire, toggle_button, or set_value. After adding parts, always wire every required pin (signal + GND/VCC) using set_wire or add_wire.",
+			Description: "Control the Lioslab 2D simulator: start, pause, step, rewind, reset, switch_board, add_part, remove_part, set_wire, add_wire, toggle_button, set_value, press_board_button, or touch_screen. For adding and wiring one or more components together, prefer sim_apply_circuit.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":   map[string]any{"type": "string", "description": "One of: start, pause, step, rewind, reset, switch_board, add_part, remove_part, set_wire, add_wire, toggle_button, set_value"},
-					"board":    map[string]any{"type": "string", "description": "Board ID for switch_board (uno, nano, esp32, esp32c3, esp32s3, esp32c6, esp32cyd, xiao_esp32s3, pico, pico2, bluepill, microbit)"},
-					"partType": map[string]any{"type": "string", "description": "Component type for add_part (led, rgb-led, button, slide-switch, potentiometer, resistor, buzzer, motor, ssd1306, st7789, lcd1602, ws2812, servo, hc-sr04, dht22, bme280)"},
-					"partId":   map[string]any{"type": "string", "description": "Component instance ID (e.g. led1, buzzer1, button1)"},
+					"action":   map[string]any{"type": "string", "description": "One of: start, pause, step, rewind, reset, switch_board, add_part, remove_part, set_wire, add_wire, toggle_button, set_value, press_board_button, touch_screen"},
+					"board":    map[string]any{"type": "string", "description": "Board ID for switch_board (uno, nano, mega, attiny85, esp32, esp32c3, esp32s3, esp32c6, esp32h2, esp32p4, esp32cyd, esp32cam, m5stack-core, m5stack-cardputer, xiao-esp32s3, xiao-esp32s3-sense, pico, pico2, picow, badger2350, galactic-unicorn, bluepill, blackpill, microbit, or custom board.json ID)"},
+					"partType": map[string]any{"type": "string", "description": "Component type for add_part (led, rgb-led, button, slide-switch, potentiometer, resistor, buzzer, motor, ssd1306, st7789, ili9341, ili9341-touch, lcd1602, ws2812, servo, hc-sr04, dht22, bme280)"},
+					"partId":   map[string]any{"type": "string", "description": "Component instance ID (e.g. led1, buzzer1, button1) or onboard button ID (btn-a, btn-b, btn-c, board-boot) for press_board_button"},
 					"partPin":  map[string]any{"type": "string", "description": "Component terminal for set_wire/add_wire (e.g. led1.A, buzzer1.+, buzzer1.-)"},
 					"boardPin": map[string]any{"type": "string", "description": "Target terminal for set_wire/add_wire (e.g. board.IO4, board.GPIO4, board.GND, resistor1.1, or empty to unwire in set_wire)"},
 					"from":     map[string]any{"type": "string", "description": "Alias for partPin in add_wire/set_wire"},
 					"to":       map[string]any{"type": "string", "description": "Alias for boardPin in add_wire/set_wire"},
 					"color":    map[string]any{"type": "string", "description": "Optional wire hex color (e.g. #e06c75)"},
 					"value":    map[string]any{"type": "number", "description": "Numeric value for set_value (potentiometer 0..100, hc-sr04 cm, dht22/bme280 °C)"},
+					"pressed":  map[string]any{"type": "boolean", "description": "Pressed state for press_board_button or touch_screen (default true)"},
+					"x":        map[string]any{"type": "number", "description": "Normalized X coordinate (0..1) for touch_screen"},
+					"y":        map[string]any{"type": "number", "description": "Normalized Y coordinate (0..1) for touch_screen"},
 				},
 				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "sim_apply_circuit",
+			Description: "Lioslab Copilot atomic circuit builder: optionally switch board, add/update multiple components, and wire all terminals in a single atomic call. Always use this when adding components so parts AND all their signal/power/ground wires are applied together.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"board":   map[string]any{"type": "string", "description": "Optional board ID to switch to (e.g. esp32, esp32s3, esp32cyd, m5stack-core, m5stack-cardputer, esp32cam, uno, pico, microbit, or custom board.json ID)"},
+					"replace": map[string]any{"type": "boolean", "description": "If true, replace all existing parts and wires; if false (default), merge/update parts by id and add wires"},
+					"parts": map[string]any{
+						"type":        "array",
+						"description": "Components to add or update",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"id":     map[string]any{"type": "string", "description": "Unique part ID (e.g. buzzer1, led2, r2)"},
+								"type":   map[string]any{"type": "string", "description": "Part type (led, resistor, buzzer, button, potentiometer, motor, servo, ssd1306, st7789, ili9341-touch, dht22, bme280, hc-sr04, ws2812, etc.)"},
+								"x":      map[string]any{"type": "number", "description": "Optional X coordinate (auto-placed non-overlapping if omitted)"},
+								"y":      map[string]any{"type": "number", "description": "Optional Y coordinate (auto-placed non-overlapping if omitted)"},
+								"rotate": map[string]any{"type": "integer", "description": "Optional rotation in degrees (0, 90, 180, 270)"},
+								"props":  map[string]any{"type": "object", "description": "Optional component properties (e.g. {\"color\":\"red\"} or {\"resistance\":\"220\"})"},
+							},
+							"required": []string{"type"},
+						},
+					},
+					"wires": map[string]any{
+						"type":        "array",
+						"description": "Wires connecting board pins and component terminals (aliases like board.GPIO4 -> board.IO4 and buzzer1:pos -> buzzer1.+ are normalized automatically)",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"from":  map[string]any{"type": "string", "description": "Source terminal (e.g. board.IO4, buzzer1.+, led1.K)"},
+								"to":    map[string]any{"type": "string", "description": "Target terminal (e.g. buzzer1.+, board.GND, resistor1.1)"},
+								"color": map[string]any{"type": "string", "description": "Optional hex color (auto-colored if omitted)"},
+							},
+							"required": []string{"from", "to"},
+						},
+					},
+				},
 			},
 		},
 	}

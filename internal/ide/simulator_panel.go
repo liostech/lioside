@@ -122,6 +122,8 @@ type SimState struct {
 	WireColor            string // optional chosen color from sim.WirePalette
 	LastCanvasW          float32
 	LastCanvasH          float32
+	ActiveBoardBtn       string
+	TouchingScreen       bool
 	lastLockToastAt      time.Time
 
 	// DWARF source-line breakpoints & live CPU registers
@@ -304,6 +306,7 @@ func (a *App) SyncSimDiagramForWorkspace() {
 	}
 	a.StopSimulation()
 	a.resetSimTransientState()
+	sim.LoadCustomBoards(a.ProjectDir)
 	fallback := "uno"
 	if a.Config != nil {
 		for _, e := range a.Config.Envs {
@@ -2775,7 +2778,30 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 				if a.Sim.WiringFrom != "" {
 					a.Sim.cancelWiring()
 				}
-				a.Sim.selectBoard()
+				// Transform world click to unrotated board-local coordinates for onboard buttons & touchscreen
+				blx, bly := sim.RotatePinPos(wmx, wmy, bd.Width, bd.Height, (360-d.BoardRotate)%360)
+				hitOnboardInteractive := false
+				for _, btn := range b.Onboard.Buttons {
+					if blx >= btn.X && blx <= btn.X+btn.W && bly >= btn.Y && bly <= btn.Y+btn.H {
+						b.SetBoardButton(btn.ID, true)
+						a.Sim.ActiveBoardBtn = btn.ID
+						hitOnboardInteractive = true
+						break
+					}
+				}
+				if !hitOnboardInteractive && b.Onboard.Display != nil && b.Onboard.Display.TouchCSPad >= 0 {
+					disp := b.Onboard.Display
+					if blx >= disp.X && blx <= disp.X+disp.W && bly >= disp.Y && bly <= disp.Y+disp.H {
+						nx := (blx - disp.X) / max(1, disp.W)
+						ny := (bly - disp.Y) / max(1, disp.H)
+						b.SetTouch(true, nx, ny)
+						a.Sim.TouchingScreen = true
+						hitOnboardInteractive = true
+					}
+				}
+				if !hitOnboardInteractive {
+					a.Sim.selectBoard()
+				}
 				a.Sim.Panning = false
 			} else {
 				if a.Sim.WiringFrom != "" {
@@ -2822,6 +2848,12 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 						}
 					}
 				}
+			} else if a.Sim.TouchingScreen && b.Onboard.Display != nil {
+				blx, bly := sim.RotatePinPos(wmx, wmy, bd.Width, bd.Height, (360-d.BoardRotate)%360)
+				disp := b.Onboard.Display
+				nx := (blx - disp.X) / max(1, disp.W)
+				ny := (bly - disp.Y) / max(1, disp.H)
+				b.SetTouch(true, nx, ny)
 			} else if a.Sim.Panning {
 				a.Sim.PanX += dx
 				a.Sim.PanY += dy
@@ -2829,6 +2861,14 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 		}
 
 		if !pressed && a.Sim.WasPressed {
+			if a.Sim.ActiveBoardBtn != "" {
+				b.SetBoardButton(a.Sim.ActiveBoardBtn, false)
+				a.Sim.ActiveBoardBtn = ""
+			}
+			if a.Sim.TouchingScreen {
+				b.SetTouch(false, 0, 0)
+				a.Sim.TouchingScreen = false
+			}
 			if a.Sim.DraggingWaypointWire >= 0 {
 				if a.Sim.DragMoved {
 					_ = sim.SaveDiagram(a.ProjectDir, d)
@@ -3162,13 +3202,82 @@ func (a *App) renderSimBenchCanvas(c *ui.Context, b *sim.Bench, d *sim.Diagram) 
 					b.TFT.Dirty = false
 				}
 
-				// 2a. Onboard LED_BUILTIN dynamic glow overlay (rotated with board)
-				ledLit := b.BuiltInLEDBrightnessLocked()
-				if ledLit > 0.05 {
-					lx, ly := sim.RotatePinPos(bd.Width-28, 26, bd.Width, bd.Height, d.BoardRotate)
-					ledX, ledY := sx(lx), sy(ly)
-					p.Fill(ui.Rect{X: ledX - 6*z, Y: ledY - 6*z, W: 18 * z, H: 18 * z}, ui.RGBA(246, 229, 155, 0.45*ledLit), 9*z)
-					p.Fill(ui.Rect{X: ledX, Y: ledY, W: 6 * z, H: 6 * z}, ui.RGB(246, 229, 155), 3*z)
+				// 2a. Integrated onboard board overlays (TFT/e-paper screen, micro:bit 5x5 matrix, CYD RGB LED, status LED, pressed buttons)
+				br := ui.Rect{X: sx(0), Y: sy(0), W: bd.Width * z, H: bd.Height * z}
+				bcx, bcy := br.X+br.W*0.5, br.Y+br.H*0.5
+				drawBoardOverlays := func() {
+					if disp := b.Onboard.Display; disp != nil {
+						dr := ui.Rect{X: sx(disp.X), Y: sy(disp.Y), W: disp.W * z, H: disp.H * z}
+						switch disp.Kind {
+						case "ili9341", "st7789", "epaper":
+							if a.Sim.tftBmp != nil {
+								p.Image(a.Sim.tftBmp, dr, ui.Contain)
+							} else {
+								p.Fill(dr, ui.RGB(10, 14, 20), 2*z)
+							}
+							// Dim display when backlight pin is explicitly LOW during active run
+							if a.Sim.Running && disp.BLPad >= 0 && disp.BLPad < len(b.PinSnap) && b.PinSnap[disp.BLPad].Level == sim.LevelLow {
+								p.Fill(dr, ui.RGBA(0, 0, 0, 0.72), 2*z)
+							}
+							// Touch contact ripple indicator on resistive touchscreens (e.g. CYD)
+							if b.Touch.Touching {
+								tx := dr.X + b.Touch.NormX*dr.W
+								ty := dr.Y + b.Touch.NormY*dr.H
+								p.Fill(ui.Rect{X: tx - 6*z, Y: ty - 6*z, W: 12 * z, H: 12 * z}, ui.RGBA(97, 175, 239, 0.35), 6*z)
+								p.Stroke(ui.Rect{X: tx - 5*z, Y: ty - 5*z, W: 10 * z, H: 10 * z}, Colors.Accent, 5*z, 1.4)
+							}
+						case "matrix5x5":
+							cellW := dr.W / 5.0
+							cellH := dr.H / 5.0
+							for r := 0; r < 5; r++ {
+								for col := 0; col < 5; col++ {
+									cx := dr.X + (float32(col)+0.5)*cellW
+									cy := dr.Y + (float32(r)+0.5)*cellH
+									if b.BoardMatrix5x5[r*5+col] {
+										p.Fill(ui.Rect{X: cx - 4.5*z, Y: cy - 4.5*z, W: 9 * z, H: 9 * z}, ui.RGBA(255, 59, 48, 0.4), 4.5*z)
+										p.Fill(ui.Rect{X: cx - 2.4*z, Y: cy - 2.4*z, W: 4.8 * z, H: 4.8 * z}, ui.RGB(255, 75, 65), 2.4*z)
+									} else {
+										p.Fill(ui.Rect{X: cx - 1.8*z, Y: cy - 1.8*z, W: 3.6 * z, H: 3.6 * z}, ui.RGBA(120, 40, 40, 0.35), 1.8*z)
+									}
+								}
+							}
+						}
+					}
+
+					// Onboard RGB LED glow (CYD active-low R/G/B or ESP32-S3/C3/C6 NeoPixel)
+					if rgb := b.Onboard.RGB; rgb != nil && (b.BoardRGB[0] > 0.05 || b.BoardRGB[1] > 0.05 || b.BoardRGB[2] > 0.05) {
+						rr := uint8(min(255, int(b.BoardRGB[0]*255)))
+						gg := uint8(min(255, int(b.BoardRGB[1]*255)))
+						bb := uint8(min(255, int(b.BoardRGB[2]*255)))
+						rx, ry := sx(rgb.X), sy(rgb.Y)
+						p.Fill(ui.Rect{X: rx - 7*z, Y: ry - 7*z, W: 14 * z, H: 14 * z}, ui.RGBA(rr, gg, bb, 0.42), 7*z)
+						p.Fill(ui.Rect{X: rx - 3*z, Y: ry - 3*z, W: 6 * z, H: 6 * z}, ui.RGB(rr, gg, bb), 3*z)
+					}
+
+					// Onboard status LED_BUILTIN / Flash LED glow at exact board position
+					ledLit := b.BuiltInLEDBrightnessLocked()
+					if ledLit > 0.05 {
+						lx, ly := bd.Width-28, float32(26)
+						if b.Onboard.LEDX > 0 || b.Onboard.LEDY > 0 {
+							lx, ly = b.Onboard.LEDX, b.Onboard.LEDY
+						}
+						col := parseHexColor(b.Onboard.LEDColor, ui.RGB(246, 229, 155))
+						ledX, ledY := sx(lx), sy(ly)
+						p.Fill(ui.Rect{X: ledX - 8*z, Y: ledY - 8*z, W: 16 * z, H: 16 * z}, ui.RGBA(col.R, col.G, col.B, 0.45*ledLit), 8*z)
+						p.Fill(ui.Rect{X: ledX - 3*z, Y: ledY - 3*z, W: 6 * z, H: 6 * z}, col, 3*z)
+					}
+
+					// Highlight pressed onboard buttons (BOOT, A, B, C, KEY, UP, DN)
+					for _, btn := range b.Onboard.Buttons {
+						if b.BoardBtnPressed[btn.ID] {
+							p.Stroke(ui.Rect{X: sx(btn.X), Y: sy(btn.Y), W: btn.W * z, H: btn.H * z}, Colors.Accent, 3*z, 1.8)
+						}
+					}
+				}
+				if d.BoardRotate != 0 {
+					p.Transform(ui.Rotation(float32(d.BoardRotate)), bcx, bcy, drawBoardOverlays)
+				} else {
+					drawBoardOverlays()
 				}
 
 				// 2b. Live logic rings & interactive pin hover highlights over rotated Lioslab SVG pads

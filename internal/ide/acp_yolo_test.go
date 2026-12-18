@@ -179,4 +179,40 @@ func TestSimControlAddPartAndWireNormalization(t *testing.T) {
 	if !strings.Contains(status, "buzzer1.+") || !strings.Contains(status, "Board Pins:") {
 		t.Fatalf("expected component terminals & Board Pins in sim_status, got:\n%s", status)
 	}
+
+	// 4. Lioslab Copilot atomic sim_apply_circuit switches board, adds multiple parts, and wires all pins in 1 call
+	applied, err := a.executeEmbeddedTool(context.Background(), "sim_apply_circuit", map[string]any{
+		"board":   "esp32cyd",
+		"replace": true,
+		"parts": []any{
+			map[string]any{"id": "buzzer1", "type": "buzzer"},
+			map[string]any{"id": "btn1", "type": "button"},
+		},
+		"wires": []any{
+			map[string]any{"from": "board.GPIO27", "to": "buzzer1.+"},
+			map[string]any{"from": "board.GND", "to": "buzzer1.-"},
+			map[string]any{"from": "board.IO22", "to": "btn1.1a"},
+			map[string]any{"from": "board.GND", "to": "btn1.2a"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("sim_apply_circuit failed: %v", err)
+	}
+	if !strings.Contains(applied, "Cheap Yellow Display") || !strings.Contains(applied, "board.IO27 <-> buzzer1.+") {
+		t.Fatalf("unexpected sim_apply_circuit response: %s", applied)
+	}
+	if len(a.Sim.Bench.Diagram.Parts) != 2 || len(a.Sim.Bench.Diagram.Wires) != 4 {
+		t.Fatalf("expected 2 parts & 4 wires after atomic apply_circuit, got %d parts, %d wires",
+			len(a.Sim.Bench.Diagram.Parts), len(a.Sim.Bench.Diagram.Wires))
+	}
+
+	// 5. Programmatic CYD touchscreen & onboard button controls via sim_control
+	if _, err := a.executeEmbeddedTool(context.Background(), "sim_control", map[string]any{
+		"action": "touch_screen", "pressed": true, "x": 0.75, "y": 0.25,
+	}); err != nil {
+		t.Fatalf("touch_screen failed: %v", err)
+	}
+	if !a.Sim.Bench.Touch.Touching {
+		t.Fatalf("expected Touch.Touching=true")
+	}
 }

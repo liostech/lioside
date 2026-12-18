@@ -36,24 +36,26 @@ type BoardPin struct {
 
 // BoardDef describes one official Lioslab board, its WASM engine, memory map, exact pin layout, and SVG art.
 type BoardDef struct {
-	ID         string     `json:"id"`
-	Name       string     `json:"name"`
-	Chip       string     `json:"chip"`
-	Family     string     `json:"family"`     // "avr", "esp", "rp2040", "stm32", "nrf52", "bcm"
-	EngineFile string     `json:"engineFile"` // e.g. "avr.wasm", "esp.wasm"
-	Variant    uint32     `json:"variant"`
-	FlashBase  uint32     `json:"flashBase"`
-	BinOffset  uint32     `json:"binOffset"`
-	VCCmV      uint16     `json:"vccMv"`
-	ROMFile    string     `json:"romFile"`
-	BootFile   string     `json:"bootFile"`
-	LEDName    string     `json:"ledName"`
-	LEDPad     int        `json:"ledPad"`
-	LEDActive  bool       `json:"-"`
-	Width      float32    `json:"width"`
-	Height     float32    `json:"height"`
-	SVG        string     `json:"svg"`
-	Pins       []BoardPin `json:"pins"`
+	ID         string           `json:"id"`
+	Name       string           `json:"name"`
+	Chip       string           `json:"chip"`
+	Family     string           `json:"family"`     // "avr", "esp", "rp2040", "stm32", "nrf52", "bcm"
+	EngineFile string           `json:"engineFile"` // e.g. "avr.wasm", "esp.wasm"
+	Variant    uint32           `json:"variant"`
+	FlashBase  uint32           `json:"flashBase"`
+	BinOffset  uint32           `json:"binOffset"`
+	VCCmV      uint16           `json:"vccMv"`
+	ROMFile    string           `json:"romFile"`
+	BootFile   string           `json:"bootFile"`
+	LEDName    string           `json:"ledName"`
+	LEDPad     int              `json:"ledPad"`
+	LEDActive  bool             `json:"-"`
+	Width      float32          `json:"width"`
+	Height     float32          `json:"height"`
+	SVG        string           `json:"svg"`
+	Pins       []BoardPin       `json:"pins"`
+	Onboard    *OnboardHardware `json:"onboard,omitempty"`
+	Custom     bool             `json:"custom,omitempty"`
 }
 
 // FindPin looks up a header pin by name (case-insensitive), falling back to common
@@ -180,15 +182,28 @@ func loadCatalog() *embeddedCatalog {
 }
 
 // BoardCatalog returns all 29 embedded MCU Lioslab boards (AVR, ESP32, RP2040/RP2350, STM32, nRF52)
-// with their exact SVG artwork & pin layouts (excluding Linux SBC Raspberry Pi 3).
+// plus any workspace custom boards registered via RegisterCustomBoard / LoadCustomBoards.
 func BoardCatalog() []*BoardDef {
-	return loadCatalog().Boards
+	builtIn := loadCatalog().Boards
+	customBoardsMu.RLock()
+	defer customBoardsMu.RUnlock()
+	if len(customBoards) == 0 {
+		return builtIn
+	}
+	out := make([]*BoardDef, 0, len(builtIn)+len(customBoards))
+	out = append(out, builtIn...)
+	for _, cb := range customBoards {
+		out = append(out, cb)
+	}
+	return out
 }
 
-// BoardByID finds a board definition by ID (supporting common aliases), defaulting to Arduino Uno.
+// BoardByID finds a board definition by ID (supporting built-in, custom boards, and common aliases), defaulting to Arduino Uno.
 func BoardByID(id string) *BoardDef {
 	id = strings.ToLower(strings.TrimSpace(id))
 	aliases := map[string]string{
+		"esp32-cyd":    "esp32cyd",
+		"esp32-cam":    "esp32cam",
 		"xiao_esp32s3": "xiao-esp32s3",
 		"xiao_esp32c3": "xiao-esp32c3",
 		"xiao_esp32c6": "xiao-esp32c6",
@@ -209,10 +224,20 @@ func BoardByID(id string) *BoardDef {
 	return &BoardDef{ID: "uno", Name: "Arduino Uno", Family: "avr", EngineFile: "avr.wasm", VCCmV: 5000, Width: 300, Height: 210}
 }
 
-// MapPlatformIOBoard maps a platformio.ini `board = ...` identifier to the exact Lioslab board ID.
+// MapPlatformIOBoard maps a platformio.ini `board = ...` identifier to the exact Lioslab (or custom) board ID.
 func MapPlatformIOBoard(pioBoard string) string {
 	b := strings.ToLower(strings.TrimSpace(pioBoard))
+	// Exact custom or built-in board ID match takes precedence
+	for _, bd := range BoardCatalog() {
+		if strings.EqualFold(bd.ID, b) {
+			return bd.ID
+		}
+	}
 	switch {
+	case strings.Contains(b, "badger"):
+		return "badger2350"
+	case strings.Contains(b, "unicorn"):
+		return "galactic-unicorn"
 	case strings.Contains(b, "cardputer"):
 		return "m5stack-cardputer"
 	case strings.Contains(b, "m5stack"):

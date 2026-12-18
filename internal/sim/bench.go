@@ -551,6 +551,14 @@ type Bench struct {
 	Camera *VirtualCamera
 	SD     *VirtualSDCard
 
+	// Integrated onboard board hardware (displays, XPT2046 touch, buttons, RGB LED, 5x5 matrix, LDR, speaker)
+	Onboard         OnboardHardware
+	Touch           XPT2046
+	BoardBtnPressed map[string]bool
+	BoardRGB        [3]float32
+	BoardMatrix5x5  [25]bool
+	BoardLDR        float32 // 0 (dark) .. 100 (bright), default 50
+
 	prevPinSnap []PinState
 	forceEval   bool
 }
@@ -578,6 +586,12 @@ func (b *Bench) ResetLiveState() {
 	b.lastExtDrive = nil
 	b.Samples = nil
 	b.forceEval = true
+	b.BoardRGB = [3]float32{}
+	b.BoardMatrix5x5 = [25]bool{}
+	b.Touch.Touching = false
+	for k := range b.BoardBtnPressed {
+		b.BoardBtnPressed[k] = false
+	}
 	if b.Diagram != nil {
 		for _, p := range b.Diagram.Parts {
 			p.Speed = 0
@@ -672,16 +686,61 @@ func NewBench(d *Diagram) *Bench {
 			watched = append(watched, p.Name)
 		}
 	}
-	return &Bench{
-		Diagram:     d,
-		Board:       b,
-		WatchedPins: watched,
-		Net:         NewVirtualNet(),
-		BT:          NewVirtualBT(),
-		Audio:       NewVirtualAudio(),
-		Camera:      NewVirtualCamera(),
-		SD:          NewVirtualSDCard(),
+	onboard := OnboardSpecForBoard(b)
+	bench := &Bench{
+		Diagram:         d,
+		Board:           b,
+		WatchedPins:     watched,
+		Net:             NewVirtualNet(),
+		BT:              NewVirtualBT(),
+		Audio:           NewVirtualAudio(),
+		Camera:          NewVirtualCamera(),
+		SD:              NewVirtualSDCard(),
+		Onboard:         onboard,
+		BoardBtnPressed: map[string]bool{},
+		BoardLDR:        50,
 	}
+	if onboard.Display != nil && (onboard.Display.Kind == "ili9341" || onboard.Display.Kind == "st7789" || onboard.Display.Kind == "epaper") {
+		bench.TFT = NewSPITFT(onboard.Display.WidthPx, onboard.Display.HeightPx)
+	}
+	return bench
+}
+
+// SetBoardButton sets an onboard physical button (BOOT, A, B, C, KEY, UP, DN) pressed/released state.
+func (b *Bench) SetBoardButton(id string, pressed bool) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.BoardBtnPressed == nil {
+		b.BoardBtnPressed = map[string]bool{}
+	}
+	b.BoardBtnPressed[id] = pressed
+	b.forceEval = true
+	b.mu.Unlock()
+}
+
+// SetTouch updates the XPT2046 resistive touchscreen contact and normalized coordinates (0..1).
+func (b *Bench) SetTouch(touching bool, normX, normY float32) {
+	if b == nil {
+		return
+	}
+	if normX < 0 {
+		normX = 0
+	} else if normX > 1 {
+		normX = 1
+	}
+	if normY < 0 {
+		normY = 0
+	} else if normY > 1 {
+		normY = 1
+	}
+	b.mu.Lock()
+	b.Touch.Touching = touching
+	b.Touch.NormX = normX
+	b.Touch.NormY = normY
+	b.forceEval = true
+	b.mu.Unlock()
 }
 
 // HasCamera reports whether the active board has an onboard OV2640 camera or a camera module is placed.
@@ -746,18 +805,9 @@ func (b *Bench) SDCardCSPad() int {
 			}
 		}
 	}
-	// Onboard microSD slot CS defaults matching Lioslab boards.ts
-	switch strings.ToLower(b.Board.ID) {
-	case "esp32-cyd":
-		return 5
-	case "esp32-cam":
-		return 13
-	case "xiao-esp32s3-sense":
-		return 21
-	case "m5stack-core":
-		return 4
-	case "m5stack-cardputer":
-		return 12
+	// Onboard microSD slot CS defaults matching Lioslab boards.ts (esp32cyd=5, esp32cam=13, etc.)
+	if b.Onboard.SDCSPad >= 0 {
+		return b.Onboard.SDCSPad
 	}
 	return -1
 }
@@ -775,9 +825,15 @@ func (b *Bench) HasOLED() bool {
 	return false
 }
 
-// HasTFT reports whether the active circuit diagram includes an SPI TFT display.
+// HasTFT reports whether the active board has an onboard TFT/e-paper screen OR an external SPI TFT part is placed.
 func (b *Bench) HasTFT() bool {
-	if b == nil || b.Diagram == nil {
+	if b == nil {
+		return false
+	}
+	if b.Onboard.Display != nil && (b.Onboard.Display.Kind == "ili9341" || b.Onboard.Display.Kind == "st7789" || b.Onboard.Display.Kind == "epaper") {
+		return true
+	}
+	if b.Diagram == nil {
 		return false
 	}
 	for _, p := range b.Diagram.Parts {
@@ -845,8 +901,23 @@ func (b *Bench) EngineHooks() EngineHooks {
 		OnSPI: func(_ uint32, mosi, bits uint32, _ uint64) uint32 {
 			b.mu.Lock()
 			defer b.mu.Unlock()
+			// Route SPI to XPT2046 resistive touch controller when Touch CS is active LOW (e.g. CYD GPIO33)
+			if b.isTouchCSActiveLocked() {
+				if bits <= 8 {
+					return uint32(b.Touch.Transfer(byte(mosi & 0xFF)))
+				}
+				if bits == 16 {
+					hi := b.Touch.Transfer(byte((mosi >> 8) & 0xFF))
+					lo := b.Touch.Transfer(byte(mosi & 0xFF))
+					return (uint32(hi) << 8) | uint32(lo)
+				}
+			}
 			if b.TFT == nil && b.HasTFT() {
-				b.TFT = NewSPITFT(240, 240)
+				w, h := 240, 240
+				if b.Onboard.Display != nil && b.Onboard.Display.WidthPx > 0 && b.Onboard.Display.HeightPx > 0 {
+					w, h = b.Onboard.Display.WidthPx, b.Onboard.Display.HeightPx
+				}
+				b.TFT = NewSPITFT(w, h)
 			}
 			if b.TFT != nil {
 				dcHigh := b.spiDCIsHighLocked()
@@ -903,8 +974,31 @@ func (b *Bench) EngineHooks() EngineHooks {
 	}
 }
 
+func (b *Bench) isTouchCSActiveLocked() bool {
+	if b.Onboard.Display != nil && b.Onboard.Display.TouchCSPad >= 0 && b.Onboard.Display.TouchCSPad < len(b.PinSnap) {
+		if b.PinSnap[b.Onboard.Display.TouchCSPad].Level == LevelLow {
+			return true
+		}
+	}
+	if b.Diagram != nil {
+		for _, p := range b.Diagram.Parts {
+			if p.Type == "ili9341-touch" {
+				term := b.Diagram.ConnectedBoardPin(p.ID + ".T_CS")
+				if strings.HasPrefix(term, "board.") {
+					if bp, ok := b.Board.FindPin(strings.TrimPrefix(term, "board.")); ok && bp.Pad >= 0 && bp.Pad < len(b.PinSnap) {
+						if b.PinSnap[bp.Pad].Level == LevelLow {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (b *Bench) spiDCIsHighLocked() bool {
-	// Look up any placed SPI TFT's DC wire; default true (data) if unwired
+	// Look up any placed SPI TFT's DC wire first
 	for _, p := range b.Diagram.Parts {
 		switch p.Type {
 		case "st7789", "st7789-320", "ili9341", "ili9341-touch", "st7735":
@@ -915,6 +1009,10 @@ func (b *Bench) spiDCIsHighLocked() bool {
 				}
 			}
 		}
+	}
+	// Fall back to onboard display DC pad (e.g. CYD GPIO2, M5Stack GPIO27, Cardputer GPIO34, Badger GP20)
+	if b.Onboard.Display != nil && b.Onboard.Display.DCPad >= 0 && b.Onboard.Display.DCPad < len(b.PinSnap) {
+		return b.PinSnap[b.Onboard.Display.DCPad].Level == LevelHigh
 	}
 	return true
 }
@@ -1028,11 +1126,13 @@ func (b *Bench) setPinExtCached(ctx context.Context, eng *Engine, pad int, extMo
 
 func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 	b.mu.Lock()
-	hasInputs := false
-	for _, p := range b.Diagram.Parts {
-		if isInteractiveInputPart(p.Type) {
-			hasInputs = true
-			break
+	hasInputs := len(b.Onboard.Buttons) > 0 || b.Onboard.LDRPad >= 0 || (b.Onboard.Display != nil && b.Onboard.Display.TouchIRQ >= 0)
+	if !hasInputs {
+		for _, p := range b.Diagram.Parts {
+			if isInteractiveInputPart(p.Type) {
+				hasInputs = true
+				break
+			}
 		}
 	}
 	if !hasInputs {
@@ -1041,7 +1141,57 @@ func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 	}
 	parts := append([]*PartInstance(nil), b.Diagram.Parts...)
 	vcc := b.Board.VCCmV
+	onboardBtns := b.Onboard.Buttons
+	btnStates := make(map[string]bool, len(b.BoardBtnPressed))
+	for k, v := range b.BoardBtnPressed {
+		btnStates[k] = v
+	}
+	touchIRQ := -1
+	if b.Onboard.Display != nil {
+		touchIRQ = b.Onboard.Display.TouchIRQ
+	}
+	touching := b.Touch.Touching
+	ldrPad := b.Onboard.LDRPad
+	ldrVal := b.BoardLDR
 	b.mu.Unlock()
+
+	// Drive onboard physical buttons (BOOT, A, B, C, KEY, UP, DN)
+	for _, btn := range onboardBtns {
+		if btn.Pad < 0 {
+			continue
+		}
+		if btnStates[btn.ID] {
+			if btn.ActiveLow {
+				b.setPinExtCached(ctx, eng, btn.Pad, ExtLow, 0)
+			} else {
+				b.setPinExtCached(ctx, eng, btn.Pad, ExtHigh, vcc)
+			}
+		} else {
+			if btn.ActiveLow {
+				b.setPinExtCached(ctx, eng, btn.Pad, ExtHigh, vcc)
+			} else {
+				b.setPinExtCached(ctx, eng, btn.Pad, ExtNone, 0)
+			}
+		}
+	}
+	// Drive XPT2046 PENIRQ (active LOW while touching)
+	if touchIRQ >= 0 {
+		if touching {
+			b.setPinExtCached(ctx, eng, touchIRQ, ExtLow, 0)
+		} else {
+			b.setPinExtCached(ctx, eng, touchIRQ, ExtHigh, vcc)
+		}
+	}
+	// Drive onboard LDR analog light sensor (higher mV in darker ambient light)
+	if ldrPad >= 0 {
+		darkFrac := (100.0 - ldrVal) / 100.0
+		if darkFrac < 0 {
+			darkFrac = 0
+		} else if darkFrac > 1 {
+			darkFrac = 1
+		}
+		b.setPinExtCached(ctx, eng, ldrPad, ExtAnalog, uint16(float32(vcc)*darkFrac))
+	}
 
 	for _, p := range parts {
 		switch p.Type {
@@ -1129,6 +1279,65 @@ func (b *Bench) applyExternalInputs(ctx context.Context, eng *Engine) {
 					b.setPinExtCached(ctx, eng, pad, ExtLow, 0)
 				}
 			}
+		}
+	}
+
+	// Evaluate integrated onboard peripherals (CYD RGB LED, micro:bit 5x5 matrix, onboard speaker)
+	if rgb := b.Onboard.RGB; rgb != nil {
+		evalPad := func(pad int) float32 {
+			if pad < 0 || pad >= len(b.PinSnap) {
+				return 0
+			}
+			ps := b.PinSnap[pad]
+			if ps.Mode == ModeDisabled {
+				return 0
+			}
+			if rgb.ActiveLow {
+				if ps.Duty > 0 && ps.Duty < 255 {
+					return float32(255-ps.Duty) / 255.0
+				}
+				if ps.Level == LevelLow {
+					return 1
+				}
+				return 0
+			}
+			if ps.Duty > 0 {
+				return float32(ps.Duty) / 255.0
+			}
+			if ps.Level == LevelHigh {
+				return 1
+			}
+			return 0
+		}
+		if rgb.RPad >= 0 || rgb.GPad >= 0 || rgb.BPad >= 0 {
+			b.BoardRGB[0] = evalPad(rgb.RPad)
+			b.BoardRGB[1] = evalPad(rgb.GPad)
+			b.BoardRGB[2] = evalPad(rgb.BPad)
+		} else if rgb.DINPad >= 0 && rgb.DINPad < len(b.PinSnap) {
+			ps := b.PinSnap[rgb.DINPad]
+			if ps.Level == LevelHigh || ps.Duty > 0 {
+				b.BoardRGB = [3]float32{0.35, 0.78, 1.0}
+			} else {
+				b.BoardRGB = [3]float32{}
+			}
+		}
+	}
+	if disp := b.Onboard.Display; disp != nil && disp.Kind == "matrix5x5" && len(disp.RowPads) == 5 && len(disp.ColPads) == 5 {
+		for r := 0; r < 5; r++ {
+			rp := disp.RowPads[r]
+			rowHigh := rp >= 0 && rp < len(b.PinSnap) && b.PinSnap[rp].Level == LevelHigh
+			for col := 0; col < 5; col++ {
+				cp := disp.ColPads[col]
+				colLow := cp >= 0 && cp < len(b.PinSnap) && b.PinSnap[cp].Level == LevelLow
+				b.BoardMatrix5x5[r*5+col] = rowHigh && colLow
+			}
+		}
+	}
+	if spk := b.Onboard.SpeakerPad; spk >= 0 && spk < len(b.PinSnap) && b.Engine != nil {
+		ps := b.PinSnap[spk]
+		if ps.Mode == ModeOutput && (ps.Level == LevelHigh || ps.Duty > 0) {
+			hz := float32(440) + float32(ps.Duty)*4
+			b.Engine.AudioBeep(hz, 22)
 		}
 	}
 }
@@ -1806,6 +2015,65 @@ func (b *Bench) evaluatePartsLocked() {
 			}
 		}
 	}
+
+	// Evaluate integrated onboard peripherals (CYD RGB LED, micro:bit 5x5 matrix, onboard speaker)
+	if rgb := b.Onboard.RGB; rgb != nil {
+		evalPad := func(pad int) float32 {
+			if pad < 0 || pad >= len(b.PinSnap) {
+				return 0
+			}
+			ps := b.PinSnap[pad]
+			if ps.Mode == ModeDisabled {
+				return 0
+			}
+			if rgb.ActiveLow {
+				if ps.Duty > 0 && ps.Duty < 255 {
+					return float32(255-ps.Duty) / 255.0
+				}
+				if ps.Level == LevelLow {
+					return 1
+				}
+				return 0
+			}
+			if ps.Duty > 0 {
+				return float32(ps.Duty) / 255.0
+			}
+			if ps.Level == LevelHigh {
+				return 1
+			}
+			return 0
+		}
+		if rgb.RPad >= 0 || rgb.GPad >= 0 || rgb.BPad >= 0 {
+			b.BoardRGB[0] = evalPad(rgb.RPad)
+			b.BoardRGB[1] = evalPad(rgb.GPad)
+			b.BoardRGB[2] = evalPad(rgb.BPad)
+		} else if rgb.DINPad >= 0 && rgb.DINPad < len(b.PinSnap) {
+			ps := b.PinSnap[rgb.DINPad]
+			if ps.Level == LevelHigh || ps.Duty > 0 {
+				b.BoardRGB = [3]float32{0.35, 0.78, 1.0}
+			} else {
+				b.BoardRGB = [3]float32{}
+			}
+		}
+	}
+	if disp := b.Onboard.Display; disp != nil && disp.Kind == "matrix5x5" && len(disp.RowPads) == 5 && len(disp.ColPads) == 5 {
+		for r := 0; r < 5; r++ {
+			rp := disp.RowPads[r]
+			rowHigh := rp >= 0 && rp < len(b.PinSnap) && b.PinSnap[rp].Level == LevelHigh
+			for col := 0; col < 5; col++ {
+				cp := disp.ColPads[col]
+				colLow := cp >= 0 && cp < len(b.PinSnap) && b.PinSnap[cp].Level == LevelLow
+				b.BoardMatrix5x5[r*5+col] = rowHigh && colLow
+			}
+		}
+	}
+	if spk := b.Onboard.SpeakerPad; spk >= 0 && spk < len(b.PinSnap) && b.Engine != nil {
+		ps := b.PinSnap[spk]
+		if ps.Mode == ModeOutput && (ps.Level == LevelHigh || ps.Duty > 0) {
+			hz := float32(440) + float32(ps.Duty)*4
+			b.Engine.AudioBeep(hz, 22)
+		}
+	}
 }
 
 // VisualHash computes a fast fingerprint of visible pin/component states so the UI loop only
@@ -1844,6 +2112,14 @@ func (b *Bench) VisualHash() (hash uint64, hasSpinningMotor bool) {
 	}
 	if b.TFT != nil && b.TFT.Dirty {
 		mix(0x7F7)
+	}
+	if b.BoardRGB[0] > 0 || b.BoardRGB[1] > 0 || b.BoardRGB[2] > 0 {
+		mix(uint64(int(b.BoardRGB[0]*100))<<16 | uint64(int(b.BoardRGB[1]*100))<<8 | uint64(int(b.BoardRGB[2]*100)))
+	}
+	for i, lit := range b.BoardMatrix5x5 {
+		if lit {
+			mix(uint64(i+1) ^ 0x55AA)
+		}
 	}
 	return h, hasSpinningMotor
 }
@@ -1885,6 +2161,43 @@ func (b *Bench) SummaryForAI(timeUs float64) string {
 	defer b.mu.Unlock()
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Board: %s (%s) | Virtual Time: %.2f ms\n", b.Board.Name, b.Board.ID, timeUs/1000.0)
+	var onboardItems []string
+	if d := b.Onboard.Display; d != nil {
+		desc := fmt.Sprintf("display=%s(%dx%d CS=%d DC=%d BL=%d)", d.Kind, d.WidthPx, d.HeightPx, d.CSPad, d.DCPad, d.BLPad)
+		if d.TouchCSPad >= 0 {
+			desc += fmt.Sprintf("+touch(XPT2046 CS=%d IRQ=%d)", d.TouchCSPad, d.TouchIRQ)
+		}
+		onboardItems = append(onboardItems, desc)
+	}
+	if b.Onboard.RGB != nil {
+		if b.Onboard.RGB.RPad >= 0 {
+			onboardItems = append(onboardItems, fmt.Sprintf("rgb(R=%d,G=%d,B=%d activeLow=%v)", b.Onboard.RGB.RPad, b.Onboard.RGB.GPad, b.Onboard.RGB.BPad, b.Onboard.RGB.ActiveLow))
+		} else if b.Onboard.RGB.DINPad >= 0 {
+			onboardItems = append(onboardItems, fmt.Sprintf("neopixel(DIN=%d)", b.Onboard.RGB.DINPad))
+		}
+	}
+	if len(b.Onboard.Buttons) > 0 {
+		var btns []string
+		for _, btn := range b.Onboard.Buttons {
+			btns = append(btns, fmt.Sprintf("%s(pad=%d)", btn.ID, btn.Pad))
+		}
+		onboardItems = append(onboardItems, "buttons=["+strings.Join(btns, ",")+"]")
+	}
+	if b.Onboard.SDCSPad >= 0 {
+		onboardItems = append(onboardItems, fmt.Sprintf("microSD(CS=%d)", b.Onboard.SDCSPad))
+	}
+	if b.Onboard.SpeakerPad >= 0 {
+		onboardItems = append(onboardItems, fmt.Sprintf("speaker(pad=%d)", b.Onboard.SpeakerPad))
+	}
+	if b.Onboard.HasCamera {
+		onboardItems = append(onboardItems, "camera(OV2640)")
+	}
+	if b.Onboard.LDRPad >= 0 {
+		onboardItems = append(onboardItems, fmt.Sprintf("ldr(pad=%d)", b.Onboard.LDRPad))
+	}
+	if len(onboardItems) > 0 {
+		fmt.Fprintf(&sb, "Onboard Hardware: %s\n", strings.Join(onboardItems, ", "))
+	}
 	if len(b.Diagram.Parts) > 0 {
 		sb.WriteString("Components:\n")
 		for _, p := range b.Diagram.Parts {
