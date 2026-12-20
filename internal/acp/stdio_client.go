@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/liostech/lioside/internal/procutil"
 )
 
 // StdioSession implements Session over ACP v1 line-delimited JSON-RPC 2.0 on stdio.
@@ -42,6 +44,7 @@ func StartStdioSession(ctx context.Context, profile ProviderProfile, cwd string,
 		return nil, errors.New("ACP agent command is empty — configure it in Agent Settings")
 	}
 	cmd := exec.Command(profile.Command, profile.Args...)
+	procutil.HideWindow(cmd)
 	if cwd != "" {
 		cmd.Dir = cwd
 	}

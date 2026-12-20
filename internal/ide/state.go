@@ -27,6 +27,7 @@ import (
 	"github.com/liostech/lioside/internal/lang"
 	"github.com/liostech/lioside/internal/lsp"
 	"github.com/liostech/lioside/internal/pio"
+	"github.com/liostech/lioside/internal/procutil"
 	"github.com/liostech/lioside/internal/serial"
 	"github.com/liostech/lioside/internal/sim"
 	"github.com/liostech/lioside/pkg/ext"
@@ -118,18 +119,19 @@ type ProjectSetupState struct {
 
 // PIOInstallState tracks the 1-click PlatformIO Core installation wizard.
 type PIOInstallState struct {
-	ModalOpen      bool
-	Running        bool
-	Done           bool
-	Failed         bool
-	ErrMsg         string
-	CustomPathMode bool
-	CustomPath     string
-	Preflight      pio.PreflightInfo
-	Steps          [3]SetupStep
-	Progress       float64
-	Logs           []string
-	cancel         context.CancelFunc
+	ModalOpen        bool
+	Running          bool
+	Done             bool
+	Failed           bool
+	ErrMsg           string
+	CustomPathMode   bool
+	CustomPath       string
+	PreflightLoading bool
+	Preflight        pio.PreflightInfo
+	Steps            [3]SetupStep
+	Progress         float64
+	Logs             []string
+	cancel           context.CancelFunc
 }
 
 // ClangdInstallState tracks optional clangd C/C++ language server installation & status.
@@ -160,7 +162,7 @@ type OpenTab struct {
 type App struct {
 	Win          *mygo.Window
 	themeApplied bool
-	lastCtx      *ui.Context
+	bootOnce     sync.Once
 
 	// Core services
 	PIO      *pio.Client
@@ -414,10 +416,14 @@ func NewApp() *App {
 	a.Registry.OnChange(func() {
 		a.invalidateUI()
 	})
-
-	// Detect PIO version & ports asynchronously on boot
-	go a.bootstrapAsync()
 	return a
+}
+
+// StartBootstrap begins asynchronous PIO/port/clangd/agent discovery safely after the native window is created.
+func (a *App) StartBootstrap() {
+	a.bootOnce.Do(func() {
+		go a.bootstrapAsync()
+	})
 }
 
 func (a *App) bootstrapAsync() {
@@ -463,6 +469,9 @@ func (a *App) Shutdown() {
 	a.stopWorkspaceWatcher()
 	if a.BuildCancel != nil {
 		a.BuildCancel()
+	}
+	if a.PIOInstall.cancel != nil {
+		a.PIOInstall.cancel()
 	}
 	if a.ClangdInstall.cancel != nil {
 		a.ClangdInstall.cancel()
@@ -1611,13 +1620,27 @@ func (a *App) applySetupLog(text string, isPartial bool, prog pio.ProgressUpdate
 	}
 }
 
-// OpenPIOInstaller opens the 1-click PlatformIO Core installer / runtime manager modal.
+// RefreshPIOPreflightAsync probes Python 3 / Homebrew availability off the UI thread.
+func (a *App) RefreshPIOPreflightAsync() {
+	a.PIOInstall.PreflightLoading = true
+	go func() {
+		pre := pio.CheckInstallPreflight()
+		a.updateUI(func() {
+			a.PIOInstall.Preflight = pre
+			a.PIOInstall.PreflightLoading = false
+		})
+	}()
+}
+
+// OpenPIOInstaller opens the 1-click PlatformIO Core installer / runtime manager modal without blocking the UI thread.
 func (a *App) OpenPIOInstaller() {
-	a.PIOInstall.Preflight = pio.CheckInstallPreflight()
 	if a.PIOInstall.CustomPath == "" {
 		a.PIOInstall.CustomPath = a.PIO.Binary()
 	}
 	a.PIOInstall.ModalOpen = true
+	if !a.PIOInstall.Running {
+		a.RefreshPIOPreflightAsync()
+	}
 }
 
 // StartPIOInstall launches the seamless 1-click PlatformIO Core install flow.
@@ -1626,10 +1649,11 @@ func (a *App) StartPIOInstall() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	prevPreflight := a.PIOInstall.Preflight
 	a.PIOInstall = PIOInstallState{
 		ModalOpen: true,
 		Running:   true,
-		Preflight: pio.CheckInstallPreflight(),
+		Preflight: prevPreflight,
 		Progress:  -1,
 		cancel:    cancel,
 		Steps: [3]SetupStep{
@@ -1641,6 +1665,59 @@ func (a *App) StartPIOInstall() {
 	a.beginActivity("install-pio", "platformio", "Installing PlatformIO Core", "Downloading official installer…", cancel)
 
 	go func() {
+		// Batch streaming installer logs (~20Hz max) so high-volume pip output never floods
+		// the Win32/macOS UI message queue or freezes the window.
+		var logMu sync.Mutex
+		var pendingLogs []string
+		flushLogs := func() {
+			logMu.Lock()
+			if len(pendingLogs) == 0 {
+				logMu.Unlock()
+				return
+			}
+			batch := pendingLogs
+			pendingLogs = nil
+			logMu.Unlock()
+
+			a.updateUI(func() {
+				if a.outputHasPartial && len(a.OutputLines) > 0 {
+					a.OutputLines = a.OutputLines[:len(a.OutputLines)-1]
+					a.outputHasPartial = false
+				}
+				for _, line := range batch {
+					a.OutputLines = append(a.OutputLines, line)
+					a.PIOInstall.Logs = append(a.PIOInstall.Logs, line)
+				}
+				if len(a.OutputLines) > 2000 {
+					const keep = 1500
+					copy(a.OutputLines, a.OutputLines[len(a.OutputLines)-keep:])
+					clear(a.OutputLines[keep:])
+					a.OutputLines = a.OutputLines[:keep]
+				}
+				if len(a.PIOInstall.Logs) > 8 {
+					a.PIOInstall.Logs = a.PIOInstall.Logs[len(a.PIOInstall.Logs)-8:]
+				}
+				a.OutputScroll.Y = math.MaxFloat32
+			})
+		}
+
+		stopFlush := make(chan struct{})
+		flushDone := make(chan struct{})
+		go func() {
+			defer close(flushDone)
+			ticker := time.NewTicker(60 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopFlush:
+					flushLogs()
+					return
+				case <-ticker.C:
+					flushLogs()
+				}
+			}
+		}()
+
 		bin, ver, err := a.PIO.InstallCore(ctx, pio.InstallCallbacks{
 			OnStep: func(idx int, detail string, prog float64) {
 				a.updateUI(func() {
@@ -1657,15 +1734,13 @@ func (a *App) StartPIOInstall() {
 				})
 			},
 			OnLog: func(line string) {
-				a.handleStreamLine(line)
-				a.updateUI(func() {
-					a.PIOInstall.Logs = append(a.PIOInstall.Logs, line)
-					if len(a.PIOInstall.Logs) > 8 {
-						a.PIOInstall.Logs = a.PIOInstall.Logs[len(a.PIOInstall.Logs)-8:]
-					}
-				})
+				logMu.Lock()
+				pendingLogs = append(pendingLogs, line)
+				logMu.Unlock()
 			},
 		})
+		close(stopFlush)
+		<-flushDone
 
 		a.updateUI(func() {
 			a.PIOInstall.Running = false
@@ -1708,33 +1783,39 @@ func (a *App) CancelPIOInstall() {
 	}
 }
 
-// ApplyCustomPIOPath validates and saves a user-supplied PlatformIO CLI binary path.
+// ApplyCustomPIOPath validates and saves a user-supplied PlatformIO CLI binary path asynchronously.
 func (a *App) ApplyCustomPIOPath() {
 	p := strings.TrimSpace(a.PIOInstall.CustomPath)
 	if p == "" {
 		return
 	}
-	if st, err := os.Stat(p); err != nil || st.IsDir() {
-		a.queueToast("Invalid PIO Path", "File does not exist: "+p, true)
-		return
-	}
-	a.PIO.SetBinary(p)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ver, err := a.PIO.Version(ctx)
-	if err != nil {
-		a.queueToast("Invalid PIO Binary", err.Error(), true)
-		return
-	}
-	a.PIOAvailable = true
-	a.PIOVersion = ver
-	a.Prefs.PIOPath = p
-	a.SaveAppState()
-	a.PIOInstall.Done = true
-	a.PIOInstall.Failed = false
-	a.PIOInstall.ModalOpen = false
-	a.queueToast("PlatformIO Connected", ver, false)
-	a.RefreshPlatformsAsync()
+	go func() {
+		if st, err := os.Stat(p); err != nil || st.IsDir() {
+			a.queueToast("Invalid PIO Path", "File does not exist: "+p, true)
+			return
+		}
+		prev := a.PIO.Binary()
+		a.PIO.SetBinary(p)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ver, err := a.PIO.Version(ctx)
+		cancel()
+		if err != nil {
+			a.PIO.SetBinary(prev)
+			a.queueToast("Invalid PIO Binary", err.Error(), true)
+			return
+		}
+		a.updateUI(func() {
+			a.PIOAvailable = true
+			a.PIOVersion = ver
+			a.Prefs.PIOPath = p
+			a.SaveAppState()
+			a.PIOInstall.Done = true
+			a.PIOInstall.Failed = false
+			a.PIOInstall.ModalOpen = false
+		})
+		a.queueToast("PlatformIO Connected", ver, false)
+		a.RefreshPlatformsAsync()
+	}()
 }
 
 func (a *App) startPIOTask(kind, target, title, detail string, requireProject bool, fn func(ctx context.Context) (string, error), onDone func(out string, err error)) {
@@ -3608,6 +3689,29 @@ func (a *App) CopyRelPath(path string) {
 	a.queueToast("Copied Path", rel, false)
 }
 
+// openExternalURL opens an http/https URL in the system default browser asynchronously.
+func openExternalURL(u string) {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		return
+	}
+	go func() {
+		var cmd *exec.Cmd
+		switch runtime.GOOS {
+		case "darwin":
+			cmd = exec.Command("open", u)
+		case "linux":
+			cmd = exec.Command("xdg-open", u)
+		case "windows":
+			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+		default:
+			return
+		}
+		procutil.HideWindow(cmd)
+		_ = cmd.Start()
+	}()
+}
+
 // RevealInFileManager opens Finder / system file manager highlighting path.
 func (a *App) RevealInFileManager(path string) {
 	clean := filepath.Clean(path)
@@ -3622,7 +3726,9 @@ func (a *App) RevealInFileManager(path string) {
 			}
 			_ = exec.Command("xdg-open", dir).Run()
 		case "windows":
-			_ = exec.Command("explorer", "/select,"+clean).Run()
+			cmd := exec.Command("explorer", "/select,"+clean)
+			procutil.HideWindow(cmd)
+			_ = cmd.Start()
 		}
 	}()
 }

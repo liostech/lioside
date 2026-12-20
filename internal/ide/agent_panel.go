@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -846,16 +844,7 @@ func (a *App) openMarkdownLink(dest string) {
 		return
 	}
 	if strings.HasPrefix(dest, "http://") || strings.HasPrefix(dest, "https://") {
-		go func(u string) {
-			switch runtime.GOOS {
-			case "darwin":
-				_ = exec.Command("open", u).Start()
-			case "linux":
-				_ = exec.Command("xdg-open", u).Start()
-			case "windows":
-				_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
-			}
-		}(dest)
+		openExternalURL(dest)
 		return
 	}
 

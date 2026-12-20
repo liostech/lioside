@@ -152,8 +152,6 @@ func main() {
 					{Label: "Refresh Serial Ports", Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 						app.RefreshPorts()
 					}},
-					mygo.Separator(),
-					updater.MenuItem(),
 				},
 			},
 			{Role: mygo.RoleWindowMenu},
@@ -162,16 +160,20 @@ func main() {
 		_ = mygo.App.Dock.SetIcon(iconPNG)
 
 		app.Win = mygo.NewWindow(mygo.WindowOptions{
-			Title:         "lioside",
-			Width:         1360,
-			Height:        860,
-			MinWidth:      920,
-			MinHeight:     580,
-			TitleBarStyle: mygo.TitleBarHidden,
-			StateKey:      "lioside-main",
-			Content:       ui.View(app.View),
+			Title:           "lioside",
+			Width:           1360,
+			Height:          860,
+			MinWidth:        920,
+			MinHeight:       580,
+			TitleBarStyle:   mygo.TitleBarHidden,
+			TitleBarHeight:  36,
+			AutoHideMenuBar: true,
+			BackgroundColor: "#1e222a",
+			StateKey:        "lioside-main",
+			Content:         ui.View(app.View),
 		})
 		_ = app.Win.SetIcon(iconPNG)
+		app.StartBootstrap()
 	})
 
 	defer app.Shutdown()

@@ -11,9 +11,26 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/liostech/lioside/internal/procutil"
 )
+
+func pioBaseEnv() []string {
+	return append(os.Environ(),
+		"PYTHONUNBUFFERED=1",
+		"PYTHONIOENCODING=utf-8",
+		"PYTHONUTF8=1",
+		"NO_COLOR=1",
+		"PYTHONWARNINGS=ignore",
+		"PIP_NO_INPUT=1",
+		"PIP_DISABLE_PIP_VERSION_CHECK=1",
+		"PIP_PROGRESS_BAR=off",
+	)
+}
 
 var ansiRegexp = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
@@ -24,14 +41,16 @@ func StripANSI(s string) string {
 
 // Client wraps PlatformIO Core CLI operations with streaming output and JSON parsing.
 type Client struct {
-	mu      sync.RWMutex
-	binPath string
+	mu         sync.RWMutex
+	binPath    string
+	discovered bool
 }
 
 // NewClient discovers the PlatformIO CLI binary if present on the system.
 func NewClient() *Client {
 	c := &Client{}
 	c.binPath = discoverPIOBinary()
+	c.discovered = true
 	return c
 }
 
@@ -44,6 +63,13 @@ func discoverPIOBinary() string {
 			filepath.Join(exeDir, "pio", "bin", "pio"),
 			filepath.Join(exeDir, "runtime", "pio", "bin", "pio"),
 			filepath.Join(exeDir, "pio"),
+		}
+		if runtime.GOOS == "windows" {
+			bundled = append([]string{
+				filepath.Join(exeDir, "pio", "Scripts", "pio.exe"),
+				filepath.Join(exeDir, "runtime", "pio", "Scripts", "pio.exe"),
+				filepath.Join(exeDir, "pio.exe"),
+			}, bundled...)
 		}
 		for _, c := range bundled {
 			if st, err := os.Stat(c); err == nil && !st.IsDir() {
@@ -61,13 +87,20 @@ func discoverPIOBinary() string {
 
 	// 3. Check official isolated ~/.platformio/penv & common install locations
 	home, _ := os.UserHomeDir()
-	candidates := []string{
+	var candidates []string
+	if runtime.GOOS == "windows" {
+		candidates = append(candidates,
+			filepath.Join(home, ".platformio", "penv", "Scripts", "pio.exe"),
+			filepath.Join(home, ".platformio", "penv", "Scripts", "platformio.exe"),
+		)
+	}
+	candidates = append(candidates,
 		filepath.Join(home, ".platformio", "penv", "bin", "pio"),
 		filepath.Join(home, ".platformio", "penv", "bin", "platformio"),
 		filepath.Join(home, ".local", "bin", "pio"),
 		"/opt/homebrew/bin/pio",
 		"/usr/local/bin/pio",
-	}
+	)
 	for _, c := range candidates {
 		if st, err := os.Stat(c); err == nil && !st.IsDir() {
 			return c
@@ -80,16 +113,16 @@ func discoverPIOBinary() string {
 func (c *Client) Binary() string {
 	c.mu.RLock()
 	p := c.binPath
+	done := c.discovered
 	c.mu.RUnlock()
-	if p != "" {
+	if p != "" || done {
 		return p
 	}
 	p = discoverPIOBinary()
-	if p != "" {
-		c.mu.Lock()
-		c.binPath = p
-		c.mu.Unlock()
-	}
+	c.mu.Lock()
+	c.binPath = p
+	c.discovered = true
+	c.mu.Unlock()
 	return p
 }
 
@@ -105,7 +138,10 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 		return "", errors.New("PlatformIO CLI (pio) not found in PATH or ~/.platformio")
 	}
 	cmd := exec.CommandContext(ctx, bin, "--version")
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1", "PYTHONWARNINGS=ignore")
+	procutil.HideWindow(cmd)
+	cmd.Stdin = bytes.NewReader(nil)
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Env = pioBaseEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -150,10 +186,13 @@ func (c *Client) Run(ctx context.Context, dir string, args ...string) (string, e
 		return "", errors.New("PlatformIO CLI (pio) not found in PATH or ~/.platformio")
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	procutil.HideWindow(cmd)
+	cmd.Stdin = bytes.NewReader(nil)
+	cmd.WaitDelay = 3 * time.Second
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1", "PYTHONWARNINGS=ignore")
+	cmd.Env = pioBaseEnv()
 	out, err := cmd.CombinedOutput()
 	return StripANSI(string(out)), err
 }
@@ -176,10 +215,13 @@ func (c *Client) RunStreamingProgress(ctx context.Context, dir string, args []st
 		return "", err
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	procutil.HideWindow(cmd)
+	cmd.Stdin = bytes.NewReader(nil)
+	cmd.WaitDelay = 3 * time.Second
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1", "PYTHONWARNINGS=ignore")
+	cmd.Env = pioBaseEnv()
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
@@ -269,10 +311,13 @@ func (c *Client) RunJSON(ctx context.Context, dir string, args []string, dst any
 		return errors.New("PlatformIO CLI (pio) not found")
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	procutil.HideWindow(cmd)
+	cmd.Stdin = bytes.NewReader(nil)
+	cmd.WaitDelay = 3 * time.Second
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1", "PYTHONWARNINGS=ignore")
+	cmd.Env = pioBaseEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

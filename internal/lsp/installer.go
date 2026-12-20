@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/liostech/lioside/internal/procutil"
 )
 
 const (
@@ -121,7 +123,9 @@ func CheckClangdStatus(customPath string) ClangdInfo {
 	if bin != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if out, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput(); err == nil {
+		cmd := exec.CommandContext(ctx, bin, "--version")
+		procutil.HideWindow(cmd)
+		if out, err := cmd.CombinedOutput(); err == nil {
 			first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
 			info.Version = strings.TrimSpace(first)
 		}

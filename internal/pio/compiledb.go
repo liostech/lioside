@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/liostech/lioside/internal/procutil"
 )
 
 type compileCommandEntry struct {
@@ -227,6 +229,7 @@ func extractToolchainSystemIncludes(compilerPath string, isCXX bool) []string {
 		langArg = "c++"
 	}
 	cmd := exec.CommandContext(ctx, compilerPath, "-E", "-x", langArg, "-", "-v")
+	procutil.HideWindow(cmd)
 	cmd.Stdin = bytes.NewReader(nil)
 	out, _ := cmd.CombinedOutput()
 

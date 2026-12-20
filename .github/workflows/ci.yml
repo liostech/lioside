@@ -43,7 +43,11 @@ jobs:
         shell: bash
         run: CGO_ENABLED=0 go vet ./...
 
-      - name: Unit Tests
+      - name: MyGo UI Lifetime Vet
+        shell: bash
+        run: CGO_ENABLED=0 go run github.com/egoist/mygo/cmd/mygo@v0.11.1 vet .
+
+      - name: Unit & UI E2E Tests
         shell: bash
         run: CGO_ENABLED=0 go test -v ./...
 
@@ -155,6 +159,22 @@ jobs:
           $ver = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
           ./scripts/package-windows.ps1 -Arch "${{ matrix.arch }}" -Version $ver -DistDir dist
           Get-ChildItem dist
+
+      - name: Windows Packaged GUI E2E (Freeze / Hang & Screenshot Verification)
+        shell: pwsh
+        run: ./scripts/e2e-windows.ps1 -DistDir dist
+
+      - name: Upload Windows E2E Screenshots & Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lioside-windows-${{ matrix.arch }}-e2e
+          path: |
+            dist/e2e-windows*.png
+            dist/e2e-hung-*.png
+            dist/e2e-windows.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - uses: actions/upload-artifact@v4
         with:

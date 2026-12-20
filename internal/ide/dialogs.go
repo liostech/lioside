@@ -378,9 +378,19 @@ func (a *App) renderPIOInstallModal(c *ui.Context) {
 				ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(6).
 					Background(Colors.Dock).Border(1, Colors.Border).
 					Children(func() {
-						ui.Text(c, "SYSTEM PREFLIGHT").FontSize(10).FontWeight(700).TextColor(Colors.TextDim)
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "SYSTEM PREFLIGHT").FontSize(10).FontWeight(700).TextColor(Colors.TextDim).Grow(1)
+							if !st.PreflightLoading {
+								if compactBtn(c, "Re-check", false).Tooltip("Re-scan Python 3 & PlatformIO paths").Clicked() {
+									a.RefreshPIOPreflightAsync()
+								}
+							}
+						})
 						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-							if st.Preflight.HasPython {
+							if st.PreflightLoading {
+								ui.Spinner(c).FontSize(11).TextColor(Colors.Accent).Label("Checking Python 3")
+								ui.Text(c, "Checking Python 3 environment…").FontSize(11.5).TextColor(Colors.TextMuted)
+							} else if st.Preflight.HasPython {
 								ui.Icon(c, icCheck).FontSize(12).TextColor(Colors.Success)
 								ui.Text(c, st.Preflight.PythonVersion).FontSize(11.5).TextColor(Colors.Text)
 								ui.Box(c).Grow(1)
@@ -392,7 +402,10 @@ func (a *App) renderPIOInstallModal(c *ui.Context) {
 								ui.Text(c, st.Preflight.BrewPath).Font(a.MonoFont()).FontSize(10.5).TextColor(Colors.TextDim)
 							} else {
 								ui.Icon(c, icErrorCircle).FontSize(12).TextColor(Colors.Danger)
-								ui.Text(c, "Python 3.6+ not found on PATH").FontSize(11.5).TextColor(Colors.Danger)
+								ui.Text(c, "Python 3.6+ not found on PATH").FontSize(11.5).TextColor(Colors.Danger).Grow(1)
+								if compactBtn(c, "Get Python 3…", false).Tooltip("Open python.org downloads").Clicked() {
+									openExternalURL("https://www.python.org/downloads/")
+								}
 							}
 						})
 						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {

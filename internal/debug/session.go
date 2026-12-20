@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/liostech/lioside/internal/pio"
+	"github.com/liostech/lioside/internal/procutil"
 )
 
 // Breakpoint identifies a source-line breakpoint.
@@ -68,6 +69,7 @@ func (s *Session) Start(projectDir, env string, breakpoints []Breakpoint, onLine
 	}
 
 	cmd := exec.CommandContext(ctx, s.pioClient.Binary(), args...)
+	procutil.HideWindow(cmd)
 	cmd.Dir = projectDir
 	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1")
 

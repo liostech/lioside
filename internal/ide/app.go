@@ -19,7 +19,6 @@ import (
 
 // View renders the entire lioside native GPU window in a Zed-authentic layout.
 func (a *App) View(c *ui.Context) {
-	a.lastCtx = c
 	if !a.themeApplied {
 		th := NewZedTheme()
 		if a.Prefs.UIFontSize >= 10 && a.Prefs.UIFontSize <= 16 {

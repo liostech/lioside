@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/liostech/lioside/internal/procutil"
 	"github.com/liostech/lioside/pkg/ext"
 )
 
@@ -108,6 +109,7 @@ func (c *Client) Start(ctx context.Context, rootDir string) error {
 		args = append(args, "--compile-commands-dir="+rootDir)
 	}
 	cmd := exec.Command(bin, args...)
+	procutil.HideWindow(cmd)
 	if rootDir != "" {
 		cmd.Dir = rootDir
 	}

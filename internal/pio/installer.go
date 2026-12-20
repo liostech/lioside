@@ -1,7 +1,7 @@
 package pio
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/liostech/lioside/internal/procutil"
 )
 
 const OfficialInstallerURL = "https://raw.githubusercontent.com/platformio/platformio-core-installer/master/get-platformio.py"
@@ -21,6 +23,7 @@ const OfficialInstallerURL = "https://raw.githubusercontent.com/platformio/platf
 type PreflightInfo struct {
 	HasPython     bool
 	PythonPath    string
+	PythonArgs    []string
 	PythonVersion string
 	HasBrew       bool
 	BrewPath      string
@@ -36,16 +39,73 @@ func CheckInstallPreflight() PreflightInfo {
 	}
 	info := PreflightInfo{TargetPath: target}
 
-	for _, py := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(py); err == nil {
-			out, err := exec.Command(p, "--version").CombinedOutput()
-			ver := strings.TrimSpace(string(out))
-			if err == nil && strings.HasPrefix(ver, "Python 3.") {
-				info.HasPython = true
-				info.PythonPath = p
-				info.PythonVersion = ver
-				break
+	type pyCand struct {
+		bin     string
+		runArgs []string
+	}
+	cands := []pyCand{
+		{bin: "python3"},
+		{bin: "python"},
+	}
+	if runtime.GOOS == "windows" {
+		cands = append(cands, pyCand{bin: "py", runArgs: []string{"-3"}})
+		// Also probe standard non-PATH Windows Python 3 install directories.
+		var globs []string
+		if lad := os.Getenv("LocalAppData"); lad != "" {
+			globs = append(globs, filepath.Join(lad, "Programs", "Python", "Python3*", "python.exe"))
+		}
+		if pf := os.Getenv("ProgramFiles"); pf != "" {
+			globs = append(globs, filepath.Join(pf, "Python3*", "python.exe"))
+		}
+		globs = append(globs, `C:\Python3*\python.exe`)
+		for _, pattern := range globs {
+			if matches, err := filepath.Glob(pattern); err == nil {
+				// Prefer newest version first (reverse alphabetical order for Python313 > Python312 > ...).
+				for i := len(matches) - 1; i >= 0; i-- {
+					cands = append(cands, pyCand{bin: matches[i]})
+				}
 			}
+		}
+	}
+	seen := make(map[string]bool)
+	for _, cand := range cands {
+		p := cand.bin
+		if !filepath.IsAbs(p) {
+			found, err := exec.LookPath(p)
+			if err != nil {
+				continue
+			}
+			p = found
+		} else {
+			if st, err := os.Stat(p); err != nil || st.IsDir() {
+				continue
+			}
+		}
+		key := strings.ToLower(filepath.Clean(p))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		// Never invoke Windows Store App Execution Alias stubs (\Microsoft\WindowsApps\python*.exe),
+		// which can launch Microsoft Store or block/hang GUI apps without Python installed.
+		if runtime.GOOS == "windows" && strings.Contains(key, `\microsoft\windowsapps\`) {
+			continue
+		}
+		verArgs := append(append([]string(nil), cand.runArgs...), "--version")
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		cmd := exec.CommandContext(ctx, p, verArgs...)
+		procutil.HideWindow(cmd)
+		cmd.Stdin = bytes.NewReader(nil)
+		cmd.WaitDelay = 2 * time.Second
+		out, err := cmd.CombinedOutput()
+		cancel()
+		ver := strings.TrimSpace(string(out))
+		if err == nil && strings.HasPrefix(ver, "Python 3.") {
+			info.HasPython = true
+			info.PythonPath = p
+			info.PythonArgs = cand.runArgs
+			info.PythonVersion = ver
+			break
 		}
 	}
 	if p, err := exec.LookPath("brew"); err == nil {
@@ -59,6 +119,7 @@ func CheckInstallPreflight() PreflightInfo {
 func (c *Client) SetBinary(path string) {
 	c.mu.Lock()
 	c.binPath = strings.TrimSpace(path)
+	c.discovered = true
 	c.mu.Unlock()
 }
 
@@ -67,6 +128,7 @@ func (c *Client) Rediscover() string {
 	p := discoverPIOBinary()
 	c.mu.Lock()
 	c.binPath = p
+	c.discovered = true
 	c.mu.Unlock()
 	return p
 }
@@ -104,6 +166,9 @@ func (c *Client) InstallCore(ctx context.Context, cb InstallCallbacks) (string, 
 				return "", "", fmt.Errorf("brew install platformio: %w", err)
 			}
 		} else {
+			if runtime.GOOS == "windows" {
+				return "", "", errors.New("Python 3.6+ is required to install PlatformIO Core. Install Python 3 from python.org (check 'Add python.exe to PATH') or run: winget install Python.Python.3.12")
+			}
 			return "", "", errors.New("Python 3.6+ is required to install PlatformIO Core. Please install Python 3 first (python.org or brew install python)")
 		}
 	} else {
@@ -145,8 +210,9 @@ func (c *Client) InstallCore(ctx context.Context, cb InstallCallbacks) (string, 
 
 		// Step 1: Execute official isolated installer
 		step(1, "Creating ~/.platformio virtualenv & installing PlatformIO Core…", -1)
-		logLine(fmt.Sprintf("$ %s %s", pre.PythonPath, scriptPath))
-		if err := runCommandStream(ctx, pre.PythonPath, []string{scriptPath}, func(line string) {
+		pyArgs := append(append([]string(nil), pre.PythonArgs...), scriptPath)
+		logLine(fmt.Sprintf("$ %s %s", pre.PythonPath, strings.Join(pyArgs, " ")))
+		if err := runCommandStream(ctx, pre.PythonPath, pyArgs, func(line string) {
 			logLine(line)
 			low := strings.ToLower(line)
 			switch {
@@ -182,7 +248,10 @@ func (c *Client) InstallCore(ctx context.Context, cb InstallCallbacks) (string, 
 
 func runCommandStream(ctx context.Context, bin string, args []string, onLine func(string)) error {
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "NO_COLOR=1")
+	procutil.HideWindow(cmd)
+	cmd.Stdin = bytes.NewReader(nil)
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Env = pioBaseEnv()
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -194,11 +263,35 @@ func runCommandStream(ctx context.Context, bin string, args []string, onLine fun
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 0, 32*1024), 1024*1024)
-		for sc.Scan() {
-			if onLine != nil {
-				onLine(StripANSI(sc.Text()))
+		chunk := make([]byte, 4096)
+		var lineBuf []byte
+		emit := func() {
+			if len(lineBuf) == 0 {
+				return
+			}
+			text := strings.TrimSpace(StripANSI(string(lineBuf)))
+			lineBuf = lineBuf[:0]
+			if text != "" && onLine != nil {
+				onLine(text)
+			}
+		}
+		for {
+			n, rerr := pr.Read(chunk)
+			if n > 0 {
+				for _, b := range chunk[:n] {
+					if b == '\n' || b == '\r' {
+						emit()
+						continue
+					}
+					lineBuf = append(lineBuf, b)
+					if len(lineBuf) >= 8192 {
+						emit()
+					}
+				}
+			}
+			if rerr != nil {
+				emit()
+				return
 			}
 		}
 	}()

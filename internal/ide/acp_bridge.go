@@ -17,6 +17,7 @@ import (
 
 	"github.com/liostech/lioside/internal/acp"
 	"github.com/liostech/lioside/internal/pio"
+	"github.com/liostech/lioside/internal/procutil"
 	"github.com/liostech/lioside/internal/serial"
 	"github.com/liostech/lioside/internal/sim"
 	"github.com/liostech/lioside/pkg/ext"
@@ -1549,6 +1550,7 @@ func (a *App) acpTerminalCreate(params acp.TerminalCreateParams) (string, error)
 		cwd, _ = os.Getwd()
 	}
 	cmd := exec.Command(params.Command, params.Args...)
+	procutil.HideWindow(cmd)
 	cmd.Dir = cwd
 	env := os.Environ()
 	for _, kv := range params.Env {

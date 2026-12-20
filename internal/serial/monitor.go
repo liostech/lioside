@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/liostech/lioside/internal/pio"
+	"github.com/liostech/lioside/internal/procutil"
 )
 
 // Line represents a single received or transmitted serial monitor entry.
@@ -118,6 +119,7 @@ func (m *Monitor) connectPIO(port string, baud int, onLine func(Line), onState f
 		"--baud", fmt.Sprintf("%d", baud),
 		"--raw",
 	)
+	procutil.HideWindow(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
