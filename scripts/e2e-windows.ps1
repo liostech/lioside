@@ -168,10 +168,25 @@ try {
         Write-Log "Warning: liosim_native.dll not bundled beside lioside.exe (WASM fallback will be used)"
     }
 
-    # 0. Quick CLI flag smoke check
-    $verOut = & $Exe.FullName --version 2>&1
-    Write-Log "--version exit=$LASTEXITCODE output='$verOut'"
-    if ($LASTEXITCODE -ne 0) { throw "lioside.exe --version failed with exit code $LASTEXITCODE" }
+    # 0. Quick CLI flag smoke check (use ProcessStartInfo because lioside.exe is -H=windowsgui)
+    $verPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $verPsi.FileName = $Exe.FullName
+    $verPsi.Arguments = "--version"
+    $verPsi.WorkingDirectory = $ExeDir
+    $verPsi.UseShellExecute = $false
+    $verPsi.RedirectStandardOutput = $true
+    $verPsi.RedirectStandardError = $true
+    $verProc = [System.Diagnostics.Process]::Start($verPsi)
+    $verOut = $verProc.StandardOutput.ReadToEnd().Trim()
+    $verErr = $verProc.StandardError.ReadToEnd().Trim()
+    if (-not $verProc.WaitForExit(10000)) {
+        try { $verProc.Kill($true) } catch {}
+        throw "lioside.exe --version timed out after 10s"
+    }
+    Write-Log "--version exit=$($verProc.ExitCode) output='$verOut' stderr='$verErr'"
+    if ($verProc.ExitCode -ne 0 -or $verOut -notlike "lioside *") {
+        throw "lioside.exe --version failed (exit=$($verProc.ExitCode), out='$verOut', err='$verErr')"
+    }
 
     function Invoke-GUIScenario([string]$Name, [string[]]$ArgsList, [string]$ScreenshotName, [bool]$SendInteractions) {
         Write-Log "=== Scenario: $Name ==="
