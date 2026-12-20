@@ -395,6 +395,11 @@ func (a *App) renderPIOInstallModal(c *ui.Context) {
 								ui.Text(c, st.Preflight.PythonVersion).FontSize(11.5).TextColor(Colors.Text)
 								ui.Box(c).Grow(1)
 								ui.Text(c, st.Preflight.PythonPath).Font(a.MonoFont()).FontSize(10.5).TextColor(Colors.TextDim)
+							} else if st.Preflight.CanAutoPython {
+								ui.Icon(c, icCheck).FontSize(12).TextColor(Colors.Accent)
+								ui.Text(c, "Portable Python 3.12 (Auto-install)").FontSize(11.5).TextColor(Colors.Text)
+								ui.Box(c).Grow(1)
+								ui.Text(c, "Isolated ~21 MB, no manual setup").Font(a.MonoFont()).FontSize(10.5).TextColor(Colors.TextDim)
 							} else if st.Preflight.HasBrew {
 								ui.Icon(c, icCheck).FontSize(12).TextColor(Colors.Warning)
 								ui.Text(c, "Homebrew fallback ready").FontSize(11.5).TextColor(Colors.Text)

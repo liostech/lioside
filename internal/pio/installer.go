@@ -21,29 +21,38 @@ const OfficialInstallerURL = "https://raw.githubusercontent.com/platformio/platf
 
 // PreflightInfo reports system readiness for 1-click PlatformIO Core installation.
 type PreflightInfo struct {
-	HasPython     bool
-	PythonPath    string
-	PythonArgs    []string
-	PythonVersion string
-	HasBrew       bool
-	BrewPath      string
-	TargetPath    string
+	HasPython      bool
+	PythonPath     string
+	PythonArgs     []string
+	PythonVersion  string
+	CanAutoPython  bool
+	AutoPythonHint string
+	HasBrew        bool
+	BrewPath       string
+	TargetPath     string
 }
 
-// CheckInstallPreflight inspects local Python 3 / Homebrew availability for 1-click PIO setup.
+// CheckInstallPreflight inspects local Python 3 / Portable Python / Homebrew availability for 1-click PIO setup.
 func CheckInstallPreflight() PreflightInfo {
 	home, _ := os.UserHomeDir()
 	target := filepath.Join(home, ".platformio", "penv", "bin", "pio")
 	if runtime.GOOS == "windows" {
 		target = filepath.Join(home, ".platformio", "penv", "Scripts", "pio.exe")
 	}
-	info := PreflightInfo{TargetPath: target}
+	_, canAutoPy, autoPyHint := SelectPortablePythonTarget(runtime.GOOS, runtime.GOARCH)
+	info := PreflightInfo{
+		CanAutoPython:  canAutoPy,
+		AutoPythonHint: autoPyHint,
+		TargetPath:     target,
+	}
 
 	type pyCand struct {
 		bin     string
 		runArgs []string
 	}
 	cands := []pyCand{
+		// Prefer previously auto-installed isolated Portable Python first if present.
+		{bin: PortablePythonBinary("")},
 		{bin: "python3"},
 		{bin: "python"},
 	}
@@ -156,7 +165,39 @@ func (c *Client) InstallCore(ctx context.Context, cb InstallCallbacks) (string, 
 
 	pre := CheckInstallPreflight()
 
-	// Fallback to Homebrew if Python 3 is missing on macOS
+	// Automatically install isolated Portable Python 3.12 if system Python 3 is missing.
+	if !pre.HasPython && pre.CanAutoPython {
+		step(0, "Downloading Portable Python 3.12…", 0.05)
+		logLine("Python 3 not found — auto-installing isolated Portable Python 3.12 into " + PortablePythonDir())
+		pyBin, pyVer, err := InstallPortablePython(ctx, func(stage string, done, total int64) {
+			prog := -1.0
+			detail := stage
+			if total > 0 && done >= 0 {
+				ratio := float64(done) / float64(total)
+				if ratio > 1 {
+					ratio = 1
+				}
+				// Reserve 0.05..0.80 of Step 0 for Portable Python download/extract.
+				prog = 0.05 + ratio*0.75
+				detail = fmt.Sprintf("%s (%.1f / %.1f MB)", stage, float64(done)/(1024*1024), float64(total)/(1024*1024))
+			}
+			step(0, detail, prog)
+		})
+		if err != nil {
+			if !pre.HasBrew {
+				return "", "", fmt.Errorf("auto-install Portable Python 3.12: %w", err)
+			}
+			logLine("Portable Python auto-install failed (" + err.Error() + "); trying Homebrew fallback…")
+		} else {
+			pre.HasPython = true
+			pre.PythonPath = pyBin
+			pre.PythonArgs = nil
+			pre.PythonVersion = pyVer
+			logLine("Portable Python ready: " + pyBin + " (" + pyVer + ")")
+		}
+	}
+
+	// Fallback to Homebrew if Python 3 is still missing on macOS
 	if !pre.HasPython {
 		if pre.HasBrew {
 			step(0, "Python 3 not found — using Homebrew…", -1)
@@ -173,7 +214,7 @@ func (c *Client) InstallCore(ctx context.Context, cb InstallCallbacks) (string, 
 		}
 	} else {
 		// Step 0: Download official get-platformio.py installer
-		step(0, "Downloading get-platformio.py…", 0.1)
+		step(0, "Downloading get-platformio.py…", 0.85)
 		logLine("Downloading " + OfficialInstallerURL)
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, OfficialInstallerURL, nil)

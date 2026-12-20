@@ -7,15 +7,18 @@
 # Usage: pwsh -File scripts/e2e-windows.ps1 -DistDir dist
 
 param(
-    [string]$DistDir = "dist"
+    [string]$DistDir = "dist",
+    [string]$ArtifactDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $OutDir = Join-Path $RootDir $DistDir
-$LogPath = Join-Path $OutDir "e2e-windows.log"
+$ArtDir = if ([string]::IsNullOrWhiteSpace($ArtifactDir)) { $OutDir } else { Join-Path $RootDir $ArtifactDir }
+$LogPath = Join-Path $ArtDir "e2e-windows.log"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+New-Item -ItemType Directory -Force -Path $ArtDir | Out-Null
 
 function Write-Log([string]$msg) {
     $line = "[{0}] {1}" -f (Get-Date -Format "HH:mm:ss.fff"), $msg
@@ -243,7 +246,7 @@ try {
                 $ok = [Win32E2E]::PingResponsive($hwnd, 2500)
                 $sw.Stop()
                 if (-not $ok) {
-                    Save-WindowScreenshot $hwnd (Join-Path $OutDir "e2e-hung-$Name.png")
+                    Save-WindowScreenshot $hwnd (Join-Path $ArtDir "e2e-hung-$Name.png")
                     throw "Scenario '$Name': WINDOW FROZE / NOT RESPONDING on heartbeat #$i (SendMessageTimeout/IsHungAppWindow failed after $($sw.ElapsedMilliseconds)ms)"
                 }
                 Write-Log "Heartbeat #$i OK ($($sw.ElapsedMilliseconds)ms, CPU=$($proc.TotalProcessorTime.TotalMilliseconds)ms, WS=$([math]::Round($proc.WorkingSet64/1MB,1))MB)"
@@ -269,7 +272,7 @@ try {
                     }
                 } else {
                     if ($i -eq 4) {
-                        Save-WindowScreenshot $hwnd (Join-Path $OutDir "e2e-windows-pio-modal.png")
+                        Save-WindowScreenshot $hwnd (Join-Path $ArtDir "e2e-windows-pio-modal.png")
                         Write-Log "Sending Escape to dismiss PIO installer modal..."
                         [void][Win32E2E]::SetForegroundWindow($hwnd)
                         [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
@@ -278,7 +281,7 @@ try {
                 Start-Sleep -Milliseconds 500
             }
 
-            Save-WindowScreenshot $hwnd (Join-Path $OutDir $ScreenshotName)
+            Save-WindowScreenshot $hwnd (Join-Path $ArtDir $ScreenshotName)
 
             # Graceful shutdown via WM_CLOSE
             Write-Log "Sending WM_CLOSE to HWND=$hwnd..."

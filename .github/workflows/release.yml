@@ -121,6 +121,10 @@ jobs:
           ./scripts/package-windows.ps1 -Arch "${{ matrix.arch }}" -Version $ver -DistDir dist
           Get-ChildItem dist
 
+      - name: Windows Packaged GUI E2E Verification
+        shell: pwsh
+        run: ./scripts/e2e-windows.ps1 -DistDir dist -ArtifactDir e2e-out
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-${{ matrix.arch }}

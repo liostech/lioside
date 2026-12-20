@@ -1650,6 +1650,14 @@ func (a *App) StartPIOInstall() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	prevPreflight := a.PIOInstall.Preflight
+	step0Title := "Download official PlatformIO installer"
+	step0Detail := "get-platformio.py"
+	initActivityDetail := "Downloading official installer…"
+	if !prevPreflight.HasPython && prevPreflight.CanAutoPython {
+		step0Title = "Install Portable Python 3.12 & installer"
+		step0Detail = "~/.platformio/python3 (isolated)"
+		initActivityDetail = "Installing Portable Python 3.12…"
+	}
 	a.PIOInstall = PIOInstallState{
 		ModalOpen: true,
 		Running:   true,
@@ -1657,12 +1665,12 @@ func (a *App) StartPIOInstall() {
 		Progress:  -1,
 		cancel:    cancel,
 		Steps: [3]SetupStep{
-			{Title: "Download official PlatformIO installer", Detail: "get-platformio.py", Status: StepRunning},
+			{Title: step0Title, Detail: step0Detail, Status: StepRunning},
 			{Title: "Install isolated PlatformIO Core", Detail: "~/.platformio/penv (no sudo)", Status: StepPending},
 			{Title: "Verify CLI & refresh IDE", Detail: "pio --version", Status: StepPending},
 		},
 	}
-	a.beginActivity("install-pio", "platformio", "Installing PlatformIO Core", "Downloading official installer…", cancel)
+	a.beginActivity("install-pio", "platformio", "Installing PlatformIO Core", initActivityDetail, cancel)
 
 	go func() {
 		// Batch streaming installer logs (~20Hz max) so high-volume pip output never floods
