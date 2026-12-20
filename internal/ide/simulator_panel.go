@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +55,9 @@ type SimState struct {
 	PinoutModalOpen  bool
 	PinoutFilter     string
 	PartSearch       string
+	PartCategory     string
+	PartGrid         ui.GridState
+	partFilterKey    string
 	BoardPickerOpen  bool
 	BoardSearch      string
 	BoardScroll      ui.ScrollState
@@ -4267,16 +4271,65 @@ func (a *App) renderSimLogicStrip(c *ui.Context, b *sim.Bench) {
 		})
 }
 
+var (
+	simPartMetaOnce  sync.Once
+	simPartCats      []string
+	simPartCatCounts map[string]int
+)
+
+func simPartCategory(sp sim.PartSpec) string {
+	if sp.Category == "" {
+		return "Other"
+	}
+	return sp.Category
+}
+
+func simPartCatalogMeta() ([]string, map[string]int) {
+	simPartMetaOnce.Do(func() {
+		simPartCatCounts = map[string]int{}
+		for _, sp := range sim.PartCatalog() {
+			cat := simPartCategory(sp)
+			if _, ok := simPartCatCounts[cat]; !ok {
+				simPartCats = append(simPartCats, cat)
+			}
+			simPartCatCounts[cat]++
+		}
+		slices.Sort(simPartCats)
+	})
+	return simPartCats, simPartCatCounts
+}
+
 // renderAddSimComponentDialog lets the user add any 2D component to the simulator workbench.
+// Parts render in a fixed-height virtualized thumbnail grid so only the visible cards are built and painted.
 func (a *App) renderAddSimComponentDialog(c *ui.Context) {
 	if a.Sim == nil || !a.Sim.AddModalOpen {
 		return
 	}
+	catalog := sim.PartCatalog()
+	q := strings.ToLower(strings.TrimSpace(a.Sim.PartSearch))
+	cat := a.Sim.PartCategory
+	filtered := make([]sim.PartSpec, 0, len(catalog))
+	for _, sp := range catalog {
+		if cat != "" && simPartCategory(sp) != cat {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(sp.Name+" "+sp.Type+" "+sp.Category), q) {
+			continue
+		}
+		filtered = append(filtered, sp)
+	}
+	filterKey := cat + "\x00" + q
+	if a.Sim.partFilterKey != filterKey {
+		a.Sim.partFilterKey = filterKey
+		a.Sim.PartGrid.ScrollTo(0, ui.Start)
+	}
+	cats, counts := simPartCatalogMeta()
+
 	ui.DialogBase(c, &a.Sim.AddModalOpen, func(backdrop ui.Element, panel ui.Element) {
 		backdrop.Background(ui.RGBA(0, 0, 0, 0.55)).AlignItems(ui.Center).Justify(ui.Center)
 		panel.
-			Width(480).
-			MaxHeight(520).
+			Width(720).
+			Height(600).
 			Background(Colors.Dock).
 			Border(1, Colors.Border).
 			Radius(8).
@@ -4284,55 +4337,100 @@ func (a *App) renderAddSimComponentDialog(c *ui.Context) {
 			Gap(10).
 			Shadow(0, 14, 36, 0, ui.RGBA(0, 0, 0, 0.55)).
 			Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					ui.Text(c, fmt.Sprintf("Add Lioslab Component (%d parts)", len(sim.PartCatalog()))).FontSize(14).FontWeight(600).TextColor(Colors.Text).Grow(1)
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Text(c, "Add Lioslab Component").FontSize(14).FontWeight(600).TextColor(Colors.Text).Grow(1)
+					ui.Text(c, fmt.Sprintf("%d of %d parts", len(filtered), len(catalog))).
+						Font("monospace").FontSize(10.5).TextColor(Colors.TextDim).NoWrap()
 					if zedIconBtn(c, icClose, "Close", false).Clicked() {
 						a.Sim.AddModalOpen = false
 					}
 				})
 				ui.TextInput(c, &a.Sim.PartSearch).Placeholder("Search LED, button, OLED, TFT, breadboard, servo, sensor…").FillWidth()
-				q := strings.ToLower(strings.TrimSpace(a.Sim.PartSearch))
-				ui.Scroll(c).FillWidth().MaxHeight(390).Children(func() {
-					ui.Column(c).FillWidth().Gap(5).Children(func() {
-						shown := 0
-						for _, spec := range sim.PartCatalog() {
-							sp := spec
-							if q != "" && !strings.Contains(strings.ToLower(sp.Name+" "+sp.Type+" "+sp.Category), q) {
-								continue
-							}
-							shown++
-							if shown > 50 {
-								break
-							}
-							row := ui.ButtonBase(c).
-								FillWidth().Padding(7, 10).Gap(8).Radius(5).
-								Background(Colors.Surface).Border(1, Colors.BorderSub).
-								AlignItems(ui.Center).Cursor(ui.CursorPointer)
-							if row.Hovered() {
-								row.Background(Colors.SurfaceHov).Border(1, Colors.Border)
-							}
-							row.Children(func() {
-								ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-									ui.Text(c, sp.Name).FontSize(12).FontWeight(500).TextColor(Colors.Text)
-									var pinNames []string
-									for _, pp := range sp.Pins {
-										pinNames = append(pinNames, pp.Name)
-									}
-									pinSummary := strings.Join(pinNames, ", ")
-									if len(pinSummary) > 48 {
-										pinSummary = pinSummary[:48] + "…"
-									}
-									ui.Text(c, fmt.Sprintf("%s · %s · %s", sp.Category, sp.Type, pinSummary)).
-										Font("monospace").FontSize(10).TextColor(Colors.TextDim)
-								})
-								ui.Text(c, "+ Add").FontSize(11).FontWeight(500).TextColor(Colors.Accent)
-							})
-							if row.Clicked() {
-								a.AddSimComponent(sp.Type)
-							}
+
+				ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
+					renderCatChip := func(label, value string, count int) {
+						active := a.Sim.PartCategory == value
+						chip := ui.ButtonBase(c).Key("pc-"+value).
+							Padding(3, 8).Radius(4).Cursor(ui.CursorPointer).
+							Label("Filter " + label)
+						fg := Colors.TextMuted
+						if active {
+							chip.Background(Colors.Selected).Border(1, Colors.Accent)
+							fg = Colors.Accent
+						} else {
+							chip.Background(Colors.Surface).Border(1, Colors.BorderSub)
+						}
+						chip.Children(func() {
+							ui.Text(c, fmt.Sprintf("%s (%d)", label, count)).
+								FontSize(10.5).FontWeight(map[bool]int{true: 600, false: 400}[active]).
+								TextColor(fg).NoWrap()
+						})
+						if chip.Clicked() {
+							a.Sim.PartCategory = value
+						}
+					}
+					renderCatChip("All", "", len(catalog))
+					for _, name := range cats {
+						renderCatChip(name, name, counts[name])
+					}
+				})
+
+				if len(filtered) == 0 {
+					ui.Column(c).FillWidth().MinHeight(160).Grow(1).AlignItems(ui.Center).Justify(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, fmt.Sprintf("No components match %q", strings.TrimSpace(a.Sim.PartSearch))).
+							FontSize(12).TextColor(Colors.TextMuted)
+						if zedGhostBtn(c, nil, "Clear Filters", false).Clicked() {
+							a.Sim.PartSearch = ""
+							a.Sim.PartCategory = ""
 						}
 					})
-				})
+					return
+				}
+
+				ui.GridView(c, &a.Sim.PartGrid, len(filtered), 132, 124, func(i int) {
+					sp := filtered[i]
+					svg := sim.PartSVG(sp.Type, "")
+					pinNames := make([]string, 0, len(sp.Pins))
+					for _, pp := range sp.Pins {
+						pinNames = append(pinNames, pp.Name)
+					}
+					pinSummary := strings.Join(pinNames, ", ")
+					if pinSummary == "" {
+						pinSummary = "No pins"
+					}
+					card := ui.ButtonBase(c).
+						Column().FillWidth().Grow(1).MinHeight(0).
+						Padding(7).Gap(4).Radius(6).
+						Background(Colors.Surface).Border(1, Colors.BorderSub).
+						AlignItems(ui.Stretch).Cursor(ui.CursorPointer).
+						Label("Add " + sp.Name).
+						Tooltip(fmt.Sprintf("%s · %s · Pins: %s", sp.Category, sp.Type, pinSummary))
+					if card.Hovered() {
+						card.Background(Colors.SurfaceHov).Border(1, Colors.Accent)
+					}
+					card.Children(func() {
+						ui.Box(c).FillWidth().Height(62).Padding(4).Radius(4).
+							Background(Colors.EditorBg).Border(1, Colors.BorderSub).
+							AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+							if svg != nil {
+								ui.Image(c, svg).FillWidth().Height(54).Fit(ui.Contain)
+							} else {
+								ui.Icon(c, icCpu).FontSize(18).TextColor(Colors.TextDim)
+							}
+						})
+						ui.Text(c, sp.Name).FontSize(11.5).FontWeight(500).TextColor(Colors.Text).NoWrap().Ellipsis("…")
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
+							ui.Box(c).Grow(1).MinWidth(0).Clip().Children(func() {
+								ui.Text(c, pinSummary).
+									Font("monospace").FontSize(9.5).TextColor(Colors.TextDim).NoWrap().Ellipsis("…")
+							})
+							ui.Text(c, "+ Add").FontSize(9.5).FontWeight(500).TextColor(Colors.Accent).NoWrap()
+						})
+					})
+					if card.Clicked() {
+						a.AddSimComponent(sp.Type)
+					}
+				}).Grow(1).FillWidth().MinHeight(0).Clip()
 			})
 	})
 }
