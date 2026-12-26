@@ -480,6 +480,7 @@ func (a *App) Shutdown() {
 		a.DisconnectAgent()
 	}
 	if a.Sim != nil {
+		a.CloseSim3D()
 		a.StopSimulation()
 		if a.Sim.Bench != nil && a.Sim.Bench.Net != nil {
 			a.Sim.Bench.Net.Close()

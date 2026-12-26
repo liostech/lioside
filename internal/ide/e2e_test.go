@@ -101,6 +101,23 @@ func TestE2EFullIDEWorkflow(t *testing.T) {
 	a.SetSimLayout(SimLayoutDock)
 	pump("sim-dock-return", 2)
 
+	// 3b. Optional 3D Studio lazy lifecycle: 0 overhead in 2D, lazy start in 2D+3D / 3D, full teardown back to 2D
+	if a.Sim.ViewMode != SimView2D || a.Sim.View3DServer != nil || a.Sim.View3DWebView != nil {
+		t.Fatalf("expected default 2D mode with zero 3D server/webview allocated")
+	}
+	a.SetSimViewMode(SimViewSplit)
+	if a.Sim.View3DServer == nil || a.Sim.View3DURL == "" {
+		t.Fatalf("expected optional 3D localhost bridge started in SimViewSplit")
+	}
+	pump("sim-2d-3d-split", 2)
+	a.SetSimViewMode(SimView3D)
+	pump("sim-3d-full", 2)
+	a.SetSimViewMode(SimView2D)
+	if a.Sim.View3DServer != nil || a.Sim.View3DURL != "" {
+		t.Fatalf("expected optional 3D bridge torn down when returning to SimView2D")
+	}
+	pump("sim-2d-return", 1)
+
 	// 4. Open Board Picker + Pinout Reference Modal + filter capabilities
 	a.Sim.BoardPickerOpen = true
 	pump("board-picker", 2)

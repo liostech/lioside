@@ -254,6 +254,13 @@ func (a *App) applyWorkspaceChanges(watchedRoot string, diff watchDiff) {
 		// 3. Hot-reload lioslab.json into the 2D Simulator Workbench if changed on disk
 		if parsedDiagram != nil {
 			a.hotReloadSimDiagram(parsedDiagram, diagramJSON)
+			a.notifySim3DProjectChanged()
+		}
+
+		// 3b. Hot-reload scene.tsx into the Optional 3D Studio if modified in editor or by AI
+		scenePath := filepath.Clean(filepath.Join(watchedRoot, "scene.tsx"))
+		if _, sceneChanged := fileContents[scenePath]; sceneChanged {
+			a.notifySim3DProjectChanged()
 		}
 
 		// 4. Refresh open editor tabs that changed on disk

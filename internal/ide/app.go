@@ -701,6 +701,7 @@ func (a *App) paletteItems() []command.Item {
 		{ID: "agent.settings", Title: "AI: Configure ACP Agents & LiteLLM Gateway…", Detail: "Set Base URL, API Key, Model, or custom ACP CLI", Keywords: "ai acp litellm openrouter gateway api key model"},
 		{ID: "pio.simulate", Title: "Simulator: Run / Toggle Lioslab 2D Workbench", Detail: "Emulate MCU firmware with 2D board, parts, wiring & OLED/TFT", Keywords: "simulator sim lioslab wasm emulate board led oled tft", Shortcut: a.CmdShortcut("pio.simulate")},
 		{ID: "sim.add_part", Title: "Simulator: Add 2D Component…", Detail: "Place LED, Button, Potentiometer, OLED, TFT, or Sensor", Keywords: "sim component part led button oled tft wire"},
+		{ID: "sim.toggle_3d", Title: "Simulator: Toggle Optional 3D Studio", Detail: "Open or unload the lazy-loaded Three.js 3D robotics simulator", Keywords: "sim 3d robot studio three webview scene tsx"},
 		{ID: "sim.export_vcd", Title: "Simulator: Export Logic Analyzer VCD", Detail: "Write sim_trace.vcd for GTKWave / PulseView", Keywords: "sim vcd logic analyzer waveform"},
 		{ID: "app.zoom_in", Title: "Editor: Increase Font Size", Detail: fmt.Sprintf("Current: %.0f px", a.Prefs.EditorFontSize), Keywords: "font zoom larger", Shortcut: a.CmdShortcut("editor.zoom_in")},
 		{ID: "app.zoom_out", Title: "Editor: Decrease Font Size", Detail: fmt.Sprintf("Current: %.0f px", a.Prefs.EditorFontSize), Keywords: "font zoom smaller", Shortcut: a.CmdShortcut("editor.zoom_out")},
@@ -874,6 +875,8 @@ func (a *App) dispatchCommand(id string) {
 	case "sim.add_part":
 		a.OpenSimulator()
 		a.Sim.AddModalOpen = true
+	case "sim.toggle_3d":
+		a.ToggleSim3D()
 	case "sim.export_vcd":
 		a.ExportSimVCD()
 	case "view.minimap":

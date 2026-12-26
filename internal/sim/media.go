@@ -493,6 +493,28 @@ func (c *VirtualCamera) GenerateGradientFrame(eng *Engine, shift int) error {
 	return nil
 }
 
+// SetLiveJPEGFrame injects an already-encoded JPEG frame (e.g. from the optional 3D Studio <Camera>)
+// directly into the emulated OV2640 / ESP32-CAM peripheral.
+func (c *VirtualCamera) SetLiveJPEGFrame(eng *Engine, jpegBytes []byte, source string) {
+	if len(jpegBytes) == 0 || len(jpegBytes) > 65536 {
+		return
+	}
+	cp := make([]byte, len(jpegBytes))
+	copy(cp, jpegBytes)
+	if source == "" {
+		source = "3D Studio Camera"
+	}
+	c.mu.Lock()
+	c.enabled = true
+	c.sourceName = source
+	c.frameJPEG = cp
+	c.mu.Unlock()
+	if eng != nil {
+		eng.SetCameraEnabled(true)
+		eng.SetCameraFrame(nil, cp, 0)
+	}
+}
+
 // Snapshot returns a UI-safe camera snapshot.
 func (c *VirtualCamera) Snapshot() CameraSnapshot {
 	c.mu.Lock()

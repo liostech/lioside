@@ -19,6 +19,7 @@ import (
 
 	"github.com/liostech/lioside/internal/serial"
 	"github.com/liostech/lioside/internal/sim"
+	"github.com/liostech/lioside/internal/sim3d"
 )
 
 // SimPortLabel is the virtual port name exposed in the IDE Port & Serial Monitor dropdowns.
@@ -103,6 +104,14 @@ type SimState struct {
 	PanX       float32
 	PanY       float32
 	Panning    bool
+
+	// Optional 3D Studio (lazy-loaded WebView + localhost SSE bridge; 0 MB when SimView2D)
+	ViewMode      int // SimView2D (default), SimViewSplit, SimView3D
+	View3DServer  *sim3d.Server
+	View3DWebView *mygo.WebView
+	View3DURL     string
+	View3DError   string
+	Scene3D       *sim3d.SceneData
 
 	// Direct 2D canvas interaction state (drag-and-drop, orthogonal wire segment/waypoint dragging & manual bends)
 	HoverTerminal        string
@@ -554,6 +563,7 @@ func (a *App) SwitchSimBoard(boardID string) {
 	a.Sim.Bench.OnUARTByte = a.handleSimUARTByte
 	a.Sim.Status = "Switched to " + b.Name
 	_ = sim.SaveDiagram(a.ProjectDir, d)
+	a.notifySim3DProjectChanged()
 }
 
 // AddSimComponent places a new 2D component on the workbench and opens its floating action pill.
@@ -566,6 +576,7 @@ func (a *App) AddSimComponent(partType string) {
 		a.Sim.AddModalOpen = false
 		a.Sim.Bench.MarkDirty()
 		_ = sim.SaveDiagram(a.ProjectDir, a.Sim.Bench.Diagram)
+		a.notifySim3DProjectChanged()
 		a.queueToast("Component Added", fmt.Sprintf("%s (%s) — click pins to wire or click the gear icon to configure.", inst.Label, inst.ID), false)
 	}
 }
@@ -581,6 +592,7 @@ func (a *App) RemoveSimComponent(partID string) {
 	}
 	a.Sim.Bench.MarkDirty()
 	_ = sim.SaveDiagram(a.ProjectDir, a.Sim.Bench.Diagram)
+	a.notifySim3DProjectChanged()
 }
 
 // SaveSimDiagram persists the current 2D board, parts, and wires to lioslab.json.
@@ -893,6 +905,10 @@ func (a *App) launchSimLoop() {
 				}
 				tUs := eng.TimeUs(ctx)
 				a.Sim.setVirtualTimeUs(tUs)
+				// Stream live actuator/display state to optional 3D Studio only when connected (zero overhead when off).
+				if a.Sim.View3DServer != nil && a.Sim.View3DServer.HasClients() {
+					a.pushSim3DBenchTick(tUs/1000.0, snapCounter%3 == 0)
+				}
 				uartChunk := a.takeSimUARTChunk()
 				var regs []sim.RegValue
 				if snapCounter%15 == 0 && a.Sim.CPUPopoverOpen {
@@ -966,6 +982,7 @@ func (a *App) StopSimulation() {
 		a.Sim.Bench.ResetLiveState()
 	}
 	a.Sim.Status = "Stopped"
+	a.notifySim3DClear()
 }
 
 func (a *App) hasAnyBreakpoints() bool {
@@ -1065,6 +1082,7 @@ func (a *App) ResetSimulation() {
 	a.Sim.mu.Unlock()
 	a.Sim.uartPartial = false
 	a.Sim.Status = "Reset"
+	a.notifySim3DClear()
 }
 
 func (a *App) handleSimUARTByte(uart uint32, b byte) {
@@ -1272,6 +1290,27 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 				}
 			})
 
+		// Optional 2D / 2D+3D / 3D Studio Mode Switcher (3D WebView is lazy-loaded and destroyed on return to 2D)
+		ui.Row(c).Gap(1).AlignItems(ui.Center).
+			Background(Colors.Surface).Radius(4).Padding(1, 2).
+			Border(1, Colors.BorderSub).Shrink(0).
+			Children(func() {
+				if zedGhostBtn(c, nil, "2D", a.Sim.ViewMode == SimView2D).Tooltip("Pure 2D Workbench (0 MB WebView overhead)").Clicked() {
+					a.SetSimViewMode(SimView2D)
+				}
+				if zedGhostBtn(c, nil, "2D+3D", a.Sim.ViewMode == SimViewSplit).Tooltip("Side-by-Side 2D Circuit + Optional 3D Studio").Clicked() {
+					a.SetSimViewMode(SimViewSplit)
+				}
+				if zedGhostBtn(c, nil, "3D", a.Sim.ViewMode == SimView3D).Tooltip("Full Optional 3D Studio (Three.js + scene.tsx)").Clicked() {
+					a.SetSimViewMode(SimView3D)
+				}
+				if a.Sim.ViewMode != SimView2D {
+					if zedGhostBtn(c, nil, "↗", false).Tooltip("Pop Out 3D Studio in System Browser").Clicked() {
+						a.OpenSim3DInBrowser()
+					}
+				}
+			})
+
 		// 3-Way Simulator Layout Switcher: Dock | Split | Full
 		ui.Row(c).Gap(1).AlignItems(ui.Center).
 			Background(Colors.Surface).Radius(4).Padding(1, 2).
@@ -1324,9 +1363,26 @@ func (a *App) renderSimulatorTab(c *ui.Context) {
 				})
 		}
 
-		// 2. Full-Width 2D Canvas (no permanent sidebar — settings appear via floating pill + popover!)
+		// 2. Simulator Viewport: Pure 2D (default), 2D+3D Split, or Full Optional 3D Studio
 		ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-			a.renderSimBenchCanvas(c, b, d)
+			switch a.Sim.ViewMode {
+			case SimView3D:
+				a.renderSim3DPane(c)
+			case SimViewSplit:
+				ui.Row(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+					ui.Column(c).Grow(45).FillHeight().MinWidth(0).MinHeight(0).
+						BorderWidth(0, 1, 0, 0).BorderColor(Colors.Border).
+						Children(func() {
+							a.renderSimBenchCanvas(c, b, d)
+						})
+					ui.Column(c).Grow(55).FillHeight().MinWidth(0).MinHeight(0).
+						Children(func() {
+							a.renderSim3DPane(c)
+						})
+				})
+			default:
+				a.renderSimBenchCanvas(c, b, d)
+			}
 			if a.Sim.ShowLogicStrip {
 				a.renderSimLogicStrip(c, b)
 			}
