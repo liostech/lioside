@@ -308,3 +308,256 @@ void loop() {
 		}
 	}
 }
+
+// TestRealACPAntigravityNeonRobotArm tests a live Antigravity ACP session explicitly pinned to a
+// Neon model, generating a 2-DOF Smart Robotic Arm Sorting Station (2 servos + SSD1306 OLED +
+// tactile button + LED+resistor + firmware + ERC audit + 3D Studio scene.tsx).
+func TestRealACPAntigravityNeonRobotArm(t *testing.T) {
+	if os.Getenv("LIOSIDE_REAL_ACP") != "1" {
+		t.Skip("set LIOSIDE_REAL_ACP=1 to run live ACP Neon integration test")
+	}
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "platformio.ini"), []byte(`[env:esp32-s3-devkitc-1]
+platform = espressif32
+board = esp32-s3-devkitc-1
+framework = arduino
+monitor_speed = 115200
+`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "src", "main.cpp"), []byte(`#include <Arduino.h>
+void setup() { Serial.begin(115200); }
+void loop() { delay(100); }
+`), 0o644)
+
+	// Install repo skill into the temp workspace
+	repoSkillPath := filepath.Join("..", "..", ".agents", "skills", "lioside-simulator-wiring", "SKILL.md")
+	if rawSkill, err := os.ReadFile(repoSkillPath); err == nil {
+		dstSkill := filepath.Join(dir, ".agents", "skills", "lioside-simulator-wiring", "SKILL.md")
+		_ = os.MkdirAll(filepath.Dir(dstSkill), 0o755)
+		_ = os.WriteFile(dstSkill, rawSkill, 0o644)
+	}
+
+	prefs := config.DefaultState()
+	prefs.AgentYoloMode = true
+	prefs.AgentAutoApproveRead = true
+
+	a := &App{
+		ProjectDir:  dir,
+		ProjectName: "NeonRobotArm",
+		ActiveEnv:   "esp32-s3-devkitc-1",
+		Prefs:       prefs,
+		Config: &pio.ProjectConfig{
+			Envs: []pio.EnvConfig{{Name: "esp32-s3-devkitc-1", Board: "esp32-s3-devkitc-1"}},
+		},
+		Sim:   newSimState(),
+		Agent: newAgentState(acp.PresetConfig{}, "antigravity"),
+	}
+	a.SyncSimDiagramForWorkspace()
+	defer a.CloseSim3D()
+	defer func() {
+		if a.Agent.MCPServer != nil {
+			_ = a.Agent.MCPServer.Close()
+		}
+		a.releaseAllAgentTerminals()
+	}()
+
+	profile := acp.FindProvider(acp.DiscoverProviders(acp.PresetConfig{}), "antigravity")
+	if !profile.Available {
+		t.Fatalf("Antigravity ACP CLI (agy) not found")
+	}
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(t.TempDir(), "lioside-test-bin")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/lioside")
+	buildCmd.Dir = repoRoot
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if bout, berr := buildCmd.CombinedOutput(); berr != nil {
+		t.Fatalf("failed to build lioside binary: %v\n%s", berr, string(bout))
+	}
+
+	var mu sync.Mutex
+	var mcpCalls []string
+	var replyText strings.Builder
+	var stderrLines []string
+
+	mcpSrv, err := acp.StartMCPServer(func(ctx context.Context, name string, args map[string]any) (string, error) {
+		rawArgs, _ := json.Marshal(args)
+		out, callErr := a.executeEmbeddedTool(ctx, name, args)
+		mu.Lock()
+		mcpCalls = append(mcpCalls, name+"("+string(rawArgs)+")")
+		mu.Unlock()
+		preview := out
+		if len(preview) > 220 {
+			preview = preview[:220] + "..."
+		}
+		t.Logf("[MCP] %s -> err=%v out=%s", name, callErr, strings.ReplaceAll(preview, "\n", " | "))
+		return out, callErr
+	})
+	if err != nil {
+		t.Fatalf("StartMCPServer failed: %v", err)
+	}
+	a.Agent.MCPServer = mcpSrv
+	rawMCP, _ := json.Marshal(acp.MCPServerStdio{
+		Name:    "lioside",
+		Command: binPath,
+		Args:    []string{"--mcp-bridge", mcpSrv.URL()},
+		Env:     []acp.EnvVar{},
+	})
+	profile.MCPServers = []json.RawMessage{rawMCP}
+
+	callbacks := a.makeACPCallbacks(nil)
+	callbacks.OnUpdate = func(ev acp.UpdateEvent) {
+		if ev.Kind == acp.UpdateTextChunk {
+			mu.Lock()
+			replyText.WriteString(ev.Text)
+			mu.Unlock()
+		}
+	}
+	callbacks.OnStderr = func(line string) {
+		if strings.TrimSpace(line) != "" {
+			mu.Lock()
+			stderrLines = append(stderrLines, line)
+			mu.Unlock()
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	sess, err := acp.StartStdioSession(ctx, profile, dir, callbacks)
+	if err != nil {
+		t.Fatalf("StartStdioSession failed: %v (stderr=%v)", err, stderrLines)
+	}
+	defer sess.Close()
+
+	// Discover config options & explicitly pin Antigravity ACP to a Neon model!
+	selectedModel := ""
+	opts := sess.ConfigOptions()
+	for _, opt := range opts {
+		var choiceNames []string
+		for _, ch := range opt.Choices {
+			choiceNames = append(choiceNames, ch.Name+" ("+ch.Value+")")
+		}
+		t.Logf("ACP ConfigOption id=%q category=%q current=%q choices=%v", opt.ID, opt.Category, opt.CurrentValue, choiceNames)
+		if opt.Category == "model" || strings.EqualFold(opt.ID, "model") {
+			for _, ch := range opt.Choices {
+				if strings.Contains(strings.ToLower(ch.Name+" "+ch.Value), "neon") {
+					updated, serr := sess.SetConfigOption(ctx, opt.ID, ch.Value)
+					if serr != nil {
+						t.Fatalf("SetConfigOption(%s=%s) failed: %v", opt.ID, ch.Value, serr)
+					}
+					selectedModel = ch.Name + " (" + ch.Value + ")"
+					for _, uo := range updated {
+						if uo.ID == opt.ID {
+							t.Logf("Switched model to: %s (current=%s)", selectedModel, uo.CurrentValue)
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	if selectedModel == "" {
+		t.Fatalf("no Neon model choice found in ACP ConfigOptions")
+	}
+
+	// Natural creative prompt — let Neon use skills + MCP tools autonomously!
+	userPrompt := "Buatkan proyek Smart 2-DOF Robotic Arm Sorting Station di ESP32-S3: " +
+		"pasang 2 servo (servo1 untuk base, servo2 untuk elbow), 1 layar OLED SSD1306 (oled1) untuk menampilkan sudut servo dan status mode, " +
+		"1 tombol tactile (btn1) untuk toggle mode Auto-Sort / Standby, dan 1 LED status (led1) lengkap dengan resistor seri 220 ohm (r1). " +
+		"Wiring semuanya di simulator Lioside, tulis firmware lengkap di src/main.cpp sesuai pin wiring (tidak perlu jalankan pio_build), " +
+		"pastikan ERC dan code check 0 warning, lalu buat scene 3D robot arm (scene.tsx) dengan 2 sendi SG90, layar OLED live, LED status, dan beberapa kubus pickup dinamis."
+
+	blocks, chips := a.buildAgentPromptBlocks(userPrompt)
+	t.Logf("Prompt context chips: %v | Model: %s", chips, selectedModel)
+
+	stopReason, err := sess.Prompt(ctx, blocks)
+	if err != nil {
+		t.Fatalf("ACP Prompt failed: %v (stderr=%v)", err, stderrLines)
+	}
+	t.Logf("ACP Neon Prompt completed: stopReason=%s | mcpCalls=%d", stopReason, len(mcpCalls))
+	t.Logf("MCP tools invoked:\n  - %s", strings.Join(mcpCalls, "\n  - "))
+	t.Logf("Assistant reply:\n%s", replyText.String())
+
+	diagRaw, err := os.ReadFile(filepath.Join(dir, "lioslab.json"))
+	if err != nil {
+		t.Fatalf("missing lioslab.json: %v", err)
+	}
+	t.Logf("--- Generated lioslab.json ---\n%s", string(diagRaw))
+	var diag sim.Diagram
+	if err := json.Unmarshal(diagRaw, &diag); err != nil {
+		t.Fatalf("invalid lioslab.json: %v", err)
+	}
+
+	mainCppRaw, err := os.ReadFile(filepath.Join(dir, "src", "main.cpp"))
+	if err != nil {
+		t.Fatalf("missing src/main.cpp: %v", err)
+	}
+	t.Logf("--- Generated src/main.cpp ---\n%s", string(mainCppRaw))
+
+	sceneRaw, err := os.ReadFile(filepath.Join(dir, "scene.tsx"))
+	if err != nil {
+		t.Fatalf("missing scene.tsx: %v", err)
+	}
+	t.Logf("--- Generated scene.tsx ---\n%s", string(sceneRaw))
+
+	// Strict validations
+	ercRep := sim.ValidateAndFixCircuit(&diag, false)
+	if !ercRep.OK {
+		t.Errorf("ERC warnings on generated circuit: %v", ercRep.Warnings)
+	}
+	partTypes := map[string]string{}
+	for _, p := range diag.Parts {
+		partTypes[p.ID] = p.Type
+	}
+	for id, wantType := range map[string]string{
+		"servo1": "servo",
+		"servo2": "servo",
+		"oled1":  "ssd1306",
+		"btn1":   "button",
+		"led1":   "led",
+		"r1":     "resistor",
+	} {
+		if got := partTypes[id]; got != wantType {
+			t.Errorf("part %q: got type %q, want %q (all=%v)", id, got, wantType, partTypes)
+		}
+	}
+
+	codeRep := sim.ValidateFirmwareCode(dir, &diag, "lioslab-wpa", "")
+	t.Logf("CodeCheck: ok=%v codePins=%v wiredPins=%v warnings=%v", codeRep.OK, codeRep.CodePins, codeRep.WiredPins, codeRep.Warnings)
+	if !codeRep.OK {
+		t.Errorf("firmware-vs-wiring warnings: %v", codeRep.Warnings)
+	}
+
+	sceneCode := string(sceneRaw)
+	ok, warns, errMsg := sim3d.ValidateSceneTSX(sceneCode)
+	if !ok || errMsg != "" || len(warns) > 0 {
+		t.Errorf("ValidateSceneTSX issues: ok=%v err=%q warns=%v", ok, errMsg, warns)
+	}
+	for _, mustContain := range []string{"<Arena", "<SG90", "servo1", "servo2", "oled1", "led1"} {
+		if !strings.Contains(sceneCode, mustContain) {
+			t.Errorf("expected scene.tsx to contain %q", mustContain)
+		}
+	}
+	if bunPath, err := exec.LookPath("bun"); err == nil {
+		cmd := exec.Command(bunPath, "build",
+			filepath.Join(dir, "scene.tsx"),
+			"--external", "lioslab/3d",
+			"--jsx-runtime", "classic",
+			"--jsx-factory", "h",
+			"--jsx-fragment", "Fragment",
+			"--outfile", filepath.Join(dir, "scene.out.js"),
+		)
+		if out, berr := cmd.CombinedOutput(); berr != nil {
+			t.Errorf("scene.tsx failed bun TSX compile check: %v\n%s", berr, string(out))
+		} else {
+			t.Logf("scene.tsx passed bun TSX compile check cleanly!")
+		}
+	}
+}
