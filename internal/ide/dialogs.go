@@ -275,6 +275,9 @@ func (a *App) renderDialogs(c *ui.Context) {
 
 	// 8. Linux 1-Click USB Port Permission Auto-Fix Dialog
 	a.renderUSBPermDialog(c)
+
+	// 9. Lioslab Cloud Account / Credits, Share, and Store Modals
+	a.renderLioslabModals(c)
 }
 
 func (a *App) renderPIOInstallModal(c *ui.Context) {

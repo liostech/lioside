@@ -55,6 +55,8 @@ var (
 	icRotateCW     = svgIcon(`<path d="M13.2 7.8A5.2 5.2 0 1 1 11.7 4.1"/><path d="M13.2 2.6v3h-3"/>`)
 	icCopy         = svgIcon(`<rect x="5.4" y="5.4" width="7.8" height="7.8" rx="1.4"/><path d="M3.8 10.6H3.4A1.4 1.4 0 0 1 2 9.2V3.4A1.4 1.4 0 0 1 3.4 2h5.8a1.4 1.4 0 0 1 1.4 1.4v.4"/>`)
 	icActivity     = svgIcon(`<path d="M1.8 8h2.6l1.8-4.5 2.6 9 1.8-4.5h3.6"/>`)
+	icShare        = svgIcon(`<circle cx="12" cy="3.8" r="1.8"/><circle cx="4" cy="8" r="1.8"/><circle cx="12" cy="12.2" r="1.8"/><path d="M5.6 7.1 10.4 4.7M5.6 8.9 10.4 11.3"/>`)
+	icUser         = svgIcon(`<circle cx="8" cy="5.4" r="2.6"/><path d="M3.2 13.4c.7-2.4 2.6-3.6 4.8-3.6s4.1 1.2 4.8 3.6"/>`)
 	icZap          = svgIcon(`<path d="M8.8 1.8 3.2 9h4.6l-.8 5.2 5.8-7.2H8.2l.6-5.2Z"/>`)
 	icFit          = svgIcon(`<path d="M2.5 5.5V2.5h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3"/>`)
 	icWifi         = svgIcon(`<path d="M2.2 6.2a8.2 8.2 0 0 1 11.6 0M4.5 8.8a5 5 0 0 1 7 0M6.8 11.4a1.8 1.8 0 0 1 2.4 0"/><circle cx="8" cy="13.2" r="0.6" fill="currentColor"/>`)

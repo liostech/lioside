@@ -56,7 +56,7 @@ type AppState struct {
 	PIOPath    string `json:"pio_path,omitempty"`
 	ClangdPath string `json:"clangd_path,omitempty"`
 
-	// AI Assistant (ACP v1 + LiteLLM / OpenAI-compatible Gateway)
+	// AI Assistant (Lioslab AI Credits + ACP v1 + LiteLLM / OpenAI-compatible Gateway)
 	ActiveAgentID        string `json:"active_agent_id,omitempty"`
 	AgentAutoApproveRead bool   `json:"agent_auto_approve_read"`
 	AgentYoloMode        bool   `json:"agent_yolo_mode"`
@@ -67,6 +67,12 @@ type AppState struct {
 	GatewayModel         string `json:"gateway_model,omitempty"`
 	GatewayThinkingLevel string `json:"gateway_thinking_level,omitempty"`
 	GatewayTopUpURL      string `json:"gateway_topup_url,omitempty"`
+
+	// Lioslab Cloud Account (shared AI credits, Share links, and store.lioslab.dev)
+	LioslabLabOrigin   string `json:"lioslab_lab_origin,omitempty"`
+	LioslabStoreOrigin string `json:"lioslab_store_origin,omitempty"`
+	LioslabToken       string `json:"lioslab_token,omitempty"`
+	LioslabAIModel     string `json:"lioslab_ai_model,omitempty"`
 }
 
 // DefaultState returns sensible Zed-compact defaults with embedded JetBrains Mono.
@@ -96,11 +102,14 @@ func DefaultState() AppState {
 		SerialShowTime:       true,
 		SerialShowHex:        false,
 		SerialLineEnding:     "NL (\\n)",
-		ActiveAgentID:        "litellm",
+		ActiveAgentID:        "lioslab",
 		AgentAutoApproveRead: true,
 		GatewayBaseURL:       "http://localhost:4000/v1",
 		GatewayModel:         "claude-sonnet-4",
 		GatewayThinkingLevel: "medium",
+		LioslabLabOrigin:     "https://lioslab.dev",
+		LioslabStoreOrigin:   "https://store.lioslab.dev",
+		LioslabAIModel:       "lioslab-fast",
 	}
 }
 
@@ -143,7 +152,7 @@ func Save(path string, st AppState) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -178,7 +187,16 @@ func (s *AppState) Clamp() {
 		s.SimSpeed = "1x"
 	}
 	if s.ActiveAgentID == "" {
-		s.ActiveAgentID = "litellm"
+		s.ActiveAgentID = "lioslab"
+	}
+	if strings.TrimSpace(s.LioslabLabOrigin) == "" {
+		s.LioslabLabOrigin = "https://lioslab.dev"
+	}
+	if strings.TrimSpace(s.LioslabStoreOrigin) == "" {
+		s.LioslabStoreOrigin = "https://store.lioslab.dev"
+	}
+	if strings.TrimSpace(s.LioslabAIModel) == "" {
+		s.LioslabAIModel = "lioslab-fast"
 	}
 	if s.GatewayBaseURL == "" {
 		s.GatewayBaseURL = "http://localhost:4000/v1"

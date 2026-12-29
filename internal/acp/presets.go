@@ -140,11 +140,16 @@ type PresetConfig struct {
 	GatewayModel         string
 	GatewayThinkingLevel string
 	GatewayTopUpURL      string
+	LioslabBaseURL       string
+	LioslabToken         string
+	LioslabModel         string
+	LioslabTopUpURL      string
 }
 
 // DiscoverProviders returns the built-in AI assistant presets with live PATH detection.
 func DiscoverProviders(cfg PresetConfig) []ProviderProfile {
 	profiles := []ProviderProfile{
+		buildLioslabAIProfile(cfg),
 		buildLiteLLMProfile(cfg),
 		buildAntigravityProfile(),
 		buildClaudeProfile(),
@@ -152,6 +157,43 @@ func DiscoverProviders(cfg PresetConfig) []ProviderProfile {
 		buildCustomProfile(cfg),
 	}
 	return profiles
+}
+
+func buildLioslabAIProfile(cfg PresetConfig) ProviderProfile {
+	base := strings.TrimSpace(cfg.LioslabBaseURL)
+	if base == "" {
+		base = "https://lioslab.dev/api/ai/v1"
+	}
+	model := strings.TrimSpace(cfg.LioslabModel)
+	if model == "" {
+		model = "lioslab-fast"
+	}
+	topUp := strings.TrimSpace(cfg.LioslabTopUpURL)
+	if topUp == "" {
+		topUp = "https://lioslab.dev/pricing"
+	}
+	tok := strings.TrimSpace(cfg.LioslabToken)
+	note := "Connected to Lioslab shared AI credits"
+	if tok == "" {
+		note = "Sign in with Lioslab to use shared AI credits"
+	}
+	thought := strings.TrimSpace(cfg.GatewayThinkingLevel)
+	if thought == "" {
+		thought = "medium"
+	}
+	return ProviderProfile{
+		ID:            "lioslab",
+		Name:          "Lioslab AI",
+		Description:   "Default built-in AI using your Lioslab account & shared credit balance (Fast & Pro models)",
+		Kind:          ProviderLiteLLM,
+		Available:     true,
+		StatusNote:    note,
+		BaseURL:       base,
+		APIKey:        tok,
+		Model:         model,
+		ThinkingLevel: thought,
+		TopUpURL:      topUp,
+	}
 }
 
 func buildLiteLLMProfile(cfg PresetConfig) ProviderProfile {

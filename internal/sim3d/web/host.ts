@@ -170,6 +170,30 @@ async function boot(): Promise<void> {
   });
 
   root.replaceChildren(panel.el);
+
+  // Strip redundant web-only chrome inside the embedded Lioside 3D panel
+  // (Lioside already provides 2D/3D switcher, Split/Full, Reset, Close, and native AI Assistant).
+  const topBar = panel.el.querySelector(".r3d-bar");
+  if (topBar) {
+    topBar.querySelector(".r3d-title")?.remove();
+    topBar.querySelector(".r3d-close")?.remove();
+    for (const btn of Array.from(topBar.querySelectorAll("button"))) {
+      const txt = (btn.textContent ?? "").trim().toLowerCase();
+      const title = (btn.getAttribute("title") ?? "").toLowerCase();
+      if (
+        txt === "ai prompt" ||
+        txt === "split" ||
+        txt === "full 3d" ||
+        txt === "reset" ||
+        title.includes("toggle split") ||
+        title.includes("ai prompt") ||
+        title.includes("close 3d")
+      ) {
+        btn.remove();
+      }
+    }
+  }
+
   panel.setVisible(true);
   panel.setLayout("full");
   panel.syncFromProject(true);

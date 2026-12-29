@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/liostech/lioside/internal/acp"
+	"github.com/liostech/lioside/internal/lioslab"
 )
 
 // renderAgentPanel renders the Zed-style Right Dock AI Assistant (ACP v1 + LiteLLM Gateway).
@@ -213,7 +214,37 @@ func (a *App) renderAgentConfigStrip(c *ui.Context, prof acp.ProviderProfile) {
 		return
 	}
 
-	// 2. Pre-connect controls for LiteLLM Gateway (Model + Thinking Level right in the strip!)
+	// 2. Built-in Lioslab AI (uses shared lioslab.dev account & credit wallet)
+	if prof.ID == "lioslab" {
+		modelOpts := []string{"lioslab-fast", "lioslab-pro"}
+		curModel := a.Prefs.LioslabAIModel
+		if curModel != "lioslab-pro" {
+			curModel = "lioslab-fast"
+		}
+		if zedSelect(c, &curModel, modelOpts, nil, "Select Lioslab AI Tier (Fast uses free trial & top-up credits; Pro uses paid/Pro balance)").Changed() {
+			a.Prefs.LioslabAIModel = curModel
+			a.SaveAppState()
+			a.RefreshAgentProviders()
+			if a.Agent.Session != nil {
+				a.DisconnectAgent()
+				a.ConnectAgentAsync()
+			}
+		}
+		if a.Cloud != nil && a.Cloud.Authenticated {
+			balLbl := lioslab.FormatCreditsIDR(a.Cloud.Credits.Total)
+			if compactBtn(c, balLbl, false).Tooltip("Shared Lioslab AI Credit Balance — click to view account or Top Up").Clicked() {
+				a.Cloud.AccountModalOpen = true
+				a.RefreshLioslabAccountAsync()
+			}
+		} else if a.Cloud != nil {
+			if accentPill(c, "Sign in with Lioslab", Colors.AccentBg, Colors.Accent, false).Padding(0, 8).Clicked() {
+				a.Cloud.AccountModalOpen = true
+			}
+		}
+		return
+	}
+
+	// 3. Pre-connect controls for custom LiteLLM Gateway (Model + Thinking Level right in the strip!)
 	if prof.Kind == acp.ProviderLiteLLM {
 		modelOpts := append([]string(nil), a.Agent.GatewayModels...)
 		if a.Prefs.GatewayModel != "" && !strings.Contains("\n"+strings.Join(modelOpts, "\n")+"\n", "\n"+a.Prefs.GatewayModel+"\n") {

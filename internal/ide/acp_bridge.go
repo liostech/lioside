@@ -20,6 +20,7 @@ import (
 	"github.com/liostech/lioside/internal/procutil"
 	"github.com/liostech/lioside/internal/serial"
 	"github.com/liostech/lioside/internal/sim"
+	"github.com/liostech/lioside/internal/sim3d"
 	"github.com/liostech/lioside/pkg/ext"
 )
 
@@ -96,7 +97,7 @@ type AgentState struct {
 func newAgentState(prefs acp.PresetConfig, activeID string) *AgentState {
 	providers := acp.DiscoverProviders(prefs)
 	if activeID == "" {
-		activeID = "litellm"
+		activeID = "lioslab"
 	}
 	return &AgentState{
 		Providers:  providers,
@@ -108,6 +109,12 @@ func newAgentState(prefs acp.PresetConfig, activeID string) *AgentState {
 }
 
 func (a *App) agentPresetConfig() acp.PresetConfig {
+	liosBase := "https://lioslab.dev/api/ai/v1"
+	liosTopUp := "https://lioslab.dev/pricing"
+	if a.Cloud != nil && a.Cloud.Client != nil {
+		liosBase = a.Cloud.Client.AIBaseURL()
+		liosTopUp = a.Cloud.Client.TopUpURL()
+	}
 	return acp.PresetConfig{
 		CustomCommand:        a.Prefs.CustomACPCommand,
 		CustomArgs:           a.Prefs.CustomACPArgs,
@@ -116,6 +123,10 @@ func (a *App) agentPresetConfig() acp.PresetConfig {
 		GatewayModel:         a.Prefs.GatewayModel,
 		GatewayThinkingLevel: a.Prefs.GatewayThinkingLevel,
 		GatewayTopUpURL:      a.Prefs.GatewayTopUpURL,
+		LioslabBaseURL:       liosBase,
+		LioslabToken:         a.Prefs.LioslabToken,
+		LioslabModel:         a.Prefs.LioslabAIModel,
+		LioslabTopUpURL:      liosTopUp,
 	}
 }
 
@@ -552,6 +563,9 @@ func (a *App) SendAgentPrompt() {
 
 		ctx := context.Background()
 		reason, err := sess.Prompt(ctx, blocks)
+		if a.Agent.ActiveID == "lioslab" {
+			a.RefreshLioslabAccountAsync()
+		}
 		a.updateUI(func() {
 			a.Agent.Streaming = false
 			a.Agent.PendingPerm = nil
@@ -1102,6 +1116,7 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 		var addedParts []string
 		var addedWires []string
 		var boardName string
+		var ercRep sim.ERCReport
 
 		a.updateUISync(ctx, func() {
 			a.OpenSimulator()
@@ -1219,21 +1234,228 @@ func (a *App) executeEmbeddedTool(ctx context.Context, name string, args map[str
 					addedWires = append(addedWires, normFrom+" <-> "+normTo)
 				}
 
+				ercRep = sim.ValidateAndFixCircuit(d, true)
 				_ = sim.SaveDiagram(a.ProjectDir, d)
 			})
 			if applyErr == nil {
 				a.syncOpenSimDiagramTab()
 				a.invalidateSimCanvas()
+				a.notifySim3DProjectChanged()
 			}
 		})
 
 		if applyErr != nil {
 			return "", applyErr
 		}
-		return fmt.Sprintf("Applied circuit on %s. Parts: [%s]. Wires: [%s]. Saved lioslab.json.",
-			boardName, strings.Join(addedParts, "; "), strings.Join(addedWires, "; ")), nil
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Applied circuit on %s. Parts: [%s]. Wires: [%s]. Saved lioslab.json.",
+			boardName, strings.Join(addedParts, "; "), strings.Join(addedWires, "; "))
+		if len(ercRep.Fixed) > 0 {
+			fmt.Fprintf(&sb, "\nERC Auto-Fixed (%d): %s", len(ercRep.Fixed), strings.Join(ercRep.Fixed, "; "))
+		}
+		if len(ercRep.Warnings) > 0 {
+			fmt.Fprintf(&sb, "\nERC Warnings (%d):\n- %s", len(ercRep.Warnings), strings.Join(ercRep.Warnings, "\n- "))
+		} else {
+			sb.WriteString("\nERC Check: OK (0 warnings).")
+		}
+		return sb.String(), nil
+
+	case "sim_erc_check":
+		if a.Sim == nil || a.Sim.Bench == nil {
+			return "", errors.New("simulator unavailable")
+		}
+		autoFix := true
+		if v, ok := args["autoFix"].(bool); ok {
+			autoFix = v
+		}
+		includeCode := true
+		if v, ok := args["includeCode"].(bool); ok {
+			includeCode = v
+		}
+		var ercRep sim.ERCReport
+		var codeRep sim.CodeCheckReport
+		var wifiSSID, wifiPass string
+		if a.Sim.Bench.Net != nil {
+			s := a.Sim.Bench.Net.Settings()
+			wifiSSID = s.SSID
+			wifiPass = s.Password
+		}
+		a.updateUISync(ctx, func() {
+			b := a.Sim.Bench
+			b.WithReadLock(func() {
+				ercRep = sim.ValidateAndFixCircuit(b.Diagram, autoFix)
+				if autoFix && len(ercRep.Fixed) > 0 && a.ProjectDir != "" {
+					_ = sim.SaveDiagram(a.ProjectDir, b.Diagram)
+				}
+				if includeCode {
+					codeRep = sim.ValidateFirmwareCode(a.ProjectDir, b.Diagram, wifiSSID, wifiPass)
+				}
+			})
+			if autoFix && len(ercRep.Fixed) > 0 {
+				a.syncOpenSimDiagramTab()
+				a.invalidateSimCanvas()
+				a.notifySim3DProjectChanged()
+			}
+		})
+		res := map[string]any{
+			"ok":         ercRep.OK && (!includeCode || codeRep.OK),
+			"circuitERC": ercRep,
+		}
+		if includeCode {
+			res["codeCheck"] = codeRep
+		}
+		raw, _ := json.MarshalIndent(res, "", "  ")
+		return string(raw), nil
+
+	case "sim_scene3d":
+		if a.Sim == nil || a.Sim.Bench == nil {
+			return "", errors.New("simulator unavailable")
+		}
+		action := strings.ToLower(strArg("action"))
+		if action == "" {
+			action = "get"
+		}
+		snap := a.Sim.Bench.Snapshot3D(false)
+		switch action {
+		case "guide":
+			return sim3d.Scene3DAPIGuide(snap.Board, snap.Parts), nil
+
+		case "get":
+			a.loadProjectScene3DFromDisk()
+			code := ""
+			title := ""
+			a.Sim.mu.Lock()
+			if a.Sim.Scene3D != nil {
+				code = a.Sim.Scene3D.Code
+				title = a.Sim.Scene3D.Title
+			}
+			a.Sim.mu.Unlock()
+			out, _ := json.MarshalIndent(map[string]any{
+				"board":    snap.Board,
+				"parts":    snap.Parts,
+				"title":    title,
+				"hasScene": strings.TrimSpace(code) != "",
+				"code":     code,
+			}, "", "  ")
+			return string(out), nil
+
+		case "template":
+			tpl := strArg("template")
+			if tpl == "" {
+				tpl = "obstacle"
+			}
+			title := strArg("title")
+			if title == "" {
+				title = "3D " + tpl
+			}
+			code := sim3d.GenerateSceneTemplate(tpl, snap.Parts)
+			ok, warns, errMsg := sim3d.ValidateSceneTSX(code)
+			if !ok {
+				return "", errors.New(errMsg)
+			}
+			a.updateUISync(ctx, func() {
+				a.applyScene3DFromAgent(title, code)
+			})
+			res := map[string]any{
+				"applied":  true,
+				"template": tpl,
+				"title":    title,
+				"warnings": warns,
+				"code":     code,
+			}
+			raw, _ := json.MarshalIndent(res, "", "  ")
+			return string(raw), nil
+
+		case "apply":
+			code := strArg("code")
+			if code == "" {
+				return "", errors.New("code is required for sim_scene3d action='apply'")
+			}
+			ok, warns, errMsg := sim3d.ValidateSceneTSX(code)
+			if !ok {
+				return "", errors.New(errMsg)
+			}
+			title := strArg("title")
+			if title == "" {
+				title = a.ProjectName
+			}
+			a.updateUISync(ctx, func() {
+				a.applyScene3DFromAgent(title, code)
+			})
+			res := map[string]any{
+				"applied":  true,
+				"title":    title,
+				"warnings": warns,
+				"path":     "scene.tsx",
+			}
+			raw, _ := json.MarshalIndent(res, "", "  ")
+			return string(raw), nil
+
+		case "open_3d":
+			mode := strings.ToLower(strArg("mode"))
+			a.updateUISync(ctx, func() {
+				a.OpenSimulator()
+				if mode == "3d" || mode == "full" {
+					a.SetSimViewMode(SimView3D)
+				} else {
+					a.SetSimViewMode(SimViewSplit)
+				}
+			})
+			return "Opened Optional 3D Studio.", nil
+
+		case "close_3d":
+			a.updateUISync(ctx, func() {
+				a.SetSimViewMode(SimView2D)
+			})
+			return "Closed Optional 3D Studio (returned to 2D).", nil
+
+		default:
+			return "", fmt.Errorf("unsupported sim_scene3d action %q (use guide, get, template, apply, open_3d, close_3d)", action)
+		}
 	}
 	return "", fmt.Errorf("unknown embedded tool: %s", name)
+}
+
+func (a *App) applyScene3DFromAgent(title, code string) {
+	if a.Sim == nil {
+		return
+	}
+	sc := sim3d.SceneData{Title: title, Code: code}
+	a.Sim.mu.Lock()
+	a.Sim.Scene3D = &sc
+	a.Sim.mu.Unlock()
+	if a.ProjectDir != "" {
+		scenePath := filepath.Join(a.ProjectDir, "scene.tsx")
+		_ = os.WriteFile(scenePath, []byte(code), 0o644)
+		for _, tab := range a.Tabs {
+			if tab != nil && filepath.Clean(tab.Path) == filepath.Clean(scenePath) && tab.Editor != nil && tab.Editor.Buffer != nil {
+				if tab.Editor.Buffer.String() != code {
+					tab.Editor.Buffer.Reset(code)
+					tab.Editor.Buffer.MarkSaved()
+					if tab.Original != nil {
+						tab.Original.Reset(code)
+					}
+				}
+				break
+			}
+		}
+		a.ReloadWorkspace()
+	}
+	a.OpenSimulator()
+	if a.Sim.ViewMode == SimView2D {
+		a.SetSimViewMode(SimViewSplit)
+	}
+	a.notifySim3DProjectChanged()
+}
+
+func promptMentions3DScene(prompt string) bool {
+	low := strings.ToLower(prompt)
+	for _, kw := range []string{"3d", "scene.tsx", "arena", "rover", "robot arm", "line follower", "conveyor", "three.js", "3d studio"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func pickAllowOption(opts []acp.PermissionOption) string {
@@ -1334,12 +1556,17 @@ func (a *App) buildAgentPromptBlocks(userText string) ([]acp.ContentBlock, []str
 		chips = append(chips, "Serial Log")
 	}
 
-	if a.Sim != nil && a.Sim.Bench != nil && (a.Agent.AttachSim || sim.PromptMentionsHardware(userText)) {
+	if a.Sim != nil && a.Sim.Bench != nil && (a.Agent.AttachSim || sim.PromptMentionsHardware(userText) || promptMentions3DScene(userText)) {
 		ctxParts = append(ctxParts, "--- Lioslab 2D Simulator State ---\n"+a.Sim.Bench.SummaryForAI(a.Sim.virtualTimeUs()))
 		if partCtx := sim.FormatPartsContextForPrompt(userText, a.Sim.Bench.Diagram); partCtx != "" {
 			ctxParts = append(ctxParts, partCtx)
 		}
 		ctxParts = append(ctxParts, sim.WiringSkillSummary())
+		if promptMentions3DScene(userText) {
+			snap3 := a.Sim.Bench.Snapshot3D(false)
+			ctxParts = append(ctxParts, sim3d.Scene3DAPIGuide(snap3.Board, snap3.Parts))
+			chips = append(chips, "3D Guide")
+		}
 		if a.Agent.AttachSim {
 			chips = append(chips, "Sim State")
 		} else {
@@ -1450,6 +1677,10 @@ func (a *App) acpWriteFile(rawPath, content string) error {
 		base := filepath.Base(target)
 		if strings.EqualFold(base, "lioslab.json") {
 			a.reloadSimDiagramFromDisk()
+			a.notifySim3DProjectChanged()
+		} else if strings.EqualFold(base, "scene.tsx") {
+			a.loadProjectScene3DFromDisk()
+			a.notifySim3DProjectChanged()
 		} else if strings.EqualFold(base, "board.json") {
 			sim.LoadCustomBoards(a.ProjectDir)
 			a.invalidateSimCanvas()

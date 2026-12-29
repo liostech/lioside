@@ -479,7 +479,25 @@ func (a *App) renderTitleBar(c *ui.Context) {
 				if zedGhostBtn(c, icBug, "Debug", a.DebugRunning).Label("Toggle Debugger").Tooltip(a.TipWithShortcut("Start / Stop Hardware GDB Debugger", "debug.toggle")).Clicked() {
 					a.ToggleDebug()
 				}
-				if zedGhostBtn(c, icSparkles, "AI", a.ShowAgentPanel).Label("Toggle AI Assistant").Tooltip(a.TipWithShortcut("Toggle AI Assistant (ACP / LiteLLM)", "view.agent")).Clicked() {
+				if zedGhostBtn(c, icPackage, "Store", a.Cloud != nil && a.Cloud.StoreModalOpen).Tooltip("Browse & Publish Projects on store.lioslab.dev").Clicked() {
+					a.OpenLioslabStoreModal(0)
+				}
+				if zedIconBtn(c, icShare, "Share Project on lioslab.dev", a.Cloud != nil && a.Cloud.ShareModalOpen).Clicked() {
+					a.OpenShareProjectModal()
+				}
+				acctTip := "Sign in with Lioslab Account (Shared AI Credits & Store)"
+				if a.Cloud != nil && a.Cloud.Authenticated && a.Cloud.User != nil {
+					acctTip = fmt.Sprintf("%s (%s) — Lioslab Account & AI Credits", a.Cloud.User.Name, a.Cloud.User.Email)
+				}
+				if zedIconBtn(c, icUser, acctTip, a.Cloud != nil && (a.Cloud.AccountModalOpen || a.Cloud.Authenticated)).Clicked() {
+					if a.Cloud != nil {
+						a.Cloud.AccountModalOpen = true
+						if a.Cloud.Authenticated {
+							a.RefreshLioslabAccountAsync()
+						}
+					}
+				}
+				if zedGhostBtn(c, icSparkles, "AI", a.ShowAgentPanel).Label("Toggle AI Assistant").Tooltip(a.TipWithShortcut("Toggle AI Assistant (Lioslab AI / ACP / LiteLLM)", "view.agent")).Clicked() {
 					a.ToggleAgentPanel()
 				}
 				if zedIconBtn(c, icCommand, a.TipWithShortcut("Command Palette", "palette.open"), a.Palette.Open).Clicked() {
@@ -703,6 +721,10 @@ func (a *App) paletteItems() []command.Item {
 		{ID: "sim.add_part", Title: "Simulator: Add 2D Component…", Detail: "Place LED, Button, Potentiometer, OLED, TFT, or Sensor", Keywords: "sim component part led button oled tft wire"},
 		{ID: "sim.toggle_3d", Title: "Simulator: Toggle Optional 3D Studio", Detail: "Open or unload the lazy-loaded Three.js 3D robotics simulator", Keywords: "sim 3d robot studio three webview scene tsx"},
 		{ID: "sim.export_vcd", Title: "Simulator: Export Logic Analyzer VCD", Detail: "Write sim_trace.vcd for GTKWave / PulseView", Keywords: "sim vcd logic analyzer waveform"},
+		{ID: "lioslab.account", Title: "Lioslab: Account & Shared AI Credits…", Detail: "Sign in to lioslab.dev, check balance, or top up credits", Keywords: "lioslab login auth account credits billing topup"},
+		{ID: "lioslab.share", Title: "Lioslab: Share Project Link…", Detail: "Create a short lioslab.dev/s/... link for code, 2D wiring & 3D scene", Keywords: "lioslab share link url export"},
+		{ID: "lioslab.store", Title: "Lioslab: Browse Store & Library…", Detail: "Open or clone verified kits from store.lioslab.dev", Keywords: "lioslab store market catalog library clone"},
+		{ID: "lioslab.publish", Title: "Lioslab: Publish Project to Store…", Detail: "Auto-verify and list this project on store.lioslab.dev", Keywords: "lioslab publish sell listing store marketplace"},
 		{ID: "app.zoom_in", Title: "Editor: Increase Font Size", Detail: fmt.Sprintf("Current: %.0f px", a.Prefs.EditorFontSize), Keywords: "font zoom larger", Shortcut: a.CmdShortcut("editor.zoom_in")},
 		{ID: "app.zoom_out", Title: "Editor: Decrease Font Size", Detail: fmt.Sprintf("Current: %.0f px", a.Prefs.EditorFontSize), Keywords: "font zoom smaller", Shortcut: a.CmdShortcut("editor.zoom_out")},
 		{ID: "app.lvgl_fix", Title: "LVGL: Generate include/lv_conf.h & Build Flags", Detail: "Enable LVGL configuration automatically", Keywords: "lvgl lv_conf.h fix setup", Disabled: !hasProj},
@@ -879,6 +901,17 @@ func (a *App) dispatchCommand(id string) {
 		a.ToggleSim3D()
 	case "sim.export_vcd":
 		a.ExportSimVCD()
+	case "lioslab.account":
+		if a.Cloud != nil {
+			a.Cloud.AccountModalOpen = true
+			a.RefreshLioslabAccountAsync()
+		}
+	case "lioslab.share":
+		a.OpenShareProjectModal()
+	case "lioslab.store":
+		a.OpenLioslabStoreModal(0)
+	case "lioslab.publish":
+		a.OpenLioslabStoreModal(2)
 	case "view.minimap":
 		a.ShowMinimap = !a.ShowMinimap
 	case "view.diff":

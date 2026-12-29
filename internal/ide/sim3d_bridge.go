@@ -110,7 +110,11 @@ func (h sim3dHostAdapter) OpenSceneFile3D() {
 			}
 			a.Sim.mu.Unlock()
 			if strings.TrimSpace(code) == "" {
-				code = defaultSceneTSXStarter
+				var parts []sim.PartDTO
+				if a.Sim.Bench != nil {
+					parts = a.Sim.Bench.Snapshot3D(false).Parts
+				}
+				code = sim3d.GenerateSceneTemplate("obstacle", parts)
 			}
 			_ = os.WriteFile(scenePath, []byte(code), 0o644)
 			a.ReloadWorkspace()
@@ -135,22 +139,6 @@ func (h sim3dHostAdapter) Set3DLayoutMode(mode string) {
 		}
 	})
 }
-
-const defaultSceneTSXStarter = `// Lioside Optional 3D Studio Scene (scene.tsx)
-// Edit and save this file to hot-reload your 3D robotics world!
-import { World, Floor, Box, Rover, useHardware } from "lioslab/3d";
-
-export default function Scene() {
-  const hw = useHardware();
-  return (
-    <World title="Lioside 3D Sandbox">
-      <Floor size={300} grid />
-      <Box position={[0, 12, -70]} size={[40, 24, 16]} color="#f59e0b" />
-      <Rover leftMotor="motor1" rightMotor="motor2" sonar="hc1" />
-    </World>
-  );
-}
-`
 
 // SetSimViewMode switches between 2D (default), 2D+3D split, and full 3D Studio.
 // Switching back to SimView2D destroys the optional WebView & HTTP bridge immediately so RAM returns to baseline.

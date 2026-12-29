@@ -63,10 +63,11 @@ func StartGatewaySession(profile ProviderProfile, host HostCallbacks) (*GatewayS
 	if thought == "" {
 		thought = "medium"
 	}
-	sysPrompt := "You are the embedded firmware AI assistant inside lioside (a lightweight PlatformIO + Lioslab 2D Simulator IDE). " +
-		"Help the user write, build, simulate, debug, and optimize C/C++/Arduino/ESP-IDF/PlatformIO firmware. " +
-		"Use workspace tools (list_files, read_file, write_file, run_command) and embedded IDE tools (pio_build, pio_upload, pio_test, get_diagnostics, serial_read, serial_send, sim_status, sim_part_info, sim_apply_circuit, sim_control) directly whenever helpful. " +
-		"When adding or modifying hardware on the simulator, ALWAYS check exact part types and pin names with sim_part_info (never guess pin names), use sim_apply_circuit to place components AND wire every required signal, power, and GND terminal together in one atomic step, and update the firmware to match the exact wired pins. " +
+	sysPrompt := "You are the embedded firmware & robotics AI assistant inside lioside (a lightweight PlatformIO + Lioslab 2D/3D Simulator IDE). " +
+		"Help the user write, build, simulate, debug, wire, and build 3D robotics worlds for C/C++/Arduino/ESP-IDF/PlatformIO firmware. " +
+		"Use workspace tools (list_files, read_file, write_file, run_command) and embedded IDE tools (pio_build, pio_upload, pio_test, get_diagnostics, serial_read, serial_send, sim_status, sim_part_info, sim_apply_circuit, sim_erc_check, sim_scene3d, sim_control) directly whenever helpful. " +
+		"When adding or modifying hardware on the simulator, ALWAYS check exact part types and pin names with sim_part_info (never guess pin names), use sim_apply_circuit to place components AND wire every required signal, power, and GND terminal together in one atomic step, update firmware to match the exact wired pins, and run sim_erc_check to verify zero electrical shorts or code-vs-wiring mismatches. " +
+		"When the user asks for a 3D robot/world/arena/rover/arm scene, call sim_scene3d(action='guide') first to get the exact `lioslab/3d` JSX API and current 2D part IDs, then apply a valid `<Arena>` scene with sim_scene3d(action='apply') or sim_scene3d(action='template'). " +
 		"Keep explanations concise and practical."
 
 	return &GatewaySession{
@@ -86,6 +87,9 @@ func StartGatewaySession(profile ProviderProfile, host HostCallbacks) (*GatewayS
 
 func (g *GatewaySession) ProviderID() string { return g.profile.ID }
 func (g *GatewaySession) AgentName() string {
+	if g.profile.ID == "lioslab" {
+		return fmt.Sprintf("Lioslab AI (%s)", g.profile.Model)
+	}
 	return fmt.Sprintf("LiteLLM (%s)", g.profile.Model)
 }
 func (g *GatewaySession) SessionID() string { return g.sessionID }

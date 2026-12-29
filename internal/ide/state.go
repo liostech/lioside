@@ -290,7 +290,8 @@ type App struct {
 	RecordingShortcutID string // non-empty while capturing a new key combo
 	ShortcutFilter      string
 
-	// Overlays / Modals
+	// Overlays / Modals & Lioslab Cloud (Account, AI Credits, Share, Store)
+	Cloud            *LioslabCloudState
 	Palette          command.State
 	PIOInstall       PIOInstallState
 	ClangdInstall    ClangdInstallState
@@ -382,13 +383,19 @@ func NewApp() *App {
 		},
 	}
 
+	a.Cloud = newLioslabCloudState(prefs.LioslabLabOrigin, prefs.LioslabStoreOrigin, prefs.LioslabToken)
 	a.Agent = newAgentState(acp.PresetConfig{
-		CustomCommand:   prefs.CustomACPCommand,
-		CustomArgs:      prefs.CustomACPArgs,
-		GatewayBaseURL:  prefs.GatewayBaseURL,
-		GatewayAPIKey:   prefs.GatewayAPIKey,
-		GatewayModel:    prefs.GatewayModel,
-		GatewayTopUpURL: prefs.GatewayTopUpURL,
+		CustomCommand:        prefs.CustomACPCommand,
+		CustomArgs:           prefs.CustomACPArgs,
+		GatewayBaseURL:       prefs.GatewayBaseURL,
+		GatewayAPIKey:        prefs.GatewayAPIKey,
+		GatewayModel:         prefs.GatewayModel,
+		GatewayThinkingLevel: prefs.GatewayThinkingLevel,
+		GatewayTopUpURL:      prefs.GatewayTopUpURL,
+		LioslabBaseURL:       a.Cloud.Client.AIBaseURL(),
+		LioslabToken:         prefs.LioslabToken,
+		LioslabModel:         prefs.LioslabAIModel,
+		LioslabTopUpURL:      a.Cloud.Client.TopUpURL(),
 	}, prefs.ActiveAgentID)
 	a.Sim = newSimState()
 	a.Sim.Layout = prefs.SimLayout
@@ -452,6 +459,7 @@ func (a *App) bootstrapAsync() {
 		})
 	}
 	a.RefreshPorts()
+	a.RefreshLioslabAccountAsync()
 	clangdInfo := lsp.CheckClangdStatus(a.Prefs.ClangdPath)
 	a.updateUI(func() {
 		a.ClangdInstall.Status = clangdInfo
@@ -476,6 +484,7 @@ func (a *App) Shutdown() {
 	if a.ClangdInstall.cancel != nil {
 		a.ClangdInstall.cancel()
 	}
+	a.CancelLioslabLogin()
 	if a.Agent != nil {
 		a.DisconnectAgent()
 	}
@@ -2505,6 +2514,7 @@ func (a *App) CancelClangdInstall() {
 	if a.ClangdInstall.cancel != nil {
 		a.ClangdInstall.cancel()
 	}
+	a.CancelLioslabLogin()
 }
 
 // UninstallClangdAsync removes lioside's managed clangd binary and switches back to system clangd or built-in fallback.

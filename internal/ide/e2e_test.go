@@ -129,7 +129,7 @@ func TestE2EFullIDEWorkflow(t *testing.T) {
 	}
 	a.Sim.PinoutModalOpen = false
 
-	// 5. Command Palette, Settings Modal, and AI Agent Panel
+	// 5. Command Palette, Settings Modal, Lioslab Cloud Modals, and AI Agent Panel
 	a.Palette.Open = true
 	pump("command-palette", 2)
 	a.Palette.Open = false
@@ -138,4 +138,18 @@ func TestE2EFullIDEWorkflow(t *testing.T) {
 	a.SettingsOpen = false
 	a.ShowAgentPanel = true
 	pump("agent-panel", 2)
+
+	// 6. Lioslab Account, Share Project, and Store (Browse / Library / Publish) modals
+	a.Cloud.AccountModalOpen = true
+	pump("lioslab-account-modal", 2)
+	a.Cloud.AccountModalOpen = false
+	a.Cloud.ShareModalOpen = true
+	pump("lioslab-share-modal", 2)
+	a.Cloud.ShareModalOpen = false
+	a.Cloud.StoreModalOpen = true
+	for tab := 0; tab < 3; tab++ {
+		a.Cloud.StoreTab = tab
+		pump("lioslab-store-tab", 2)
+	}
+	a.Cloud.StoreModalOpen = false
 }

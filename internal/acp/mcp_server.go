@@ -166,6 +166,32 @@ func EmbeddedToolCatalog() []EmbeddedToolDef {
 				},
 			},
 		},
+		{
+			Name:        "sim_erc_check",
+			Description: "Lioslab Copilot Electrical Rule Check (ERC) & firmware-vs-wiring audit. Inspects the active 2D circuit (lioslab.json) for short circuits, 4-pin tactile button dead shorts, missing LED series resistors, ungrounded/unpowered modules, ESP32 SPI-flash pin hazards, and cross-checks firmware source code (src/, include/) against wired pins and virtual Wi-Fi credentials.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"autoFix":     map[string]any{"type": "boolean", "description": "If true (default), auto-fix pin aliases, duplicate/self-loop wires, and 4-pin button dead shorts, saving lioslab.json"},
+					"includeCode": map[string]any{"type": "boolean", "description": "If true (default), also audit firmware files in src/ and include/ against wired pins and virtual Wi-Fi SSID/password"},
+				},
+			},
+		},
+		{
+			Name:        "sim_scene3d",
+			Description: "Lioslab 3D Studio tool for generating, validating, reading, and live-reloading declarative `lioslab/3d` TSX scenes (`scene.tsx`) synchronized with the 2D circuit and native MCU simulation. Call action='guide' first to inspect the exact `lioslab/3d` component API and active 2D part IDs, then action='apply' (or 'template') to write `scene.tsx` and launch 3D Studio.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":   map[string]any{"type": "string", "description": "One of: guide, get, template, apply, open_3d, close_3d"},
+					"code":     map[string]any{"type": "string", "description": "Full `scene.tsx` source code for action='apply' (must import from \"lioslab/3d\" and export default function returning <Arena>)"},
+					"template": map[string]any{"type": "string", "description": "Template name for action='template': obstacle (default), line-follower, robot-arm, conveyor-cam"},
+					"title":    map[string]any{"type": "string", "description": "Optional scene title for action='apply' or 'template'"},
+					"mode":     map[string]any{"type": "string", "description": "Viewport mode for action='open_3d': split (default) or 3d"},
+				},
+				"required": []string{"action"},
+			},
+		},
 	}
 }
 
