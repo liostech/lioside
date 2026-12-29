@@ -277,10 +277,11 @@ func (a *App) ConnectAgentAsync() {
 		a.Agent.StatusText = profile.StatusNote
 		return
 	}
-	cwd := a.ProjectDir
-	if cwd == "" {
-		cwd, _ = os.Getwd()
+	if strings.TrimSpace(a.ProjectDir) == "" {
+		a.Agent.StatusText = "Open or create a project first"
+		return
 	}
+	cwd := a.ProjectDir
 
 	a.Agent.connectGen++
 	gen := a.Agent.connectGen
@@ -472,6 +473,11 @@ func (a *App) FetchGatewayModelsAsync() {
 
 // SendAgentPrompt builds embedded context blocks, ensures a live ACP/LiteLLM session, and streams the reply.
 func (a *App) SendAgentPrompt() {
+	if strings.TrimSpace(a.ProjectDir) == "" {
+		a.NewProjOpen = true
+		a.queueToast("Project Required", "Create or open an embedded project before using the AI Assistant.", true)
+		return
+	}
 	promptText := strings.TrimSpace(a.Agent.Input)
 	if promptText == "" || a.Agent.Streaming {
 		return
@@ -497,9 +503,6 @@ func (a *App) SendAgentPrompt() {
 	a.RefreshAgentProviders()
 	profile := acp.FindProvider(a.Agent.Providers, a.Agent.ActiveID)
 	cwd := a.ProjectDir
-	if cwd == "" {
-		cwd, _ = os.Getwd()
-	}
 
 	waitConnect := a.Agent.connectDone
 	wasConnecting := a.Agent.Connecting

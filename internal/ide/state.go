@@ -897,6 +897,14 @@ func (a *App) OpenProject(dir string) {
 	a.startWorkspaceWatcher(dir)
 	a.appendOutput("=== Opened workspace: " + dir + " ===")
 
+	// Re-anchor ACP / AI session strictly to the newly opened project directory.
+	if a.Agent != nil {
+		a.DisconnectAgent()
+		if a.ShowAgentPanel {
+			a.ConnectAgentAsync()
+		}
+	}
+
 	// Auto-open main source or platformio.ini
 	candidates := []string{
 		filepath.Join(dir, "src", "main.cpp"),

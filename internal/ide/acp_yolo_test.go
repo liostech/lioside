@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/liostech/lioside/internal/acp"
+	"github.com/liostech/lioside/internal/config"
 	"github.com/liostech/lioside/internal/pio"
 	"github.com/liostech/lioside/internal/sim"
 )
@@ -436,5 +437,30 @@ void loop() {}
 	}
 	if !has3DChip {
 		t.Fatalf("expected 3D Guide chip, got %v", chips)
+	}
+}
+
+func TestAgentRequiresOpenProjectBeforeConnectOrPrompt(t *testing.T) {
+	a := &App{
+		ProjectDir: "",
+		Prefs:      config.DefaultState(),
+		Agent:      newAgentState(acp.PresetConfig{}, "lioslab"),
+	}
+
+	a.ConnectAgentAsync()
+	if a.Agent.Connecting || a.Agent.Session != nil {
+		t.Fatalf("expected ConnectAgentAsync to refuse connecting without an open project")
+	}
+	if !strings.Contains(strings.ToLower(a.Agent.StatusText), "project") {
+		t.Fatalf("expected project-required status text, got %q", a.Agent.StatusText)
+	}
+
+	a.Agent.Input = "Build an ESP32 robot arm"
+	a.SendAgentPrompt()
+	if !a.NewProjOpen {
+		t.Fatalf("expected SendAgentPrompt without open project to open New Project dialog")
+	}
+	if len(a.Agent.Messages) != 0 || a.Agent.Streaming {
+		t.Fatalf("expected no messages sent when ProjectDir is empty")
 	}
 }

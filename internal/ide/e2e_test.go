@@ -64,6 +64,11 @@ func TestE2EFullIDEWorkflow(t *testing.T) {
 	a.PIOInstall.ModalOpen = false
 	pump("pio-install-close", 2)
 
+	// 1b. AI Agent Panel opened before any project shows the "Open or Create a Project First" gate
+	a.ShowAgentPanel = true
+	pump("agent-no-project-gate", 2)
+	a.ShowAgentPanel = false
+
 	// 2. Open a real ESP32-S3 workspace on disk
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {

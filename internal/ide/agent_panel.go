@@ -29,6 +29,10 @@ func (a *App) renderAgentPanel(c *ui.Context) {
 		BorderColor(Colors.Border).
 		Children(func() {
 			a.renderAgentHeader(c)
+			if strings.TrimSpace(a.ProjectDir) == "" {
+				a.renderAgentNoProjectGate(c)
+				return
+			}
 			a.renderAgentStatusStrip(c)
 			a.renderAgentTimeline(c)
 			if a.Agent.PendingPerm != nil {
@@ -303,6 +307,63 @@ func (a *App) renderAgentTimeline(c *ui.Context) {
 		ui.Column(c).FillWidth().Gap(10).Children(func() {
 			for _, msg := range a.Agent.Messages {
 				a.renderAgentMessage(c, msg)
+			}
+		})
+	})
+}
+
+func (a *App) renderAgentNoProjectGate(c *ui.Context) {
+	ui.Scroll(c).Grow(1).FillWidth().MinHeight(0).Padding(20, 14).Children(func() {
+		ui.Column(c).FillWidth().Gap(12).Children(func() {
+			ui.Column(c).FillWidth().Padding(14).Gap(8).Radius(7).
+				Background(Colors.Surface).Border(1, Colors.Border).
+				Children(func() {
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Icon(c, icFolder).FontSize(16).TextColor(Colors.Accent)
+						ui.Text(c, "Open or Create a Project First").FontSize(13).FontWeight(600).TextColor(Colors.Text)
+					})
+					ui.Text(c, "AI Assistant (ACP & Lioslab AI) runs inside an active embedded project folder so generated firmware (src/main.cpp), platformio.ini, 2D wiring (lioslab.json), and 3D scenes (scene.tsx) are saved directly to your workspace.").
+						FontSize(11.5).TextColor(Colors.TextMuted)
+					ui.Row(c).FillWidth().Gap(8).PaddingTop(4).Children(func() {
+						if accentPill(c, "New Embedded Project", Colors.Accent, ui.RGB(20, 24, 30), false).Padding(0, 12).Clicked() {
+							a.NewProjOpen = true
+						}
+						if zedGhostBtn(c, icFolder, "Open Folder…", false).Clicked() {
+							a.OpenFolderDialog()
+						}
+					})
+				})
+
+			if len(a.Prefs.RecentProjects) > 0 {
+				ui.Text(c, "RECENT PROJECTS").FontSize(10).FontWeight(600).TextColor(Colors.TextDim).PaddingTop(4)
+				shown := 0
+				for _, rp := range a.Prefs.RecentProjects {
+					if shown >= 4 {
+						break
+					}
+					if st, err := os.Stat(rp); err != nil || !st.IsDir() {
+						continue
+					}
+					projPath := rp
+					shown++
+					btn := ui.ButtonBase(c).
+						Key("recent-agent-"+projPath).
+						FillWidth().Padding(7, 10).Radius(5).
+						Background(Colors.Surface).Border(1, Colors.BorderSub).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					if btn.Hovered() {
+						btn.Background(Colors.SurfaceHov).Border(1, Colors.Border)
+					}
+					btn.Children(func() {
+						ui.Column(c).FillWidth().Gap(2).Children(func() {
+							ui.Text(c, filepath.Base(projPath)).FontSize(11.5).FontWeight(600).TextColor(Colors.Text).NoWrap().Ellipsis("…")
+							ui.Text(c, projPath).Font("monospace").FontSize(10).TextColor(Colors.TextDim).NoWrap().Ellipsis("…")
+						})
+					})
+					if btn.Clicked() {
+						a.OpenProject(projPath)
+					}
+				}
 			}
 		})
 	})
