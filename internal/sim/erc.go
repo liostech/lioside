@@ -37,6 +37,7 @@ var (
 	reCppPinCall  = regexp.MustCompile(`\b(?:pinMode|digitalWrite|digitalRead|analogWrite|analogRead|tone|noTone)\s*\(\s*(\d{1,2})\b`)
 	reServoAttach = regexp.MustCompile(`\.attach\s*\(\s*(\d{1,2})\b`)
 	rePinDefine   = regexp.MustCompile(`(?m)^\s*#define\s+[A-Z0-9_]*(?:PIN|LED|BTN|BUTTON|SERVO|TRIG|ECHO|MOTOR|RELAY|BUZZER|SDA|SCL|CS|DC|RST)[A-Z0-9_]*\s+(\d{1,2})\b`)
+	reCppConstPin = regexp.MustCompile(`(?m)\b(?:constexpr|const|static\s+const)\s+(?:unsigned\s+)?(?:int|uint8_t|int8_t|byte|gpio_num_t)\s+[A-Za-z0-9_]*(?:PIN|LED|BTN|BUTTON|SERVO|TRIG|ECHO|MOTOR|RELAY|BUZZER|SDA|SCL|CS|DC|RST)[A-Za-z0-9_]*\s*=\s*(\d{1,2})\b`)
 	rePyPin       = regexp.MustCompile(`\bPin\s*\(\s*(\d{1,2})\b`)
 	reWifiBegin   = regexp.MustCompile(`\bWiFi\.begin\s*\(\s*"([^"]*)"(?:\s*,\s*"([^"]*)")?`)
 	rePyWifiConn  = regexp.MustCompile(`\.\s*connect\s*\(\s*["']([^"']*)["'](?:\s*,\s*["']([^"']*)["'])?`)
@@ -506,7 +507,7 @@ func ValidateFirmwareCode(projectDir string, d *Diagram, wifiSSID, wifiPass stri
 			src := string(raw)
 			rep.CheckedFiles = append(rep.CheckedFiles, rel)
 
-			for _, re := range []*regexp.Regexp{reCppPinCall, reServoAttach, rePinDefine, rePyPin} {
+			for _, re := range []*regexp.Regexp{reCppPinCall, reServoAttach, rePinDefine, reCppConstPin, rePyPin} {
 				for _, m := range re.FindAllStringSubmatch(src, -1) {
 					if len(m) == 2 {
 						if n, err := strconv.Atoi(m[1]); err == nil {

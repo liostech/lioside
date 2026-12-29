@@ -1,6 +1,6 @@
 ---
 name: lioside-simulator-wiring
-description: Authoritative wiring and hardware simulation skill for Lioside's Lioslab 2D Simulator. Use whenever adding, removing, or wiring electronic components (servo, LED, resistor, buzzer, button, potentiometer, OLED, TFT, sensors, motors) or editing lioslab.json and matching firmware pins. Prevents part-type and pin-name hallucinations.
+description: Authoritative wiring, ERC checking, and 3D Studio scene skill for Lioside's Lioslab 2D/3D Simulator. Use whenever adding, removing, or wiring electronic components (servo, LED, resistor, buzzer, button, potentiometer, OLED, TFT, sensors, motors), auditing wiring/firmware consistency (ERC), editing lioslab.json, or generating 3D robotics scenes (scene.tsx). Prevents part-type, pin-name, and 3D JSX API hallucinations.
 ---
 
 # Lioside Lioslab 2D Simulator Wiring Skill
@@ -11,8 +11,9 @@ Follow this workflow whenever the user asks to add, modify, wire, or debug compo
 
 1. **Inspect current state first** — Call `sim_status` (or read `<ide_context>` when already attached) to check the active board ID, exact board pin names (e.g. `IO4` vs `D4` vs `GP4`), existing parts, and already-used pins.
 2. **Never guess component types or pin names** — Call `sim_part_info(query="<part>")` before wiring any component whose exact pin names are not already listed in `<ide_context>`. Call `sim_part_info(query="")` to see all 115 supported canonical part types grouped by category.
-3. **Apply parts + wires atomically** — ALWAYS prefer `sim_apply_circuit(board?, replace?, parts, wires)` over hand-editing `lioslab.json` or calling `add_part` without wiring. Include EVERY required signal, power (`3V3`/`5V`), and `GND` wire in the same call.
-4. **Sync firmware pins and verify build** — Update `src/main.cpp` / `include/config.h` so GPIO numbers match the exact wired board pins, then run `pio_build` to verify compilation.
+3. **Apply parts + wires atomically** — ALWAYS prefer `sim_apply_circuit(board?, replace?, parts, wires)` over hand-editing `lioslab.json` or calling `add_part` without wiring. Include EVERY required signal, power (`3V3`/`5V`), and `GND` wire in the same call. `sim_apply_circuit` automatically runs ERC auto-fixes and returns any remaining electrical warnings.
+4. **Sync firmware pins & run ERC audit** — Update `src/main.cpp` / `include/config.h` so GPIO numbers match the exact wired board pins, then call `sim_erc_check(autoFix=true, includeCode=true)` to verify zero electrical shorts, zero missing VCC/GND/series resistors, and zero firmware-vs-wiring or virtual Wi-Fi mismatches. Run `pio_build` to verify compilation when PlatformIO is available.
+5. **3D Studio scenes (`scene.tsx`)** — Whenever creating or modifying a 3D robotics world, call `sim_scene3d(action="guide")` first to read the exact `lioslab/3d` JSX API and the active 2D bench part IDs, then apply via `sim_scene3d(action="apply", code=...)` (or `action="template"` with `obstacle`, `line-follower`, `robot-arm`, or `conveyor-cam`). Root element MUST be `<Arena ...>` imported from `"lioslab/3d"` (NEVER `<World>`), units are centimeters (cm, Y-up, `+X` forward, rotations in degrees), and hardware components (`<Rover left="..." right="...">`, `<HCSR04 bind="...">`, `<SG90 bind="...">`, `<LED bind="...">`, `<Camera bind="...">`) MUST bind to exact 2D `lioslab.json` part IDs. Never reference browser/network globals (`window`, `document`, `fetch`, `eval`).
 
 ## Terminal Syntax
 

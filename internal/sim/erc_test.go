@@ -55,6 +55,7 @@ func TestValidateFirmwareCodePinAndWifiCheck(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(dir, "src"), 0o755)
 	cpp := `#include <Arduino.h>
 #include <WiFi.h>
+constexpr int SERVO_PIN = 18;
 void setup() {
   pinMode(5, OUTPUT);
   WiFi.begin("MyHomeSSID", "secret123");
@@ -74,8 +75,8 @@ void loop() { digitalWrite(5, HIGH); }
 		t.Fatalf("expected pin mismatch + Wi-Fi warning, got OK")
 	}
 	joined := strings.Join(rep.Warnings, "\n")
-	if !strings.Contains(joined, "pin 5") {
-		t.Fatalf("expected GPIO 5 unwired warning, got %v", rep.Warnings)
+	if !strings.Contains(joined, "pin 5") || !strings.Contains(joined, "pin 18") {
+		t.Fatalf("expected GPIO 5 and constexpr pin 18 unwired warnings, got %v", rep.Warnings)
 	}
 	if !strings.Contains(joined, "MyHomeSSID") {
 		t.Fatalf("expected Wi-Fi SSID mismatch warning, got %v", rep.Warnings)

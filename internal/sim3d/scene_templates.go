@@ -8,7 +8,10 @@ import (
 	"github.com/liostech/lioside/internal/sim"
 )
 
-var reDisallowedGlobals = regexp.MustCompile(`\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|importScripts|document|window|localStorage|sessionStorage|indexedDB|eval|Function|globalThis)\b`)
+var (
+	reDisallowedGlobals = regexp.MustCompile(`\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|importScripts|document|window|localStorage|sessionStorage|indexedDB|eval|Function|globalThis)\b`)
+	reRadialWithSize    = regexp.MustCompile(`(?s)<(Cylinder|Cone|Sphere|Capsule)\b[^>]*\bsize\s*=`)
+)
 
 // ValidateSceneTSX statically checks declarative lioslab/3d TSX scene code before saving/hot-reloading.
 func ValidateSceneTSX(code string) (ok bool, warnings []string, errMsg string) {
@@ -31,6 +34,9 @@ func ValidateSceneTSX(code string) (ok bool, warnings []string, errMsg string) {
 	if !strings.Contains(src, "export default") {
 		return false, warnings, "scene.tsx must have an `export default function Scene()` component."
 	}
+	if m := reRadialWithSize.FindStringSubmatch(src); len(m) == 2 {
+		warnings = append(warnings, fmt.Sprintf("<%s> uses `radius` (and `height`/`length`), NOT `size={[w,h,d]}` — update props to radius/height so geometry renders accurately.", m[1]))
+	}
 	return true, warnings, ""
 }
 
@@ -41,10 +47,15 @@ func Scene3DAPIGuide(boardID string, parts []sim.PartDTO) string {
 	sb.WriteString("# Lioslab 3D Scene API (`lioslab/3d`)\n")
 	sb.WriteString("Coordinate system: centimeters (cm), Y-up (y=0 floor), +X forward, rotations in degrees.\n")
 	sb.WriteString("ALWAYS import from `\"lioslab/3d\"` and `export default function Scene()` returning `<Arena ...>...</Arena>`.\n\n")
-	sb.WriteString("Valid Components:\n")
-	sb.WriteString("- Environment: <Arena floor=\"grid|mat|wood|sumo\" size={[w,d]} walls wallHeight={14} gravity={-980} camera=\"orbit|chase|top|fpv\" />, <Track preset=\"circuit|oval|figure8|slalom|custom\" lineWidth={3.8} />, <Conveyor pos size speed dir bind=\"motor1\" />, <Group pos rot scale>, <Light kind pos color intensity />\n")
-	sb.WriteString("- Geometry: <Box>, <RoundedBox>, <Cylinder>, <Cone>, <Sphere>, <Capsule>, <Torus>, <Plane>, <Extrude>, <Mesh>, <Model src fit ground /> (props: id, pos={[x,y,z]}, rot={[rx,ry,rz]}, size={[w,h,d]}, color, physics=\"static|dynamic|kinematic|zone|none\", pickup)\n")
-	sb.WriteString("- Hardware (bind to 2D part IDs): <Rover id pos={[x,z]} yaw left=\"motor1\" right=\"motor2\" drive=\"diff|mecanum\" />, <SG90 bind=\"servo1\" pos axis=\"x|y|z\" min={0} max={180} />, <MotorJoint bind pos axis />, <Gripper bind pos radius />, <HCSR04 bind=\"hc1\" pos rot beam />, <VL53L0X bind pos rot beam />, <IRSensor bind pos rot />, <OLED bind pos rot size />, <LCD bind pos rot />, <LED bind pos color />, <RGBLed bind pos />, <Camera id bind=\"cam-ov2640\" pos rot fov={70} width={160} height={120} fps={10} preview />\n")
+	sb.WriteString("Valid Components (use exact prop names!):\n")
+	sb.WriteString("- Environment: <Arena floor=\"grid|mat|wood|sumo\" size={[w,d]} walls wallHeight={14} gravity={-980} camera=\"orbit|chase|top|fpv\" />, <Track preset=\"circuit|oval|figure8|slalom|custom\" lineWidth={3.8} />, <Conveyor pos size={[w,h,d]} speed dir bind=\"motor1\" />, <Group pos rot scale>, <Light kind pos color intensity />\n")
+	sb.WriteString("- Geometry (common props: id, pos={[x,y,z]}, rot={[rx,ry,rz]}, color, physics=\"static|dynamic|kinematic|zone|none\", pickup):\n")
+	sb.WriteString("  * <Box size={[w,h,d]} /> and <RoundedBox size={[w,h,d]} radius={1.5} />\n")
+	sb.WriteString("  * <Cylinder radius={r} height={h} /> (or radiusTop/radiusBottom) — DO NOT pass `size`\n")
+	sb.WriteString("  * <Cone radius={r} height={h} /> — DO NOT pass `size`\n")
+	sb.WriteString("  * <Sphere radius={r} /> and <Capsule radius={r} length={l} /> — DO NOT pass `size`\n")
+	sb.WriteString("  * <Torus radius={r} tube={t} />, <Plane size={[w,h]} />, <Extrude>, <Mesh>, <Model src fit ground />\n")
+	sb.WriteString("- Hardware (bind to 2D part IDs): <Rover id pos={[x,z]} yaw left=\"motor1\" right=\"motor2\" drive=\"diff|mecanum\" />, <SG90 bind=\"servo1\" pos axis=\"x|y|z\" min={0} max={180} />, <MotorJoint bind pos axis />, <Gripper bind pos radius />, <HCSR04 bind=\"hc1\" pos rot beam />, <VL53L0X bind pos rot beam />, <IRSensor bind pos rot />, <OLED bind pos rot size={[w,h]} />, <LCD bind pos rot />, <LED bind pos color />, <RGBLed bind pos />, <Camera id bind=\"cam-ov2640\" pos rot fov={70} width={160} height={120} fps={10} preview />\n")
 	sb.WriteString("- Hooks & HUD: useHardware(), useFrame((dt, api) => ...), useState(), <Panel id title pos=\"top-right\">, <Stat>, <Button>, <Slider>, <Toggle>, <Select>, <DrawTool>, <CameraPreview />\n\n")
 	sb.WriteString(fmt.Sprintf("Active Board: %s\n", boardID))
 	if len(parts) == 0 {

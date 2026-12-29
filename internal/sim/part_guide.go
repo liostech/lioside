@@ -386,5 +386,6 @@ func WiringSkillSummary() string {
    - Buzzers wire + -> GPIO (drive with tone()/LEDC) and - -> board.GND.
    - Buttons wire 1a -> GPIO (INPUT_PULLUP) and 2a -> board.GND.
    - Do NOT reuse a GPIO pin already wired to another component unless intentionally sharing a bus (I2C SDA/SCL or SPI SCK/MOSI/MISO).
-5. Always update the firmware (src/main.cpp / include/config.h) to match the EXACT GPIO pin numbers wired in the circuit, then verify compilation with pio_build.`
+5. Always update the firmware (src/main.cpp / include/config.h) to match the EXACT GPIO pin numbers wired in the circuit, then call sim_erc_check(autoFix=true, includeCode=true) to confirm 0 electrical warnings and 0 firmware-vs-wiring mismatches (and run pio_build if building firmware).
+6. For 3D Studio scenes (scene.tsx), ALWAYS call sim_scene3d(action="guide") first to see the exact "lioslab/3d" <Arena> JSX API and active 2D part IDs, then write/reload via sim_scene3d(action="apply", code=...) or sim_scene3d(action="template"). Bind 3D hardware (<Rover>, <HCSR04>, <SG90>, <LED>, <Camera>) to exact 2D part IDs and never use <World> or browser globals.`
 }
